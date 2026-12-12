@@ -1,22 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
+  Bot,
   CloudDownload,
   Copy,
   Cpu,
   FolderKanban,
-  MessageSquare,
   Plug,
   Rocket,
   Settings as SettingsIcon,
   Square,
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
+import { AgentPage } from './pages/AgentPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
 import { ModelsPage } from './pages/ModelsPage'
-import { PlaygroundPage } from './pages/PlaygroundPage'
 import { SettingsPage } from './pages/SettingsPage'
 import {
   AppSettings,
@@ -56,6 +56,7 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 }
 
 export function App() {
+  const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
   const [tab, setTab] = useState<TabId>('monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
@@ -117,11 +118,21 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    refreshAll().catch(() => {})
-  }, [refreshAll])
+    api
+      .getAppMode()
+      .then((res) => setAppMode(res.mode))
+      .catch(() => setAppMode('omnillm'))
+  }, [])
+
+  useEffect(() => {
+    if (appMode === 'omnillm') {
+      refreshAll().catch(() => {})
+    }
+  }, [appMode, refreshAll])
 
   // Poll server status lightly every 2s so status pill always reflects health
   useEffect(() => {
+    if (appMode !== 'omnillm') return
     const id = setInterval(() => {
       api
         .getEngineStatus()
@@ -129,10 +140,11 @@ export function App() {
         .catch(() => {})
     }, 2000)
     return () => clearInterval(id)
-  }, [])
+  }, [appMode])
 
   // WebSocket Telemetry
   useEffect(() => {
+    if (appMode !== 'omnillm') return
     let ws: WebSocket | null = null
     let closed = false
     const connect = () => {
@@ -155,10 +167,11 @@ export function App() {
       closed = true
       ws?.close()
     }
-  }, [])
+  }, [appMode])
 
   // WebSocket Logs
   useEffect(() => {
+    if (appMode !== 'omnillm') return
     let ws: WebSocket | null = null
     let closed = false
     const connect = () => {
@@ -176,7 +189,7 @@ export function App() {
       closed = true
       ws?.close()
     }
-  }, [])
+  }, [appMode])
 
   const handleStart = async (cfg: LaunchConfig) => {
     const st = await api.startEngine(cfg)
@@ -239,6 +252,30 @@ export function App() {
 
   const gpu0 = latest.gpus[0]
 
+  if (appMode === 'microharness') {
+    return (
+      <div className="app-shell" style={{ gridTemplateColumns: '1fr' }}>
+        <div className="main-area">
+          <header className="topbar">
+            <div className="topbar-left" style={{ gap: 10 }}>
+              <img src="/logo-icon.png" alt="MicroHarness" style={{ width: 28, height: 28, borderRadius: 6 }} />
+              <strong>MicroHarness</strong>
+              <span className="pill info" style={{ fontSize: 11.5 }}>
+                Tu harness ligero y completamente transparente
+              </span>
+            </div>
+            <div className="topbar-right">
+              <span className="chip mono">Standalone</span>
+            </div>
+          </header>
+          <main className="content-scroll">
+            <AgentPage serverState={serverState} standalone />
+          </main>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -269,8 +306,8 @@ export function App() {
             Hugging Face
           </button>
           <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-            <MessageSquare size={17} />
-            Chat Prueba
+            <Bot size={17} />
+            MicroHarness
           </button>
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <SettingsIcon size={17} />
@@ -390,6 +427,7 @@ export function App() {
               onStart={handleStart}
               onStop={handleStop}
               onPresetsChanged={async () => setPresets(await api.getPresets())}
+              onEnginesChanged={refreshAll}
             />
           )}
 
@@ -410,7 +448,7 @@ export function App() {
             />
           )}
 
-          {tab === 'chat' && <PlaygroundPage serverState={serverState} />}
+          {tab === 'chat' && <AgentPage serverState={serverState} />}
 
           {tab === 'settings' && (
             <SettingsPage

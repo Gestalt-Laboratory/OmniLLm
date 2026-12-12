@@ -1,8 +1,18 @@
 import {
+  AIProvidersResponse,
+  AgentConfig,
+  AgentPromptEntry,
+  AgentSession,
+  AgentSessionSummary,
+  AgentStatus,
+  AppModeInfo,
   AppSettings,
   ClientConfigResult,
   ClientsStatus,
   DownloadTask,
+  EngineId,
+  EngineInstallCatalogItem,
+  EngineInstallJob,
   EnginePreviewResponse,
   EngineStatus,
   ExternalClientId,
@@ -11,6 +21,7 @@ import {
   HFSearchResult,
   LaunchConfig,
   LocalModel,
+  MCPServerConfig,
   ModelFolder,
   ModelPreset,
   ServerState,
@@ -43,8 +54,8 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   host: '127.0.0.1',
   port: 8080,
   api_key: '',
-  max_context: 32768,
-  max_output_tokens: 4096,
+  max_context: 262144,
+  max_output_tokens: 131072,
   kv_cache_type: 'auto',
   kv_cache_type_v: '',
   gpu: '0',
@@ -62,7 +73,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   cpu_threads: 0,
   batch_size: 2048,
   ubatch_size: 512,
-  parallel: 1,
+  parallel: 4,
   vision: 'off',
   mmproj_path: '',
   spec_tokens: 0,
@@ -82,12 +93,17 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
 }
 
 export const api = {
+  getAppMode: () => request<AppModeInfo>('/api/app/mode'),
   getSystemInfo: () => request<SystemInfo>('/api/system/info'),
   getTelemetryHistory: () => request<TelemetrySnapshot[]>('/api/telemetry/history'),
   resetTelemetry: () => request<{ status: string }>('/api/telemetry/reset', { method: 'POST' }),
 
   getEngines: () => request<EngineStatus[]>('/api/engines'),
   autodetectEngines: () => request<AppSettings>('/api/engines/detect', { method: 'POST' }),
+  getEngineInstallCatalog: () => request<EngineInstallCatalogItem[]>('/api/engines/install/catalog'),
+  installEngine: (engineId: EngineId) =>
+    request<EngineInstallJob>(`/api/engines/install/${engineId}`, { method: 'POST' }),
+  getEngineInstallJobs: () => request<EngineInstallJob[]>('/api/engines/install/jobs'),
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {
       method: 'POST',
@@ -169,6 +185,76 @@ export const api = {
   getClientsStatus: () => request<ClientsStatus>('/api/clients/status'),
   configureClient: (client: ExternalClientId) =>
     request<ClientConfigResult>(`/api/clients/configure/${client}`, { method: 'POST' }),
+
+  // MicroHarness
+  agentStatus: () => request<AgentStatus>('/api/agent/status'),
+  agentListProviders: () => request<AIProvidersResponse>('/api/agent/providers'),
+  agentDetectOmniLLm: () =>
+    request<{
+      found: boolean
+      omnillm_port?: number | null
+      status: string
+      engine: string
+      model: string
+      models?: string[]
+      base_url: string
+    }>('/api/agent/providers/omnillm/detect', { method: 'POST' }),
+  agentTestProvider: (
+    providerId: string,
+    body: { base_url?: string; api_key?: string; api_format?: 'openai' | 'anthropic' },
+  ) =>
+    request<{ ok: boolean; status_code?: number; models: string[]; error?: string }>(
+      `/api/agent/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  agentGetConfig: () => request<AgentConfig>('/api/agent/config'),
+  agentSaveConfig: (cfg: AgentConfig) =>
+    request<AgentConfig>('/api/agent/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  agentListPrompts: () => request<AgentPromptEntry[]>('/api/agent/prompts'),
+  agentPreviewPrompt: (workspace?: string) =>
+    request<{ rendered: string; tool_count: number; warnings: string[] }>(
+      `/api/agent/prompts/rendered${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''}`,
+    ),
+  agentSavePrompt: (name: string, content: string) =>
+    request<AgentPromptEntry>(`/api/agent/prompts/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  agentResetPrompt: (name: string) =>
+    request<AgentPromptEntry>(`/api/agent/prompts/${encodeURIComponent(name)}/reset`, {
+      method: 'POST',
+    }),
+  agentListMcp: () => request<MCPServerConfig[]>('/api/agent/mcp'),
+  agentSaveMcp: (servers: MCPServerConfig[]) =>
+    request<MCPServerConfig[]>('/api/agent/mcp', {
+      method: 'PUT',
+      body: JSON.stringify(servers),
+    }),
+  agentTestMcp: (name: string) =>
+    request<{ name: string; ok: boolean; tool_count: number; tools: Array<Record<string, unknown>> }>(
+      `/api/agent/mcp/${encodeURIComponent(name)}/test`,
+      { method: 'POST' },
+    ),
+  agentListTools: () =>
+    request<{
+      core_tools: Array<{ name: string; description: string; source: string }>
+      mcp_tools: Array<{ qualified_name: string; server_name: string; tool_name: string; description: string }>
+      warnings: string[]
+      total: number
+    }>('/api/agent/tools'),
+  agentListSessions: () => request<AgentSessionSummary[]>('/api/agent/sessions'),
+  agentCreateSession: (title = 'Nueva sesión', workspace = '') =>
+    request<AgentSession>('/api/agent/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ title, workspace }),
+    }),
+  agentGetSession: (id: string) => request<AgentSession>(`/api/agent/sessions/${id}`),
+  agentDeleteSession: (id: string) =>
+    request<{ deleted: boolean }>(`/api/agent/sessions/${id}`, { method: 'DELETE' }),
+  agentCompactSession: (id: string) =>
+    request<AgentSession>(`/api/agent/sessions/${id}/compact`, { method: 'POST' }),
+  agentAbortSession: (id: string) =>
+    request<{ aborted: boolean }>(`/api/agent/sessions/${id}/abort`, { method: 'POST' }),
 }
 
 export function formatBytes(bytes: number): string {

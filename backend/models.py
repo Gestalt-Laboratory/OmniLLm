@@ -92,8 +92,8 @@ class LaunchConfig(BaseModel):
     api_key: str = ""
 
     # Context & generation
-    max_context: int = 32768
-    max_output_tokens: int = 4096
+    max_context: int = 262144
+    max_output_tokens: int = 131072
 
     # KV cache
     kv_cache_type: str = "auto"
@@ -117,7 +117,7 @@ class LaunchConfig(BaseModel):
     ubatch_size: int = 512
 
     # Concurrency / Vision / Speculative / Engine specifics
-    parallel: int = 1
+    parallel: int = 4
     vision: str = "off"
     mmproj_path: str = ""
     spec_tokens: int = 0

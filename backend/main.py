@@ -39,11 +39,14 @@ from backend.services.client_connectors import (
     get_clients_status,
     resolve_served_model_id,
 )
+from backend.services.engine_installer import EngineInstallerService, get_install_catalog
 from backend.services.hf_service import HFService
 from backend.services.model_scanner import scan_local_models
 from backend.services.native_dialogs import pick_file, pick_folder
 from backend.services.process_manager import ProcessManager
 from backend.services.telemetry import TelemetryService, query_gpus
+from micro_harness import AgentHarness, EndpointInfo
+from micro_harness.router import create_agent_router
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -75,6 +78,35 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         store.add_folder(folder_path)
 
     hf_svc = HFService(on_download_complete=on_dl_complete)
+    installer = EngineInstallerService(store=store)
+
+    def agent_endpoint_provider() -> EndpointInfo:
+        st = proc_mgr.get_state()
+        if st.status != "running" or not st.api_url:
+            return EndpointInfo(
+                base_url="",
+                model="default",
+                ready=False,
+                reason="No hay ningún motor ejecutándose. Inicia un modelo en Lanzador o configura un Endpoint propio en Ajustes del Agente.",
+            )
+        model_name = st.model_name or "default"
+        if st.engine == "ollama" and st.model_path.lower().endswith(".gguf"):
+            slug = Path(st.model_path).stem.lower()
+            model_name = f"llmforge-{slug}"
+        return EndpointInfo(
+            base_url=st.api_url,
+            model=model_name,
+            api_key=(st.config.api_key if st.config else ""),
+            engine=st.engine or "",
+            ready=True,
+        )
+
+    agent_harness = AgentHarness(
+        agent_dir=store.data_dir / "agent",
+        default_workspace=ROOT_DIR,
+        on_progress=telemetry.record_generation_progress,
+        on_complete=telemetry.record_generation_complete,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -101,9 +133,17 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.proc_mgr = proc_mgr
     app.state.telemetry = telemetry
     app.state.hf_svc = hf_svc
+    app.state.installer = installer
+    app.state.agent_harness = agent_harness
     app.state.client_paths = {}
 
+    app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
+
     # ── System & Telemetry ────────────────────────────────────────────────
+    @app.get("/api/app/mode")
+    async def app_mode() -> dict[str, str]:
+        return {"mode": "omnillm", "name": "OmniLLm", "version": "1.0.0"}
+
     @app.get("/api/system/info")
     async def system_info() -> dict[str, Any]:
         vm = psutil.virtual_memory()
@@ -143,11 +183,27 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/engines/detect")
     async def autodetect_engines() -> AppSettings:
         settings = store.get_settings()
-        detected = await asyncio.to_thread(detect_default_engine_paths)
+        detected = await asyncio.to_thread(detect_default_engine_paths, store.data_dir)
         for k, v in detected.items():
             if v and not settings.engine_paths.get(k):
                 settings.engine_paths[k] = v
         return store.save_settings(settings)
+
+    @app.get("/api/engines/install/catalog")
+    async def engine_install_catalog() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in get_install_catalog()]
+
+    @app.post("/api/engines/install/{engine_id}")
+    async def start_engine_install(engine_id: EngineId) -> dict[str, Any]:
+        try:
+            job = installer.start_install(engine_id)
+            return job.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/engines/install/jobs")
+    async def list_engine_install_jobs() -> list[dict[str, Any]]:
+        return [j.model_dump(mode="json") for j in installer.list_jobs()]
 
     @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:

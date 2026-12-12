@@ -34,6 +34,7 @@ hiddenimports = [
     "httpx",
     "huggingface_hub",
     *collect_submodules("backend"),
+    *collect_submodules("micro_harness"),
 ]
 
 packages_to_collect = ["webview", "hf_xet"]

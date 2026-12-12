@@ -64,14 +64,25 @@ PRESETS_FILE = DATA_DIR / "presets.json"
 DEFAULT_MODELS_DIR = default_models_dir()
 
 
-def detect_default_engine_paths() -> dict[str, str]:
+def _find_in_dir(root: Path, filename: str) -> str:
+    if not root.exists():
+        return ""
+    for p in root.rglob(filename):
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+def detect_default_engine_paths(data_dir: Optional[Path] = None) -> dict[str, str]:
     """Auto-discover installed engine binaries across Windows, macOS, and Linux."""
     plat = platform_key()
     user_home = Path.home()
+    engines_root = (data_dir or default_data_dir()) / "engines"
 
     if plat == "windows":
         local_app = Path(os.environ.get("LOCALAPPDATA", user_home / "AppData" / "Local"))
         basalt_candidates: list[Path | str] = [
+            _find_in_dir(engines_root / "basalt", "basalt.exe"),
             user_home / "Desktop" / "basalt-v0.7.2-windows-x64" / "bin" / "basalt.exe",
             shutil.which("basalt") or "",
         ]
@@ -80,6 +91,7 @@ def detect_default_engine_paths() -> dict[str, str]:
             shutil.which("strata") or "",
         ]
         llamacpp_candidates: list[Path | str] = [
+            _find_in_dir(engines_root / "llamacpp", "llama-server.exe"),
             shutil.which("llama-server") or "",
             shutil.which("llama-server.exe") or "",
             user_home / "Desktop" / "llama-cpp" / "llama-server.exe",
@@ -95,6 +107,7 @@ def detect_default_engine_paths() -> dict[str, str]:
         ]
     elif plat == "darwin":
         basalt_candidates = [
+            _find_in_dir(engines_root / "basalt", "basalt"),
             shutil.which("basalt") or "",
             Path("/opt/homebrew/bin/basalt"),
             Path("/usr/local/bin/basalt"),
@@ -108,6 +121,7 @@ def detect_default_engine_paths() -> dict[str, str]:
             Path("/Applications/Strata.app/Contents/MacOS/strata"),
         ]
         llamacpp_candidates = [
+            _find_in_dir(engines_root / "llamacpp", "llama-server"),
             shutil.which("llama-server") or "",
             Path("/opt/homebrew/bin/llama-server"),
             Path("/usr/local/bin/llama-server"),
@@ -127,6 +141,7 @@ def detect_default_engine_paths() -> dict[str, str]:
         ]
     else:
         basalt_candidates = [
+            _find_in_dir(engines_root / "basalt", "basalt"),
             shutil.which("basalt") or "",
             user_home / ".local" / "bin" / "basalt",
             Path("/usr/local/bin/basalt"),
@@ -140,12 +155,14 @@ def detect_default_engine_paths() -> dict[str, str]:
             Path("/usr/bin/strata"),
         ]
         llamacpp_candidates = [
+            _find_in_dir(engines_root / "llamacpp", "llama-server"),
             shutil.which("llama-server") or "",
             user_home / ".local" / "bin" / "llama-server",
             Path("/usr/local/bin/llama-server"),
             Path("/usr/bin/llama-server"),
         ]
         vllm_candidates = [
+            engines_root / "vllm-venv" / "bin" / "vllm",
             shutil.which("vllm") or "",
             user_home / ".local" / "bin" / "vllm",
             Path("/usr/local/bin/vllm"),
@@ -241,7 +258,7 @@ class ConfigStore:
                 raw = json.loads(self.settings_file.read_text(encoding="utf-8"))
                 settings = AppSettings.model_validate(raw)
                 # Fill any newly discovered engine paths only if unset
-                detected = detect_default_engine_paths()
+                detected = detect_default_engine_paths(data_dir=self.data_dir)
                 changed = False
                 for k, v in detected.items():
                     if not settings.engine_paths.get(k) and v:
@@ -257,7 +274,7 @@ class ConfigStore:
                 pass
 
         folders = detect_default_folders()
-        engine_paths = detect_default_engine_paths()
+        engine_paths = detect_default_engine_paths(data_dir=self.data_dir)
         default_dl = folders[0].path if folders else str(default_models_dir())
         settings = AppSettings(
             model_folders=folders,

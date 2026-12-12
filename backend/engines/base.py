@@ -96,6 +96,61 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     return result
 
 
+def parse_basalt_metrics_json(m: dict[str, Any]) -> dict[str, Any]:
+    """Normalize Basalt / Strata JSON `/metrics` payload into telemetry counters."""
+    out: dict[str, Any] = {}
+    engine_info = m.get("engine") if isinstance(m.get("engine"), dict) else {}
+    live = m.get("live") if isinstance(m.get("live"), dict) else {}
+    totals = m.get("totals") if isinstance(m.get("totals"), dict) else {}
+    requests = m.get("requests") if isinstance(m.get("requests"), list) else []
+    last_req = m.get("last") if isinstance(m.get("last"), dict) else {}
+    if not last_req and requests and isinstance(requests[0], dict):
+        last_req = requests[0]
+
+    live_tok_s = live.get("tok_s")
+    if live_tok_s is None:
+        live_tok_s = live.get("decode_tps")
+    out["decode_tps"] = float(live_tok_s or 0.0)
+    out["last_decode_tps"] = float(last_req.get("decode_tok_s") or last_req.get("decode_tps") or 0.0)
+    out["last_request_id"] = str(last_req.get("id") or "")
+
+    prefill = live.get("prefill_tok_s_mean")
+    if prefill is None:
+        prefill = live.get("prefill_tps")
+    if prefill is None and last_req:
+        pm_ms = float(last_req.get("prompt_ms") or 0.0)
+        ptok = float(last_req.get("prompt_tokens") or 0.0)
+        if pm_ms > 0 and ptok > 0:
+            prefill = (ptok / pm_ms) * 1000.0
+    out["prefill_tps"] = float(prefill or 0.0)
+
+    ttft_s = last_req.get("ttft_s")
+    if ttft_s is not None:
+        out["last_ttft_ms"] = float(ttft_s) * 1000.0
+    elif last_req.get("ttft_ms") is not None:
+        out["last_ttft_ms"] = float(last_req.get("ttft_ms") or 0.0)
+
+    tot_prompt = int(totals.get("prompt") or totals.get("prompt_tokens") or totals.get("in_tokens") or 0)
+    tot_output = int(totals.get("written") or totals.get("completion_tokens") or totals.get("out_tokens") or 0)
+    if live.get("state") in ("generating", "prompt", "prefill") or live.get("generated"):
+        tot_output += int(live.get("generated") or 0)
+    out["total_prompt_tokens"] = tot_prompt
+    out["total_output_tokens"] = tot_output
+    out["total_requests"] = int(totals.get("requests") or 0)
+
+    slots_val = live.get("slots")
+    if isinstance(slots_val, dict):
+        out["active_slots"] = int(slots_val.get("active") or 0)
+    else:
+        slots_list = m.get("slots")
+        if isinstance(slots_list, list) and slots_list:
+            out["active_slots"] = sum(1 for s in slots_list if isinstance(s, dict) and s.get("busy"))
+        else:
+            out["active_slots"] = int(engine_info.get("running") or 0)
+
+    return out
+
+
 class BaseEngineAdapter(ABC):
     """Abstract adapter implemented by each inference engine."""
 

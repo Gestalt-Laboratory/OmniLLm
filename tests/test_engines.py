@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 from backend.engines import get_adapter
@@ -94,7 +95,8 @@ def test_llamacpp_build_launch_spec(tmp_path: Path):
     assert "--no-mmap" in spec.argv
 
 
-def test_vllm_wsl_path_translation(tmp_path: Path):
+def test_vllm_wsl_path_translation(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(sys, "platform", "win32")
     assert windows_to_wsl_path(r"D:\models\Qwen3-8B-FP8") == "/mnt/d/models/Qwen3-8B-FP8"
     cfg = LaunchConfig(
         engine="vllm",

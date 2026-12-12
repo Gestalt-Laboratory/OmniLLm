@@ -285,3 +285,141 @@ export interface ClientConfigResult {
   provider: string
   preview: string
 }
+
+export interface EngineInstallCatalogItem {
+  engine: EngineId
+  name: string
+  supported: boolean
+  method: string
+  command_preview: string
+  notes: string
+}
+
+export interface EngineInstallJob {
+  id: string
+  engine: EngineId
+  status: 'running' | 'completed' | 'failed'
+  command_preview: string
+  logs: string[]
+  binary_path: string
+  error: string
+  started_at: number
+  finished_at: number | null
+}
+
+export interface ProviderUserConfig {
+  base_url: string
+  api_key: string
+  model: string
+  api_format?: 'openai' | 'anthropic' | null
+}
+
+export interface AIProviderInfo {
+  id: string
+  name: string
+  category: 'local' | 'remote'
+  featured: boolean
+  badge: string
+  description: string
+  api_format: 'openai' | 'anthropic'
+  default_base_url: string
+  default_model: string
+  suggested_models: string[]
+  requires_api_key: boolean
+  api_key_placeholder: string
+  docs_hint: string
+  extra_headers: Record<string, string>
+}
+
+export interface AIProvidersResponse {
+  active_provider: string
+  standalone: boolean
+  providers: AIProviderInfo[]
+  provider_configs: Record<string, ProviderUserConfig>
+}
+
+export interface AppModeInfo {
+  mode: 'omnillm' | 'microharness'
+  name: string
+  version: string
+}
+
+export interface AgentConfig {
+  workspace_dir: string
+  max_steps: number
+  temperature: number
+  max_tokens: number
+  enable_core_tools: boolean
+  enable_mcp: boolean
+  active_provider: string
+  provider_configs: Record<string, ProviderUserConfig>
+  base_url_override: string
+  model_override: string
+  api_key_override: string
+  extra_system_note: string
+}
+
+export interface AgentStatus {
+  ready: boolean
+  base_url: string
+  model: string
+  engine: string
+  reason: string
+  workspace_dir: string
+  mcp_count: number
+  active_provider?: string
+  provider_name?: string
+  api_format?: 'openai' | 'anthropic'
+  standalone?: boolean
+}
+
+export interface AgentPromptEntry {
+  name: string
+  description: string
+  content: string
+  default_content: string
+  file_path: string
+  is_customized: boolean
+}
+
+export interface MCPServerConfig {
+  name: string
+  transport: 'stdio' | 'http'
+  enabled: boolean
+  command: string
+  args: string[]
+  env: Record<string, string>
+  url: string
+  headers: Record<string, string>
+  timeout_s: number
+}
+
+export interface AgentSessionSummary {
+  id: string
+  title: string
+  workspace: string
+  created_at: number
+  updated_at: number
+  message_count: number
+}
+
+export interface AgentSession {
+  id: string
+  title: string
+  workspace: string
+  created_at: number
+  updated_at: number
+  messages: Array<{
+    role: 'user' | 'assistant' | 'tool'
+    content?: string
+    reasoning?: string
+    tool_calls?: Array<{
+      id: string
+      type: string
+      function: { name: string; arguments: string }
+    }>
+    tool_call_id?: string
+    name?: string
+    ok?: boolean
+  }>
+}

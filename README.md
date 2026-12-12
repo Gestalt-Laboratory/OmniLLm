@@ -8,7 +8,38 @@
 - **Control total de parámetros:** Contexto máximo, tokens máximos de salida, cache KV (`auto`, `fp16`, `int8`, `fp8`, `nvfp4`, `k8v4`, etc.), capas GPU, presupuestos VRAM/RAM, expertos residentes, PLE I/O, Flash Attention, `mmap`/`mlock`, visión (`mmproj`), especulativo y sampling.
 - **Monitor en tiempo real:** Uso de GPU/VRAM (`nvidia-smi` en Windows/Linux, Metal/Unified Memory en macOS, `rocm-smi`/sysfs en Linux AMD), CPU por núcleo, RAM, tok/s de decode/prefill y consola de logs en vivo.
 - **Hugging Face Hub integrado:** Búsqueda, variantes Unsloth / OpenUncensored / Basalt / Oficiales, estimación de ajuste a VRAM/RAM y descarga con progreso real.
+- **Instalación de motores en 1 clic:** Si falta Strata, Ollama, llama.cpp, Basalt o vLLM, pulsa **Instalar** desde el Lanzador o Ajustes para ejecutar el instalador oficial o descargar el release con logs en vivo.
+- **Harness Agéntico `MicroHarness` (ligero y completamente transparente):** Sustituye al chat simple con herramientas nativas (`read`, `write`, `edit`, `bash`), soporte de servidores **MCP** (`stdio` y `http`), sesiones JSONL, compactación y **prompts internos Markdown completamente editables y transparentes**. También usable de forma independiente desde terminal o API propia (`python -m micro_harness`).
 - **Conexión en 1 clic:** Configura automáticamente **OpenCode** y **DeepSeek Harness** apuntando al servidor activo.
+
+---
+
+## Harness Agéntico Independiente (`MicroHarness`)
+
+Puedes usar **MicroHarness** tanto dentro de la pestaña **MicroHarness** de OmniLLm como como aplicación de escritorio independiente (con su propio instalador `MicroHarness-Setup-1.0.0.exe` / `.dmg` / `.deb` / `.tar.gz`):
+
+- **Servicios Locales:** **OmniLLm** (destacado con detección automática), **Ollama**, **llama.cpp**, **LM Studio**, **vLLM / SGLang**.
+- **Servicios Remotos / Cloud:** **GitHub Copilot / Models**, **Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, **OpenCode Go / Zen**, **DeepSeek**, **Groq**, **Mistral AI**, **xAI (Grok)**, **Together AI** y **Endpoint personalizado** (OpenAI o Anthropic).
+
+```bash
+# Modo aplicación de escritorio independiente
+python launch_micro_harness.py
+
+# Modo CLI interactivo en terminal (prompts en ~/.micro_harness/prompts/)
+python -m micro_harness --base-url http://127.0.0.1:8080/v1 --workspace /tu/proyecto
+
+# Modo servidor web independiente
+python -m micro_harness --serve --port 8787
+```
+
+Compilar instalador Windows independiente de MicroHarness:
+
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\MicroHarness.spec
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" packaging\MicroHarness.iss
+```
+
+Los prompts (`system.md`, `tool_guidelines.md`, `compaction.md`) y servidores MCP (`mcp_servers.json`) se guardan en texto plano para que puedas inspeccionarlos, personalizarlos o versionarlos a tu gusto.
 
 ---
 

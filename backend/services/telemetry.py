@@ -331,6 +331,13 @@ class TelemetryService:
         self._peak_tps = 0.0
         self._last_ttft_ms = 0.0
         self._last_live_ts = 0.0
+        self._eng_prompt_offset = 0
+        self._eng_output_offset = 0
+        self._eng_requests_offset = 0
+        self._last_raw_eng_prompt = 0
+        self._last_raw_eng_output = 0
+        self._last_raw_eng_reqs = 0
+        self._last_seen_req_id = ""
 
     def record_generation_progress(
         self,
@@ -372,6 +379,10 @@ class TelemetryService:
             self._live_prefill_tps = 0.0
             self._peak_tps = 0.0
             self._last_ttft_ms = 0.0
+            self._last_live_ts = 0.0
+            self._eng_prompt_offset = self._last_raw_eng_prompt
+            self._eng_output_offset = self._last_raw_eng_output
+            self._eng_requests_offset = self._last_raw_eng_reqs
 
     def start(self) -> None:
         if self._task is None:
@@ -420,6 +431,81 @@ class TelemetryService:
             gpus=gpus,
         )
 
+    def merge_engine_metrics(
+        self,
+        snap: TelemetrySnapshot,
+        engine_metrics: dict[str, Any],
+        now: Optional[float] = None,
+    ) -> TelemetrySnapshot:
+        """Merge engine-reported metrics with local proxy/agent counters into snap."""
+        ts = now if now is not None else time.time()
+        with self._lock:
+            eng_decode = float(engine_metrics.get("decode_tps", 0.0) or 0.0)
+            eng_last_decode = float(engine_metrics.get("last_decode_tps", 0.0) or 0.0)
+            eng_req_id = str(engine_metrics.get("last_request_id", "") or "")
+            eng_prefill = float(engine_metrics.get("prefill_tps", 0.0) or 0.0)
+            eng_ttft = float(engine_metrics.get("last_ttft_ms", 0.0) or 0.0)
+            raw_prompt = int(engine_metrics.get("total_prompt_tokens", 0) or 0)
+            raw_output = int(engine_metrics.get("total_output_tokens", 0) or 0)
+            raw_reqs = int(engine_metrics.get("total_requests", 0) or 0)
+
+            if raw_prompt < self._eng_prompt_offset:
+                self._eng_prompt_offset = 0
+            if raw_output < self._eng_output_offset:
+                self._eng_output_offset = 0
+            if raw_reqs < self._eng_requests_offset:
+                self._eng_requests_offset = 0
+
+            self._last_raw_eng_prompt = raw_prompt
+            self._last_raw_eng_output = raw_output
+            self._last_raw_eng_reqs = raw_reqs
+
+            eng_prompt = max(0, raw_prompt - self._eng_prompt_offset)
+            eng_output = max(0, raw_output - self._eng_output_offset)
+            eng_reqs = max(0, raw_reqs - self._eng_requests_offset)
+
+            if eng_ttft > 0:
+                self._last_ttft_ms = round(eng_ttft, 1)
+            if eng_prefill > 0:
+                self._live_prefill_tps = round(eng_prefill, 2)
+
+            if eng_req_id and eng_req_id != self._last_seen_req_id:
+                first_sight = not self._last_seen_req_id
+                self._last_seen_req_id = eng_req_id
+                if not first_sight and eng_last_decode > 0:
+                    self._live_decode_tps = round(eng_last_decode, 2)
+                    self._last_live_ts = ts
+                    if eng_last_decode > self._peak_tps:
+                        self._peak_tps = round(eng_last_decode, 2)
+
+            # Decay live decode tps to 0 if idle > 5s and engine reports 0
+            if eng_decode > 0:
+                decode_tps = eng_decode
+                self._live_decode_tps = round(eng_decode, 2)
+                self._last_live_ts = ts
+            elif ts - self._last_live_ts < 5.0:
+                decode_tps = self._live_decode_tps
+            else:
+                decode_tps = 0.0
+
+            if decode_tps > self._peak_tps:
+                self._peak_tps = round(decode_tps, 2)
+
+            total_prompt = max(eng_prompt, self._proxy_prompt_tokens)
+            total_output = max(eng_output, self._proxy_output_tokens)
+
+            snap.decode_tps = round(decode_tps, 2)
+            snap.prefill_tps = round(eng_prefill or self._live_prefill_tps, 2)
+            snap.total_prompt_tokens = total_prompt
+            snap.total_output_tokens = total_output
+            snap.total_tokens = total_prompt + total_output
+            snap.total_requests = max(eng_reqs, self._proxy_requests)
+            snap.last_ttft_ms = self._last_ttft_ms
+            snap.peak_tps = self._peak_tps
+            snap.active_slots = int(engine_metrics.get("active_slots", 0) or 0)
+            snap.kv_used_pct = float(engine_metrics.get("kv_used_pct", 0.0) or 0.0)
+            return snap
+
     async def _loop(self) -> None:
         psutil.cpu_percent(interval=None)
         while True:
@@ -434,38 +520,8 @@ class TelemetryService:
                     except Exception:
                         engine_metrics = {}
 
+                snap = self.merge_engine_metrics(snap, engine_metrics)
                 with self._lock:
-                    eng_decode = float(engine_metrics.get("decode_tps", 0.0) or 0.0)
-                    eng_prefill = float(engine_metrics.get("prefill_tps", 0.0) or 0.0)
-                    eng_prompt = int(engine_metrics.get("total_prompt_tokens", 0) or 0)
-                    eng_output = int(engine_metrics.get("total_output_tokens", 0) or 0)
-                    eng_reqs = int(engine_metrics.get("total_requests", 0) or 0)
-
-                    # Decay live decode tps to 0 if idle > 5s and engine reports 0
-                    if eng_decode > 0:
-                        decode_tps = eng_decode
-                    elif time.time() - self._last_live_ts < 5.0:
-                        decode_tps = self._live_decode_tps
-                    else:
-                        decode_tps = 0.0
-
-                    if decode_tps > self._peak_tps:
-                        self._peak_tps = round(decode_tps, 2)
-
-                    total_prompt = max(eng_prompt, self._proxy_prompt_tokens)
-                    total_output = max(eng_output, self._proxy_output_tokens)
-
-                    snap.decode_tps = round(decode_tps, 2)
-                    snap.prefill_tps = round(eng_prefill or self._live_prefill_tps, 2)
-                    snap.total_prompt_tokens = total_prompt
-                    snap.total_output_tokens = total_output
-                    snap.total_tokens = total_prompt + total_output
-                    snap.total_requests = max(eng_reqs, self._proxy_requests)
-                    snap.last_ttft_ms = self._last_ttft_ms
-                    snap.peak_tps = self._peak_tps
-                    snap.active_slots = int(engine_metrics.get("active_slots", 0) or 0)
-                    snap.kv_used_pct = float(engine_metrics.get("kv_used_pct", 0.0) or 0.0)
-
                     self._history.append(snap)
 
                 for q in list(self._subscribers):

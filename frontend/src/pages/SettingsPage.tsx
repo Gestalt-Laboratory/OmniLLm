@@ -1,8 +1,8 @@
-import React, { useState } from 'react'
-import { CheckCircle2, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import { CheckCircle2, Download, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
 import { api } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
-import { AppSettings } from '../types'
+import { AppSettings, EngineId, EngineInstallCatalogItem, EngineInstallJob } from '../types'
 
 interface SettingsPageProps {
   settings: AppSettings
@@ -49,6 +49,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const engineLabels = getEngineLabels(platformSystem)
   const [draft, setDraft] = useState<AppSettings>(settings)
   const [savedMsg, setSavedMsg] = useState('')
+  const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
+  const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
+  const [installErr, setInstallErr] = useState('')
   const [browserState, setBrowserState] = useState<{
     open: boolean
     mode: 'file' | 'folder'
@@ -56,6 +59,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     initialPath: string
     engineKey?: string
   }>({ open: false, mode: 'file', title: '', initialPath: '' })
+
+  useEffect(() => {
+    api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
+    api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
+  }, [])
+
+  const hasRunningInstall = installJobs.some((j) => j.status === 'running')
+
+  useEffect(() => {
+    if (!hasRunningInstall) return
+    const id = setInterval(async () => {
+      try {
+        const jobs = await api.getEngineInstallJobs()
+        setInstallJobs(jobs)
+        if (!jobs.some((j) => j.status === 'running')) {
+          await onAutodetect()
+          setDraft(await api.getSettings())
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 1500)
+    return () => clearInterval(id)
+  }, [hasRunningInstall, onAutodetect])
+
+  const handleInstall = async (eid: EngineId) => {
+    setInstallErr('')
+    try {
+      await api.installEngine(eid)
+      setInstallJobs(await api.getEngineInstallJobs())
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : `No se pudo instalar ${eid}`)
+    }
+  }
 
   const handleSave = async () => {
     await onSave(draft)
@@ -120,28 +157,61 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {engineLabels.map((item) => (
-            <div className="field" key={item.key}>
-              <label>{item.label}</label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="input mono"
-                  placeholder={item.placeholder}
-                  value={draft.engine_paths[item.key] || ''}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      engine_paths: { ...prev.engine_paths, [item.key]: e.target.value },
-                    }))
-                  }
-                />
-                <button className="btn" type="button" onClick={() => pickExe(item.key)}>
-                  <FolderOpen size={14} /> Buscar...
-                </button>
+          {engineLabels.map((item) => {
+            const cat = installCatalog.find((c) => c.engine === item.key)
+            const runningJob = installJobs.find((j) => j.engine === item.key && j.status === 'running')
+            const missing = !(draft.engine_paths[item.key] || '').trim()
+            return (
+              <div className="field" key={item.key}>
+                <label>{item.label}</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="input mono"
+                    placeholder={item.placeholder}
+                    value={draft.engine_paths[item.key] || ''}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        engine_paths: { ...prev.engine_paths, [item.key]: e.target.value },
+                      }))
+                    }
+                  />
+                  <button className="btn" type="button" onClick={() => pickExe(item.key)}>
+                    <FolderOpen size={14} /> Buscar...
+                  </button>
+                  {missing && cat?.supported && (
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      disabled={Boolean(runningJob)}
+                      title={cat.command_preview}
+                      onClick={() => handleInstall(item.key as EngineId)}
+                    >
+                      <Download size={14} /> {runningJob ? 'Instalando...' : 'Instalar'}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
+
+        {installErr && (
+          <div className="alert-banner" style={{ marginTop: 10 }}>
+            {installErr}
+          </div>
+        )}
+
+        {installJobs.length > 0 && (
+          <div style={{ marginTop: 12, border: '1px solid var(--border-subtle)', borderRadius: 10, padding: '10px 12px', background: 'rgba(0,0,0,0.25)' }}>
+            <div className="mono" style={{ fontSize: 12, marginBottom: 6 }}>
+              Última instalación ({installJobs[0].engine}): <strong>{installJobs[0].status}</strong>
+            </div>
+            <pre className="mono" style={{ margin: 0, fontSize: 11, maxHeight: 130, overflowY: 'auto', whiteSpace: 'pre-wrap', color: 'var(--text-secondary)' }}>
+              {installJobs[0].logs.slice(-20).join('\n')}
+            </pre>
+          </div>
+        )}
       </div>
 
       <div className="two-col">

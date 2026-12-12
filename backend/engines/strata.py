@@ -13,6 +13,7 @@ from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
     format_cmd_preview,
+    parse_basalt_metrics_json,
     run_version_probe,
     split_extra_args,
 )
@@ -151,14 +152,8 @@ class StrataAdapter(BaseEngineAdapter):
             mr = await client.get(f"{base_url}/metrics", headers={"Accept": "application/json"}, timeout=1.5)
             if mr.status_code == 200:
                 m = mr.json()
-                live = m.get("live") or {}
-                totals = m.get("totals") or {}
-                last_req = m.get("last") or {}
-                out["decode_tps"] = float(live.get("decode_tps") or last_req.get("decode_tps") or 0.0)
-                out["prefill_tps"] = float(live.get("prefill_tps") or last_req.get("prefill_tps") or 0.0)
-                out["total_prompt_tokens"] = int(totals.get("prompt_tokens") or totals.get("in_tokens") or 0)
-                out["total_output_tokens"] = int(totals.get("completion_tokens") or totals.get("out_tokens") or 0)
-                out["total_requests"] = int(totals.get("requests") or 0)
+                if isinstance(m, dict):
+                    out.update(parse_basalt_metrics_json(m))
         except Exception:
             pass
         return out

@@ -22,7 +22,8 @@ def test_config_store_dev_vs_frozen_paths(monkeypatch, tmp_path: Path):
     assert config_store.is_frozen() is False
     assert config_store.default_data_dir() == config_store.ROOT_DIR / "data"
 
-    # Frozen mode
+    # Frozen mode (Windows path resolution)
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "meipass"), raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))

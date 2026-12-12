@@ -1,0 +1,521 @@
+"""One-click installer jobs and platform catalogs for inference engines."""
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import httpx
+from pydantic import BaseModel, Field
+
+from backend.config_store import ConfigStore, detect_default_engine_paths, platform_key
+from backend.models import EngineId
+
+
+class EngineInstallCatalogItem(BaseModel):
+    engine: EngineId
+    name: str
+    supported: bool = True
+    method: str
+    command_preview: str
+    notes: str = ""
+
+
+class EngineInstallJob(BaseModel):
+    id: str
+    engine: EngineId
+    status: str = "running"  # running | completed | failed
+    command_preview: str = ""
+    logs: list[str] = Field(default_factory=list)
+    binary_path: str = ""
+    error: str = ""
+    started_at: float = 0.0
+    finished_at: Optional[float] = None
+
+
+def _has_nvidia_gpu() -> bool:
+    return shutil.which("nvidia-smi") is not None
+
+
+def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalogItem]:
+    """Return platform-appropriate installation instructions/methods for each engine."""
+    p = plat or platform_key()
+    arch = platform.machine().lower()
+    is_arm = arch in ("arm64", "aarch64")
+
+    if p == "windows":
+        has_wsl = shutil.which("wsl") is not None
+        return [
+            EngineInstallCatalogItem(
+                engine="basalt",
+                name="Basalt",
+                supported=not is_arm or True,
+                method="github_release",
+                command_preview="Descarga release oficial de jesdga95/basalt -> data/engines/basalt",
+                notes="Requiere GPU NVIDIA Blackwell (CUDA 13).",
+            ),
+            EngineInstallCatalogItem(
+                engine="strata",
+                name="Strata",
+                supported=True,
+                method="script",
+                command_preview="irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex",
+                notes="Instalación oficial sin permisos de administrador.",
+            ),
+            EngineInstallCatalogItem(
+                engine="llamacpp",
+                name="llama.cpp",
+                supported=True,
+                method="github_release",
+                command_preview="Descarga release oficial ggml-org/llama.cpp -> data/engines/llamacpp",
+                notes="Incluye llama-server.exe (CUDA si hay NVIDIA o Vulkan/CPU).",
+            ),
+            EngineInstallCatalogItem(
+                engine="vllm",
+                name="vLLM",
+                supported=has_wsl,
+                method="wsl_pip" if has_wsl else "unsupported",
+                command_preview="wsl -- bash -lc 'python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install vllm'",
+                notes="Se instala dentro de tu distro WSL2 por defecto." if has_wsl else "Instala primero WSL2 (`wsl --install`) para usar vLLM en Windows.",
+            ),
+            EngineInstallCatalogItem(
+                engine="ollama",
+                name="Ollama",
+                supported=True,
+                method="winget",
+                command_preview="winget install --id Ollama.Ollama --accept-package-agreements --accept-source-agreements",
+                notes="Instalador oficial mediante winget.",
+            ),
+        ]
+
+    if p == "darwin":
+        return [
+            EngineInstallCatalogItem(
+                engine="basalt",
+                name="Basalt",
+                supported=False,
+                method="unsupported",
+                command_preview="No disponible en macOS (solo NVIDIA CUDA Windows/Linux)",
+                notes="Usa llama.cpp, Ollama o Strata con aceleración Metal en Apple Silicon.",
+            ),
+            EngineInstallCatalogItem(
+                engine="strata",
+                name="Strata",
+                supported=True,
+                method="script",
+                command_preview="curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
+                notes="Instalación oficial de Strata Terminal.",
+            ),
+            EngineInstallCatalogItem(
+                engine="llamacpp",
+                name="llama.cpp",
+                supported=True,
+                method="brew",
+                command_preview="brew install llama.cpp",
+                notes="Incluye soporte nativo Metal via Homebrew.",
+            ),
+            EngineInstallCatalogItem(
+                engine="vllm",
+                name="vLLM",
+                supported=False,
+                method="unsupported",
+                command_preview="No soportado oficialmente en GPU macOS",
+                notes="Recomendado llama.cpp u Ollama con Metal en macOS.",
+            ),
+            EngineInstallCatalogItem(
+                engine="ollama",
+                name="Ollama",
+                supported=True,
+                method="brew",
+                command_preview="brew install ollama",
+                notes="Instala el CLI/daemon de Ollama con Homebrew.",
+            ),
+        ]
+
+    # Linux
+    return [
+        EngineInstallCatalogItem(
+            engine="basalt",
+            name="Basalt",
+            supported=True,
+            method="github_release",
+            command_preview="Descarga release oficial de jesdga95/basalt -> data/engines/basalt",
+            notes="Requiere GPU NVIDIA Blackwell + glibc 2.38+.",
+        ),
+        EngineInstallCatalogItem(
+            engine="strata",
+            name="Strata",
+            supported=True,
+            method="script",
+            command_preview="curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
+            notes="Instalación oficial sin root.",
+        ),
+        EngineInstallCatalogItem(
+            engine="llamacpp",
+            name="llama.cpp",
+            supported=True,
+            method="github_release",
+            command_preview="Descarga release oficial ggml-org/llama.cpp -> data/engines/llamacpp",
+            notes="Descarga el binario Linux precompilado y lo registra automáticamente.",
+        ),
+        EngineInstallCatalogItem(
+            engine="vllm",
+            name="vLLM",
+            supported=True,
+            method="pip_venv",
+            command_preview="python3 -m venv data/engines/vllm-venv && pip install vllm",
+            notes="Entorno virtual aislado en el directorio de datos de OmniLLm.",
+        ),
+        EngineInstallCatalogItem(
+            engine="ollama",
+            name="Ollama",
+            supported=True,
+            method="script",
+            command_preview="curl -fsSL https://ollama.com/install.sh | sh",
+            notes="Script oficial de instalación de Ollama para Linux.",
+        ),
+    ]
+
+
+class EngineInstallerService:
+    """Runs engine installation scripts/downloads asynchronously and updates settings."""
+
+    def __init__(self, store: ConfigStore, on_complete: Optional[Callable[[], None]] = None) -> None:
+        self._store = store
+        self._on_complete = on_complete
+        self._jobs: dict[str, EngineInstallJob] = {}
+        self._lock = threading.Lock()
+
+    def list_jobs(self) -> list[EngineInstallJob]:
+        with self._lock:
+            jobs = [j.model_copy(deep=True) for j in self._jobs.values()]
+        jobs.sort(key=lambda j: j.started_at, reverse=True)
+        return jobs
+
+    def start_install(self, engine_id: EngineId) -> EngineInstallJob:
+        plat = platform_key()
+        item = next((c for c in get_install_catalog(plat) if c.engine == engine_id), None)
+        if item is None or not item.supported:
+            detail = item.notes if item else f"Motor {engine_id} no soportado en {plat}"
+            raise ValueError(detail or f"Instalación automática no disponible para {engine_id} en {plat}")
+
+        with self._lock:
+            for existing in self._jobs.values():
+                if existing.engine == engine_id and existing.status == "running":
+                    return existing.model_copy(deep=True)
+
+            job = EngineInstallJob(
+                id=uuid.uuid4().hex[:10],
+                engine=engine_id,
+                status="running",
+                command_preview=item.command_preview,
+                logs=[f"[installer] Iniciando instalación de {item.name} ({plat})..."],
+                started_at=time.time(),
+            )
+            self._jobs[job.id] = job
+
+        t = threading.Thread(target=self._run_job, args=(job.id, item, plat), daemon=True)
+        t.start()
+        return job.model_copy(deep=True)
+
+    def _append_log(self, job_id: str, line: str) -> None:
+        clean = line.rstrip()
+        if not clean:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.logs.append(clean)
+                if len(job.logs) > 400:
+                    job.logs = job.logs[-400:]
+
+    def _run_subprocess(self, job_id: str, argv: list[str], cwd: Optional[Path] = None) -> int:
+        self._append_log(job_id, f"$ {' '.join(argv)}")
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if cwd is not None:
+            popen_kwargs["cwd"] = str(cwd)
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(argv, **popen_kwargs)
+        if proc.stdout is not None:
+            for line in iter(proc.stdout.readline, ""):
+                self._append_log(job_id, line)
+        return proc.wait()
+
+    def _download_github_release_engine(
+        self,
+        job_id: str,
+        repo: str,
+        engine_dir: Path,
+        binary_names: tuple[str, ...],
+        plat: str,
+        prefer_cuda: bool = False,
+    ) -> str:
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+        self._append_log(job_id, f"[installer] Consultando último release en {api_url}...")
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "OmniLLm-Installer"}
+        with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+            r = client.get(api_url, headers=headers)
+            r.raise_for_status()
+            rel = r.json()
+
+        assets = rel.get("assets") or []
+        tag = rel.get("tag_name") or "latest"
+        self._append_log(job_id, f"[installer] Release encontrado: {tag} ({len(assets)} archivos)")
+
+        arch = platform.machine().lower()
+        is_arm = arch in ("arm64", "aarch64")
+
+        def score_asset(asset: dict[str, Any]) -> int:
+            name = str(asset.get("name") or "").lower()
+            if not (name.endswith(".zip") or name.endswith(".tar.gz") or name.endswith(".tgz")):
+                return -1000
+            if plat == "windows":
+                if "win" not in name and "windows" not in name:
+                    return -500
+                if "arm64" in name and not is_arm:
+                    return -400
+                if is_arm and "arm64" not in name:
+                    return -300
+                score = 50
+                if prefer_cuda and ("cudart" in name or "cuda" in name or "cu12" in name or "cu13" in name):
+                    # cudart-only zips don't include llama-server; prefer main cuda zip
+                    score += 5 if "cudart" in name else 40
+                elif "vulkan" in name:
+                    score += 20
+                elif "cpu" in name or "x64" in name:
+                    score += 10
+                if "llama" in name and "bin" in name:
+                    score += 30
+                return score
+            else:
+                if "linux" not in name and "ubuntu" not in name:
+                    return -500
+                if is_arm and ("arm64" not in name and "aarch64" not in name):
+                    return -300
+                if not is_arm and ("arm64" in name or "aarch64" in name):
+                    return -300
+                score = 50
+                if prefer_cuda and "cuda" in name:
+                    score += 35
+                elif "vulkan" in name:
+                    score += 20
+                if "x64" in name or "x86_64" in name:
+                    score += 10
+                return score
+
+        ranked = sorted(assets, key=score_asset, reverse=True)
+        chosen = ranked[0] if ranked and score_asset(ranked[0]) > 0 else None
+        if chosen is None:
+            raise RuntimeError(
+                f"No se encontró un paquete precompilado compatible con {plat}/{arch} en {repo} ({tag})."
+            )
+
+        dl_url = str(chosen["browser_download_url"])
+        asset_name = str(chosen["name"])
+        engine_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = engine_dir / asset_name
+        self._append_log(job_id, f"[installer] Descargando {asset_name}...")
+
+        with httpx.Client(follow_redirects=True, timeout=None) as client:
+            with client.stream("GET", dl_url, headers=headers) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length") or 0)
+                downloaded = 0
+                last_pct = -10
+                with archive_path.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = int((downloaded * 100) / total)
+                            if pct >= last_pct + 20:
+                                last_pct = pct
+                                self._append_log(
+                                    job_id,
+                                    f"[installer] Progreso descarga: {pct}% ({downloaded // (1024 * 1024)} MiB)",
+                                )
+
+        self._append_log(job_id, f"[installer] Extrayendo {asset_name} en {engine_dir}...")
+        if asset_name.lower().endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(engine_dir)
+        else:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(engine_dir)
+        try:
+            archive_path.unlink()
+        except OSError:
+            pass
+
+        for target_name in binary_names:
+            for candidate in engine_dir.rglob(target_name):
+                if candidate.is_file():
+                    if os.name != "nt":
+                        try:
+                            candidate.chmod(candidate.stat().st_mode | 0o755)
+                        except OSError:
+                            pass
+                    return str(candidate)
+        raise RuntimeError(f"Archivo extraído en {engine_dir}, pero no se encontró {binary_names[0]}.")
+
+    def _run_job(self, job_id: str, item: EngineInstallCatalogItem, plat: str) -> None:
+        engines_root = self._store.data_dir / "engines"
+        engines_root.mkdir(parents=True, exist_ok=True)
+        found_bin = ""
+
+        try:
+            if item.engine == "strata":
+                if plat == "windows":
+                    rc = self._run_subprocess(
+                        job_id,
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            "irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex",
+                        ],
+                    )
+                else:
+                    rc = self._run_subprocess(
+                        job_id,
+                        [
+                            "sh",
+                            "-c",
+                            "curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
+                        ],
+                    )
+                if rc != 0:
+                    raise RuntimeError(f"El instalador de Strata terminó con código {rc}")
+
+            elif item.engine == "ollama":
+                if plat == "windows":
+                    rc = self._run_subprocess(
+                        job_id,
+                        [
+                            "winget",
+                            "install",
+                            "--id",
+                            "Ollama.Ollama",
+                            "--accept-package-agreements",
+                            "--accept-source-agreements",
+                            "--silent",
+                        ],
+                    )
+                elif plat == "darwin":
+                    rc = self._run_subprocess(job_id, ["brew", "install", "ollama"])
+                else:
+                    rc = self._run_subprocess(
+                        job_id,
+                        ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"],
+                    )
+                if rc != 0:
+                    raise RuntimeError(f"La instalación de Ollama falló con código {rc}")
+
+            elif item.engine == "llamacpp":
+                if plat == "darwin":
+                    rc = self._run_subprocess(job_id, ["brew", "install", "llama.cpp"])
+                    if rc != 0:
+                        raise RuntimeError(f"brew install llama.cpp falló con código {rc}")
+                else:
+                    bins = ("llama-server.exe",) if plat == "windows" else ("llama-server",)
+                    found_bin = self._download_github_release_engine(
+                        job_id,
+                        "ggml-org/llama.cpp",
+                        engines_root / "llamacpp",
+                        bins,
+                        plat,
+                        prefer_cuda=_has_nvidia_gpu(),
+                    )
+
+            elif item.engine == "basalt":
+                bins = ("basalt.exe",) if plat == "windows" else ("basalt",)
+                found_bin = self._download_github_release_engine(
+                    job_id,
+                    "jesdga95/basalt",
+                    engines_root / "basalt",
+                    bins,
+                    plat,
+                    prefer_cuda=True,
+                )
+
+            elif item.engine == "vllm":
+                if plat == "windows":
+                    rc = self._run_subprocess(
+                        job_id,
+                        [
+                            "wsl",
+                            "--",
+                            "bash",
+                            "-lc",
+                            "python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install --upgrade pip vllm",
+                        ],
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"La instalación de vLLM en WSL2 falló con código {rc}")
+                    s = self._store.get_settings()
+                    s.vllm_use_wsl = True
+                    s.vllm_wsl_python = "$HOME/.omnillm-vllm/bin/vllm"
+                    self._store.save_settings(s)
+                    found_bin = "wsl:~/.omnillm-vllm/bin/vllm"
+                else:
+                    venv_dir = engines_root / "vllm-venv"
+                    rc = self._run_subprocess(job_id, [sys.executable, "-m", "venv", str(venv_dir)])
+                    if rc != 0:
+                        raise RuntimeError(f"No se pudo crear el entorno virtual para vLLM (código {rc})")
+                    pip_bin = venv_dir / "bin" / "pip"
+                    rc = self._run_subprocess(job_id, [str(pip_bin), "install", "--upgrade", "pip", "vllm"])
+                    if rc != 0:
+                        raise RuntimeError(f"pip install vllm falló con código {rc}")
+                    vllm_bin = venv_dir / "bin" / "vllm"
+                    if vllm_bin.exists():
+                        found_bin = str(vllm_bin)
+
+            # Auto-discover binary and persist in settings
+            detected = detect_default_engine_paths(data_dir=self._store.data_dir)
+            resolved = found_bin or detected.get(item.engine, "")
+            if resolved and not resolved.startswith("wsl:"):
+                settings = self._store.get_settings()
+                settings.engine_paths[item.engine] = resolved
+                self._store.save_settings(settings)
+
+            self._append_log(
+                job_id,
+                f"[installer] Instalación completada. Binario: {resolved or 'detectado en PATH'}",
+            )
+            with self._lock:
+                job = self._jobs[job_id]
+                job.status = "completed"
+                job.binary_path = resolved
+                job.finished_at = time.time()
+            if self._on_complete is not None:
+                try:
+                    self._on_complete()
+                except Exception:
+                    pass
+        except Exception as exc:
+            err = str(exc)
+            self._append_log(job_id, f"[installer] ERROR: {err}")
+            with self._lock:
+                job = self._jobs[job_id]
+                job.status = "failed"
+                job.error = err
+                job.finished_at = time.time()

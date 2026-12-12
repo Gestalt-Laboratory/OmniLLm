@@ -3,6 +3,7 @@ import {
   BookmarkPlus,
   CheckCircle2,
   Cpu,
+  Download,
   FolderOpen,
   Layers,
   Play,
@@ -16,6 +17,8 @@ import { api, formatBytes } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
 import {
   EngineId,
+  EngineInstallCatalogItem,
+  EngineInstallJob,
   EnginePreviewResponse,
   EngineStatus,
   LaunchConfig,
@@ -34,6 +37,7 @@ interface LauncherPageProps {
   onStart: (cfg: LaunchConfig) => Promise<void>
   onStop: () => Promise<void>
   onPresetsChanged: () => Promise<void>
+  onEnginesChanged: () => Promise<void>
 }
 
 const CONTEXT_QUICK = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
@@ -48,6 +52,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   onStart,
   onStop,
   onPresetsChanged,
+  onEnginesChanged,
 }) => {
   const [showAllModels, setShowAllModels] = useState(false)
   const [preview, setPreview] = useState<EnginePreviewResponse | null>(null)
@@ -55,6 +60,42 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [browserTarget, setBrowserTarget] = useState<'model' | 'mmproj' | null>(null)
+  const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
+  const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
+  const [installErr, setInstallErr] = useState('')
+
+  useEffect(() => {
+    api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
+    api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
+  }, [])
+
+  const hasRunningInstall = installJobs.some((j) => j.status === 'running')
+
+  useEffect(() => {
+    if (!hasRunningInstall) return
+    const id = setInterval(async () => {
+      try {
+        const jobs = await api.getEngineInstallJobs()
+        setInstallJobs(jobs)
+        if (!jobs.some((j) => j.status === 'running')) {
+          await onEnginesChanged()
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 1500)
+    return () => clearInterval(id)
+  }, [hasRunningInstall, onEnginesChanged])
+
+  const handleInstallEngine = async (eid: EngineId) => {
+    setInstallErr('')
+    try {
+      await api.installEngine(eid)
+      setInstallJobs(await api.getEngineInstallJobs())
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : `No se pudo instalar ${eid}`)
+    }
+  }
 
   const activeEngine = useMemo(
     () => engines.find((e) => e.id === config.engine) ?? engines[0],
@@ -170,15 +211,21 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         <div className="engine-grid">
           {engines.map((eng) => {
             const selected = eng.id === config.engine
+            const cat = installCatalog.find((c) => c.engine === eng.id)
+            const job = installJobs.find((j) => j.engine === eng.id && j.status === 'running')
             return (
-              <button
+              <div
                 key={eng.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => selectEngine(eng.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') selectEngine(eng.id)
+                }}
                 className={`engine-card ${selected ? 'selected' : ''}`}
-                style={{ color: selected ? eng.capability.accent : 'var(--text-primary)' }}
+                style={{ color: selected ? eng.capability.accent : 'var(--text-primary)', cursor: 'pointer' }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <strong style={{ fontSize: 15 }}>{eng.name}</strong>
                   <span className={`pill ${eng.installed ? 'ok' : 'warn'}`} style={{ fontSize: 11, padding: '2px 8px' }}>
                     {eng.installed ? (eng.wsl_enabled ? 'WSL2' : 'Listo') : 'No instalado'}
@@ -187,17 +234,59 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
                   {eng.capability.tagline}
                 </div>
-                <div className="chip-row">
-                  {eng.supported_formats.map((f) => (
-                    <span key={f} className="chip mono">
-                      .{f}
-                    </span>
-                  ))}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 'auto' }}>
+                  <div className="chip-row">
+                    {eng.supported_formats.map((f) => (
+                      <span key={f} className="chip mono">
+                        .{f}
+                      </span>
+                    ))}
+                  </div>
+                  {!eng.installed && cat?.supported && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={Boolean(job)}
+                      title={cat.command_preview}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleInstallEngine(eng.id)
+                      }}
+                    >
+                      <Download size={12} />
+                      {job ? 'Instalando...' : 'Instalar'}
+                    </button>
+                  )}
                 </div>
-              </button>
+              </div>
             )
           })}
         </div>
+
+        {installErr && (
+          <div className="alert-banner" style={{ marginTop: 10 }}>
+            {installErr}
+          </div>
+        )}
+
+        {installJobs.length > 0 && (installJobs[0].status === 'running' || Date.now() / 1000 - (installJobs[0].finished_at || 0) < 300) && (
+          <div style={{ marginTop: 12, border: '1px solid var(--border-subtle)', borderRadius: 10, padding: '10px 12px', background: 'rgba(0,0,0,0.25)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <span className="mono" style={{ fontSize: 12 }}>
+                Instalador ({installJobs[0].engine}) · estado:{' '}
+                <strong style={{ color: installJobs[0].status === 'completed' ? 'var(--emerald)' : installJobs[0].status === 'failed' ? 'var(--rose)' : 'var(--cyan)' }}>
+                  {installJobs[0].status}
+                </strong>
+              </span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {installJobs[0].command_preview}
+              </span>
+            </div>
+            <pre className="mono" style={{ margin: 0, fontSize: 11, maxHeight: 140, overflowY: 'auto', whiteSpace: 'pre-wrap', color: 'var(--text-secondary)' }}>
+              {installJobs[0].logs.slice(-25).join('\n')}
+            </pre>
+          </div>
+        )}
       </div>
 
       {/* 2. Model selection + presets */}

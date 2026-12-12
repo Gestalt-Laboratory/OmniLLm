@@ -30,7 +30,8 @@ jobs:
           cd ..
           .\.venv\Scripts\python.exe -m pytest tests -v
           .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\OmniLLm.spec
-      - name: Build Inno Setup installer
+          .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\MicroHarness.spec
+      - name: Build Inno Setup installers
         run: |
           $iscc = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -47,6 +48,7 @@ jobs:
           }
           if (-not $iscc) { throw "ISCC.exe not found" }
           & $iscc packaging\OmniLLm.iss
+          & $iscc packaging\MicroHarness.iss
       - uses: actions/upload-artifact@v4
         with:
           name: OmniLLm-windows-x64
@@ -75,6 +77,7 @@ jobs:
           cd ..
           ./.venv/bin/python -m pytest tests -v
           SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
+          SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: OmniLLm-macos-arm64
@@ -108,6 +111,7 @@ jobs:
           cd ..
           ./.venv/bin/python -m pytest tests -v
           SKIP_FRONTEND=1 bash packaging/linux/build_linux.sh
+          SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: OmniLLm-linux-x86_64
