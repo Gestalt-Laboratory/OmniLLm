@@ -676,12 +676,16 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
                 return FileResponse(str(ico))
             raise HTTPException(status_code=404, detail="Not found")
 
+        dist_root = FRONTEND_DIST.resolve()
+
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.startswith("api/") or full_path.startswith("ws/"):
                 raise HTTPException(status_code=404, detail="Not found")
-            candidate = FRONTEND_DIST / full_path
-            if full_path and candidate.exists() and candidate.is_file():
+            # uvicorn decodes %2e/%2f and pathlib drops the base for absolute paths ("//etc/passwd"):
+            # serve only files that resolve inside the frontend build.
+            candidate = (dist_root / full_path.lstrip("/\\")).resolve()
+            if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(str(candidate))
             return FileResponse(str(FRONTEND_DIST / "index.html"))
 

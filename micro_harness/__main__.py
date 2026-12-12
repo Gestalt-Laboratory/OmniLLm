@@ -172,14 +172,18 @@ def build_standalone_app(
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
+        dist_root = dist.resolve()
+
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="Endpoint no encontrado")
-            candidate = dist / full_path
-            if full_path and candidate.exists() and candidate.is_file():
+            # uvicorn decodes %2e/%2f and pathlib drops the base for absolute paths ("//etc/passwd"):
+            # serve only files that resolve inside dist.
+            candidate = (dist_root / full_path.lstrip("/\\")).resolve()
+            if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(candidate)
-            index_file = dist / "index.html"
+            index_file = dist_root / "index.html"
             if index_file.exists():
                 return FileResponse(index_file)
             raise HTTPException(status_code=404, detail="Frontend no compilado")
