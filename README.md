@@ -2,6 +2,11 @@
 
 **Local Multi-Engine LLM Desktop Orchestrator** — Interfaz de escritorio nativa (Windows, macOS y Linux) para configurar, descargar, lanzar y monitorizar servidores locales de **Basalt**, **Strata**, **llama.cpp**, **vLLM** y **Ollama**.
 
+> 🌐 **Desarrollado por [CBRIAN](https://cbrian.es)** — Consultoría de IA, automatización e implantación de IA privada para empresas.
+> - 🛠️ Página oficial de herramientas: [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
+> - 📝 Guía técnica en el blog: [OmniLLm: Cómo ejecutar y orquestar modelos LLM en local sin depender de la nube](https://blog.cbrian.es/omnillm-orquestador-multimotor-llm-local-open-source.html)
+> - 🤖 Harness agéntico hermano: [MicroHarness](https://github.com/cobraneeo/MicroHarness) ([guía en el blog](https://blog.cbrian.es/microharness-harness-agentico-ligero-transparente-mcp.html))
+
 ## Características
 
 - **Multimotor:** Basalt (`.basalt`), Strata (`.gguf` / `.strata`), llama.cpp (`llama-server`), vLLM (nativo en Linux o WSL2 en Windows) y Ollama.
@@ -111,3 +116,12 @@ chmod +x OmniLLm.sh
   Salida en `release/` (`.tar.gz` portable con `install-linux.sh`, `.deb` si existe `dpkg-deb`, y `.AppImage` si existe `appimagetool`).
 
 También se incluye el workflow de GitHub Actions `.github/workflows/build-installers.yml` para compilar automáticamente los instaladores de Windows, macOS y Linux en la nube.
+
+---
+
+## Más información y soporte empresarial (CBRIAN)
+
+- **Web oficial:** [cbrian.es](https://cbrian.es)
+- **Sección de Herramientas Open Source:** [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
+- **Artículo técnico en el blog:** [OmniLLm en blog.cbrian.es](https://blog.cbrian.es/omnillm-orquestador-multimotor-llm-local-open-source.html)
+- **Implantación privada y consultoría RGPD:** [cbrian.es/#contacto](https://cbrian.es/#contacto)
