@@ -157,7 +157,7 @@ async def test_anthropic_streaming_tool_loop(monkeypatch, tmp_path: Path):
 
 def test_standalone_app_endpoints_and_launcher(tmp_path: Path):
     app = build_standalone_app(agent_dir=tmp_path / "agent", workspace=tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         r_mode = client.get("/api/app/mode")
         assert r_mode.status_code == 200
         assert r_mode.json()["mode"] == "microharness"

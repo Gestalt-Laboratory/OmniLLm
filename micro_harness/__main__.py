@@ -7,15 +7,15 @@ import os
 import string
 import sys
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Iterable, Literal, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from micro_harness.engine import AgentHarness, EndpointInfo
+from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
 
 
@@ -53,6 +53,7 @@ def build_standalone_app(
     model: str = "default",
     api_key: str = "",
     frontend_dist: Optional[Path] = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> FastAPI:
     harness = AgentHarness(agent_dir=agent_dir, default_workspace=workspace)
     ep = EndpointInfo(
@@ -64,13 +65,9 @@ def build_standalone_app(
     )
 
     app = FastAPI(title="MicroHarness Standalone", version="1.0.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
+    # Extra hosts to open it from another machine: MICROHARNESS_ALLOWED_HOSTS=my-pc.local,192.168.1.20
+    app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="MICROHARNESS_ALLOWED_HOSTS")
 
     @app.get("/api/app/mode")
     async def app_mode() -> dict[str, str]:
@@ -262,7 +259,9 @@ def main() -> None:
     workspace = Path(args.workspace).expanduser().resolve()
 
     if args.serve:
-        app = build_standalone_app(agent_dir, workspace, args.base_url, args.model, args.api_key)
+        app = build_standalone_app(
+            agent_dir, workspace, args.base_url, args.model, args.api_key, allowed_hosts=[args.host]
+        )
         uvicorn.run(app, host=args.host, port=args.port)
     else:
         asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))

@@ -180,6 +180,11 @@ def main() -> None:
     parser.add_argument("--browser", action="store_true", help="Open in Edge app window instead of PyWebView")
     args = parser.parse_args()
 
+    # The API only answers local hosts; when listening on another address, allow that one too.
+    # (The middleware reads the variable when the server starts, after `app` was created.)
+    extra_hosts = [h for h in os.environ.get("OMNILLM_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    os.environ["OMNILLM_ALLOWED_HOSTS"] = ",".join([*extra_hosts, args.host])
+
     port = find_free_port(args.host, args.port, strict=args.strict_port)
     url = f"http://{args.host}:{port}/"
     health_url = f"http://{args.host}:{port}/api/system/info"

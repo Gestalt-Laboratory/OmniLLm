@@ -160,6 +160,7 @@ def main() -> None:
         base_url=args.base_url,
         model=args.model,
         api_key=args.api_key,
+        allowed_hosts=[args.host],
     )
 
     port = find_free_port(args.host, args.port, strict=args.strict_port)

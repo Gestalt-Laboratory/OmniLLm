@@ -11,7 +11,7 @@ def test_api_endpoints_end_to_end(tmp_path: Path):
     (models_dir / "Demo-Q4_K_M.gguf").write_bytes(b"gguf-bytes")
 
     app = create_app(data_dir=tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         r_sys = client.get("/api/system/info")
         assert r_sys.status_code == 200
         assert r_sys.json()["ram_total_bytes"] > 0
@@ -73,7 +73,7 @@ def test_fs_browse_and_exact_repo_search(tmp_path: Path, monkeypatch):
     (tmp_path / "readme.txt").write_text("ignore", encoding="utf-8")
 
     app = create_app(data_dir=tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         # Root drives view
         r_root = client.get("/api/fs/browse", params={"path": "", "mode": "folder"})
         assert r_root.status_code == 200

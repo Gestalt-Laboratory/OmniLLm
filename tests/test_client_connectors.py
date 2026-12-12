@@ -132,7 +132,7 @@ def test_clients_api_endpoints_with_tmp_overrides(tmp_path: Path, monkeypatch):
         "deepseek-harness": dsh_path,
     }
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         r_status = client.get("/api/clients/status")
         assert r_status.status_code == 200
         assert r_status.json()["opencode"]["config_path"] == str(oc_path)

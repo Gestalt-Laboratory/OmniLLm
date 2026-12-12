@@ -185,7 +185,7 @@ def test_select_webview_gui():
 
 def test_api_system_info_includes_platform_system(tmp_path: Path):
     app = create_app(data_dir=tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         r = client.get("/api/system/info")
         assert r.status_code == 200
         body = r.json()

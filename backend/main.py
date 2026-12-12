@@ -10,12 +10,11 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Iterable, Literal, Optional
 
 import httpx
 import psutil
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -46,6 +45,7 @@ from backend.services.native_dialogs import pick_file, pick_folder
 from backend.services.process_manager import ProcessManager
 from backend.services.telemetry import TelemetryService, query_gpus
 from micro_harness import AgentHarness, EndpointInfo
+from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
 
 def resolve_frontend_dist() -> Path:
@@ -64,7 +64,7 @@ class PresetSaveBody(BaseModel):
     config: LaunchConfig
 
 
-def create_app(data_dir: Optional[Path] = None) -> FastAPI:
+def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = ()) -> FastAPI:
     store = ConfigStore(data_dir=data_dir)
     proc_mgr = ProcessManager(runtime_dir=store.runtime_dir)
 
@@ -120,13 +120,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             proc_mgr.stop_engine(store.get_settings())
 
     app = FastAPI(title="OmniLLm", version="1.0.0", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
+    # Extra hosts to open it from another machine: OMNILLM_ALLOWED_HOSTS=my-pc.local,192.168.1.20
+    app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="OMNILLM_ALLOWED_HOSTS")
 
     # Store references on app.state for tests/introspection
     app.state.store = store
