@@ -358,7 +358,8 @@ class EngineInstallerService:
                 zf.extractall(engine_dir)
         else:
             with tarfile.open(archive_path, "r:gz") as tf:
-                tf.extractall(engine_dir)
+                # filter="data" rejects absolute paths, `..` and links that leave engine_dir
+                tf.extractall(engine_dir, filter="data")
         try:
             archive_path.unlink()
         except OSError:
