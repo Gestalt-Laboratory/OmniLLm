@@ -1,0 +1,320 @@
+"""Managed inference engine subprocess lifecycle and live log streaming."""
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Optional
+
+import httpx
+import psutil
+
+from backend.engines import get_adapter
+from backend.models import AppSettings, LaunchConfig, ServerState
+
+
+class ProcessManager:
+    """Starts, monitors, and cleanly stops the active inference engine server."""
+
+    def __init__(self, runtime_dir: Path) -> None:
+        self.runtime_dir = runtime_dir
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._state = ServerState(status="stopped")
+        self._logs: deque[str] = deque(maxlen=2000)
+        self._log_subs: set[asyncio.Queue[str]] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._health_task: Optional[asyncio.Task[None]] = None
+        self._current_settings: Optional[AppSettings] = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        if self._health_task is None:
+            self._health_task = loop.create_task(self._health_poll_loop())
+
+    def get_state(self) -> ServerState:
+        with self._lock:
+            return self._state.model_copy(deep=True)
+
+    def get_logs(self) -> list[str]:
+        with self._lock:
+            return list(self._logs)
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self._logs.clear()
+
+    def subscribe_logs(self) -> asyncio.Queue[str]:
+        q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
+        self._log_subs.add(q)
+        return q
+
+    def unsubscribe_logs(self, q: asyncio.Queue[str]) -> None:
+        self._log_subs.discard(q)
+
+    def _emit_log(self, line: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        formatted = f"[{ts}] {line.rstrip()}"
+        with self._lock:
+            self._logs.append(formatted)
+        if self._loop is not None:
+            for q in list(self._log_subs):
+                self._loop.call_soon_threadsafe(self._push_queue, q, formatted)
+
+    @staticmethod
+    def _push_queue(q: asyncio.Queue[str], item: str) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+    def start_engine(self, config: LaunchConfig, settings: AppSettings) -> ServerState:
+        self.stop_engine(settings)
+
+        adapter = get_adapter(config.engine)
+        spec = adapter.build_launch_spec(config, settings, self.runtime_dir)
+        self._current_settings = settings
+
+        for warn in spec.warnings:
+            self._emit_log(f"[omnillm] AVISO: {warn}")
+        self._emit_log(f"[omnillm] Iniciando {adapter.capability.name}: {spec.preview_cmd}")
+
+        popen_kwargs: dict = {
+            "cwd": spec.cwd,
+            "env": spec.env or os.environ.copy(),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(spec.argv, **popen_kwargs)
+        except PermissionError as exc:
+            if sys.platform == "win32":
+                msg = (
+                    "Windows bloqueó el ejecutable mediante Control de aplicaciones / permisos "
+                    f"({exc}). Verifica la firma o desbloquea el binario en Propiedades."
+                )
+            elif sys.platform == "darwin":
+                msg = (
+                    f"macOS bloqueó o denegó la ejecución de {spec.argv[0]} ({exc}). "
+                    f'Ejecuta `chmod +x "{spec.argv[0]}"` o revisa Gatekeeper (`xattr -dr com.apple.quarantine`).'
+                )
+            else:
+                msg = (
+                    f"Sin permisos para ejecutar {spec.argv[0]} ({exc}). "
+                    f'Ejecuta `chmod +x "{spec.argv[0]}"`.'
+                )
+            self._emit_log(f"[omnillm] ERROR: {msg}")
+            with self._lock:
+                self._state = ServerState(
+                    status="error",
+                    engine=config.engine,
+                    model_name=config.model_name or Path(config.model_path).name,
+                    model_path=config.model_path,
+                    api_url=spec.api_base_url,
+                    health_url=spec.health_url,
+                    preview_cmd=spec.preview_cmd,
+                    error=msg,
+                    config=config,
+                )
+            return self.get_state()
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if os.name == "nt" and winerr in (4551, 1260, 5):
+                msg = (
+                    "Windows Control de aplicaciones bloqueó el ejecutable "
+                    f"(WinError {winerr}): {spec.argv[0]}"
+                )
+            else:
+                msg = f"No se pudo iniciar el motor ({spec.argv[0]}): {exc}"
+            self._emit_log(f"[omnillm] ERROR: {msg}")
+            with self._lock:
+                self._state = ServerState(
+                    status="error",
+                    engine=config.engine,
+                    model_name=config.model_name or Path(config.model_path).name,
+                    model_path=config.model_path,
+                    api_url=spec.api_base_url,
+                    health_url=spec.health_url,
+                    preview_cmd=spec.preview_cmd,
+                    error=msg,
+                    config=config,
+                )
+            return self.get_state()
+
+        with self._lock:
+            self._proc = proc
+            self._state = ServerState(
+                status="starting",
+                engine=config.engine,
+                model_name=config.model_name or Path(config.model_path).name,
+                model_path=config.model_path,
+                pid=proc.pid,
+                api_url=spec.api_base_url,
+                health_url=spec.health_url,
+                preview_cmd=spec.preview_cmd,
+                started_at=time.time(),
+                error="",
+                config=config,
+            )
+
+        threading.Thread(target=self._read_output, args=(proc,), daemon=True).start()
+        return self.get_state()
+
+    def _read_output(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is not None:
+            for line in iter(proc.stdout.readline, ""):
+                self._emit_log(line)
+                low = line.lower()
+                if "loading" in low or "planning weight" in low or "placed" in low:
+                    with self._lock:
+                        if self._proc is proc and self._state.status == "starting":
+                            self._state.status = "loading"
+                elif "weights  loaded" in low or "server is listening" in low or "application startup complete" in low:
+                    with self._lock:
+                        if self._proc is proc and self._state.status in ("starting", "loading"):
+                            self._state.status = "running"
+
+        rc = proc.wait()
+        self._emit_log(f"[omnillm] Proceso finalizado con código {rc}")
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+                if self._state.status != "stopped":
+                    if rc != 0:
+                        self._state.status = "error"
+                        if not self._state.error:
+                            self._state.error = f"El motor se detuvo inesperadamente (código {rc}). Revisa la consola."
+                    else:
+                        self._state.status = "stopped"
+                    self._state.pid = None
+
+    def stop_engine(self, settings: Optional[AppSettings] = None) -> ServerState:
+        cfg: Optional[LaunchConfig] = None
+        with self._lock:
+            proc = self._proc
+            cfg = self._state.config
+            prev_engine = self._state.engine
+            self._state.status = "stopped"
+            self._state.pid = None
+            self._proc = None
+
+        if prev_engine and (settings or self._current_settings):
+            try:
+                get_adapter(prev_engine).stop_extra(cfg, settings or self._current_settings)  # type: ignore[arg-type]
+            except Exception:
+                pass
+
+        if proc is not None and proc.poll() is None:
+            self._emit_log(f"[omnillm] Deteniendo proceso PID {proc.pid}...")
+            descendants: list[psutil.Process] = []
+            parent_ps: Optional[psutil.Process] = None
+            pgid: Optional[int] = None
+            if os.name != "nt" and hasattr(os, "getpgid"):
+                try:
+                    pgid = os.getpgid(proc.pid)
+                except Exception:
+                    pgid = None
+            try:
+                parent_ps = psutil.Process(proc.pid)
+                descendants = parent_ps.children(recursive=True)
+            except Exception:
+                pass
+
+            for child in descendants:
+                try:
+                    child.terminate()
+                except Exception:
+                    pass
+            if pgid is not None and hasattr(os, "killpg"):
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except Exception:
+                    pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+            to_wait = [*descendants]
+            if parent_ps is not None:
+                to_wait.append(parent_ps)
+            _, alive = psutil.wait_procs(to_wait, timeout=4)
+
+            if alive:
+                if os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            capture_output=True,
+                            timeout=5,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except Exception:
+                        pass
+                elif pgid is not None and hasattr(os, "killpg"):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except Exception:
+                        pass
+                for rem in alive:
+                    try:
+                        rem.kill()
+                    except Exception:
+                        pass
+
+        self._emit_log("[omnillm] Servidor detenido.")
+        return self.get_state()
+
+    async def _health_poll_loop(self) -> None:
+        async with httpx.AsyncClient() as client:
+            while True:
+                try:
+                    with self._lock:
+                        st = self._state
+                        proc = self._proc
+                    if proc is not None and st.health_url and st.status in ("starting", "loading", "running"):
+                        try:
+                            r = await client.get(st.health_url, timeout=1.5)
+                            if r.status_code == 200:
+                                new_status = "running"
+                                try:
+                                    data = r.json()
+                                    if data.get("loading") is True and data.get("loaded") is False:
+                                        new_status = "loading"
+                                    elif data.get("status") == "loading model":
+                                        new_status = "loading"
+                                except Exception:
+                                    pass
+                                with self._lock:
+                                    if self._proc is proc:
+                                        self._state.status = new_status
+                        except Exception:
+                            pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                await asyncio.sleep(1.5)

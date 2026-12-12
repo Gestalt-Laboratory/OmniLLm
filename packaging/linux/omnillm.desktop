@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OmniLLm
+Comment=Local Multi-Engine LLM Orchestrator (Basalt, Strata, llama.cpp, vLLM, Ollama)
+Exec=omnillm
+Icon=omnillm
+Terminal=false
+Categories=Development;Science;Utility;
+Keywords=LLM;AI;Inference;GGUF;Basalt;Strata;Ollama;vLLM;
+StartupWMClass=OmniLLm

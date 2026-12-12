@@ -1,0 +1,339 @@
+import React from 'react'
+import { Activity, CheckCircle2, Copy, Cpu, Flame, Gauge, HardDrive, Plug, RotateCcw, Zap } from 'lucide-react'
+import { api, formatBytes, formatCompactNumber } from '../api'
+import { LogConsole } from '../components/LogConsole'
+import { SparkChart } from '../components/SparkChart'
+import {
+  ClientConfigResult,
+  ClientsStatus,
+  ExternalClientId,
+  ServerState,
+  TelemetrySnapshot,
+} from '../types'
+
+interface DashboardPageProps {
+  history: TelemetrySnapshot[]
+  latest: TelemetrySnapshot
+  serverState: ServerState
+  logs: string[]
+  clientsStatus: ClientsStatus | null
+  clientBusy: ExternalClientId | null
+  clientResult: ClientConfigResult | null
+  clientError: string
+  onConfigureClient: (client: ExternalClientId) => Promise<void>
+  onClearLogs: () => void
+  onResetTokens: () => void
+}
+
+export const DashboardPage: React.FC<DashboardPageProps> = ({
+  history,
+  latest,
+  serverState,
+  logs,
+  clientsStatus,
+  clientBusy,
+  clientResult,
+  clientError,
+  onConfigureClient,
+  onClearLogs,
+  onResetTokens,
+}) => {
+  const gpu = latest.gpus[0]
+  const vramPct = gpu && gpu.vram_total_mib > 0 ? (gpu.vram_used_mib / gpu.vram_total_mib) * 100 : 0
+
+  const tpsSeries = history.map((h) => h.decode_tps)
+  const prefillSeries = history.map((h) => h.prefill_tps)
+  const gpuUtilSeries = history.map((h) => h.gpus[0]?.util_gpu ?? 0)
+  const vramSeries = history.map((h) => {
+    const g = h.gpus[0]
+    return g && g.vram_total_mib > 0 ? (g.vram_used_mib / g.vram_total_mib) * 100 : 0
+  })
+  const cpuSeries = history.map((h) => h.cpu_percent)
+  const ramSeries = history.map((h) => h.ram_percent)
+
+  return (
+    <>
+      {serverState.status === 'error' && serverState.error && (
+        <div className="alert-banner">
+          <div>
+            <strong>Error del servidor ({serverState.engine}):</strong> {serverState.error}
+          </div>
+          <button className="btn btn-sm btn-danger" onClick={() => api.stopEngine()}>
+            Limpiar estado
+          </button>
+        </div>
+      )}
+
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>Velocidad decode</span>
+            <Zap size={15} color="var(--cyan)" />
+          </div>
+          <div className="kpi-value mono" style={{ color: 'var(--cyan)' }}>
+            {latest.decode_tps.toFixed(1)} <span style={{ fontSize: 13, fontWeight: 500 }}>tok/s</span>
+          </div>
+          <div className="kpi-sub mono">
+            Pico: {latest.peak_tps.toFixed(1)} tok/s · TTFT: {latest.last_ttft_ms.toFixed(0)} ms
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>Total tokens</span>
+            <button
+              className="chip"
+              onClick={onResetTokens}
+              title="Reiniciar contadores de sesión"
+              style={{ padding: '2px 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            >
+              <RotateCcw size={11} /> Reset
+            </button>
+          </div>
+          <div className="kpi-value mono" style={{ color: 'var(--violet)' }}>
+            {formatCompactNumber(latest.total_tokens)}
+          </div>
+          <div className="kpi-sub mono">
+            Prompt: {formatCompactNumber(latest.total_prompt_tokens)} · Salida:{' '}
+            {formatCompactNumber(latest.total_output_tokens)}
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>GPU Uso & Térmica</span>
+            <Flame size={15} color="var(--amber)" />
+          </div>
+          <div className="kpi-value mono" style={{ color: 'var(--amber)' }}>
+            {gpu ? `${gpu.util_gpu.toFixed(0)}%` : 'N/A'}
+          </div>
+          <div className="kpi-sub mono">
+            {gpu
+              ? `${gpu.temp_c.toFixed(0)}°C · ${gpu.power_w.toFixed(0)}W / ${gpu.power_limit_w.toFixed(0)}W · ${gpu.sm_clock_mhz.toFixed(0)} MHz`
+              : 'Sin GPU NVIDIA detectada'}
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>VRAM GPU</span>
+            <Gauge size={15} color="var(--emerald)" />
+          </div>
+          <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
+            {gpu ? `${(gpu.vram_used_mib / 1024).toFixed(2)} GiB` : '0 GiB'}
+          </div>
+          <div className="kpi-sub mono">
+            {gpu
+              ? `${vramPct.toFixed(1)}% de ${(gpu.vram_total_mib / 1024).toFixed(2)} GiB · ${gpu.name}`
+              : 'Sin VRAM'}
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>RAM Sistema</span>
+            <HardDrive size={15} color="var(--pink)" />
+          </div>
+          <div className="kpi-value mono" style={{ color: 'var(--pink)' }}>
+            {formatBytes(latest.ram_used_bytes)}
+          </div>
+          <div className="kpi-sub mono">
+            {latest.ram_percent.toFixed(1)}% de {formatBytes(latest.ram_total_bytes)}
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>CPU Uso</span>
+            <Cpu size={15} color="#60a5fa" />
+          </div>
+          <div className="kpi-value mono" style={{ color: '#60a5fa' }}>
+            {latest.cpu_percent.toFixed(1)}%
+          </div>
+          <div className="kpi-sub mono">
+            {latest.cpu_per_core.length} hilos lógicos · Slots activos: {latest.active_slots}
+          </div>
+        </div>
+      </div>
+
+      {/* Conectar Clientes Externos */}
+      <div className="card" style={{ padding: '14px 18px' }}>
+        <div className="card-header" style={{ marginBottom: 10 }}>
+          <div>
+            <h3 className="card-title">
+              <Plug size={16} color="var(--cyan)" />
+              Conectar Clientes Externos
+            </h3>
+            <p className="section-subtitle">
+              {serverState.status === 'running'
+                ? `Escribe automáticamente la configuración del servidor activo (${serverState.api_url}/v1 · ${serverState.model_name}) conservando tus ajustes previos.`
+                : 'Levanta primero un servidor en Lanzador para habilitar la configuración automática en 1 clic.'}
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={serverState.status !== 'running' || clientBusy !== null}
+              onClick={() => onConfigureClient('opencode')}
+              title={clientsStatus?.opencode?.config_path || '~/.config/opencode/opencode.jsonc'}
+            >
+              <Plug size={14} />
+              {clientBusy === 'opencode' ? 'Configurando...' : 'Configurar en OpenCode'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={serverState.status !== 'running' || clientBusy !== null}
+              onClick={() => onConfigureClient('deepseek-harness')}
+              title={clientsStatus?.['deepseek-harness']?.config_path || '~/.dsh/profiles/desktop/cordis.patch.yml'}
+            >
+              <Plug size={14} />
+              {clientBusy === 'deepseek-harness' ? 'Configurando...' : 'Configurar en DeepSeek Harness'}
+            </button>
+          </div>
+        </div>
+
+        {clientsStatus && (
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: clientResult || clientError ? 10 : 0 }}>
+            {(['opencode', 'deepseek-harness'] as ExternalClientId[]).map((cid) => {
+              const info = clientsStatus[cid]
+              if (!info) return null
+              return (
+                <span key={cid} className={`pill ${info.exists ? 'ok' : 'warn'}`} style={{ fontSize: 11.5 }}>
+                  <strong>{info.title}:</strong>
+                  <span className="mono">{info.config_path}</span>
+                </span>
+              )
+            })}
+          </div>
+        )}
+
+        {clientError && (
+          <div className="alert-banner" style={{ marginTop: 6 }}>
+            {clientError}
+          </div>
+        )}
+
+        {clientResult && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: 12,
+              borderRadius: 10,
+              background: 'rgba(52, 211, 153, 0.08)',
+              border: '1px solid rgba(52, 211, 153, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#6ee7b7' }}>
+                <CheckCircle2 size={16} />
+                <strong>{clientResult.title} configurado correctamente</strong>
+                <span className="pill mono">{clientResult.provider} / {clientResult.model_id}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => navigator.clipboard?.writeText(clientResult.preview)}
+              >
+                <Copy size={12} /> Copiar config
+              </button>
+            </div>
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              Archivo: {clientResult.path}
+              {clientResult.backup_path ? ` · Copia de seguridad: ${clientResult.backup_path}` : ''}
+            </div>
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--cyan)' }}>
+                Ver configuración escrita ({clientResult.base_url})
+              </summary>
+              <pre
+                className="mono"
+                style={{
+                  marginTop: 8,
+                  padding: 10,
+                  borderRadius: 8,
+                  background: '#06080d',
+                  overflowX: 'auto',
+                  fontSize: 11.5,
+                  maxHeight: 220,
+                }}
+              >
+                {clientResult.preview}
+              </pre>
+            </details>
+          </div>
+        )}
+      </div>
+
+      <div className="charts-grid">
+        <SparkChart
+          title="Rendimiento de Inferencia"
+          unit=" t/s"
+          series={[
+            { label: 'Decode', color: '#22d3ee', values: tpsSeries },
+            { label: 'Prefill', color: '#a78bfa', values: prefillSeries },
+          ]}
+        />
+        <SparkChart
+          title="GPU Compute y VRAM"
+          unit="%"
+          maxVal={100}
+          series={[
+            { label: 'GPU', color: '#f59e0b', values: gpuUtilSeries },
+            { label: 'VRAM', color: '#34d399', values: vramSeries },
+          ]}
+        />
+        <SparkChart
+          title="CPU y Memoria RAM"
+          unit="%"
+          maxVal={100}
+          series={[
+            { label: 'CPU', color: '#60a5fa', values: cpuSeries },
+            { label: 'RAM', color: '#f472b6', values: ramSeries },
+          ]}
+        />
+      </div>
+
+      {latest.gpus.length > 0 && (
+        <div className="card" style={{ padding: '14px 18px' }}>
+          <div className="card-header" style={{ marginBottom: 10 }}>
+            <h3 className="card-title">
+              <Activity size={16} color="var(--emerald)" />
+              Detalle de GPUs detectadas
+            </h3>
+            <span className="pill mono">KV cache usada: {latest.kv_used_pct.toFixed(1)}%</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {latest.gpus.map((g) => {
+              const pct = g.vram_total_mib > 0 ? (g.vram_used_mib / g.vram_total_mib) * 100 : 0
+              return (
+                <div key={g.index} style={{ display: 'grid', gridTemplateColumns: '230px 1fr 220px', gap: 14, alignItems: 'center' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      GPU {g.index}: {g.name}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      SM {g.sm_clock_mhz.toFixed(0)} MHz · Mem {g.mem_clock_mhz.toFixed(0)} MHz
+                    </div>
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.min(100, pct)}%` }} />
+                  </div>
+                  <div className="mono" style={{ textAlign: 'right', fontSize: 12.5 }}>
+                    {(g.vram_used_mib / 1024).toFixed(2)} / {(g.vram_total_mib / 1024).toFixed(2)} GiB ({pct.toFixed(1)}%)
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      <LogConsole lines={logs} onClear={onClearLogs} />
+    </>
+  )
+}

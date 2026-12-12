@@ -1,0 +1,257 @@
+import React, { useState } from 'react'
+import { CheckCircle2, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
+import { api } from '../api'
+import { FileBrowserModal } from '../components/FileBrowserModal'
+import { AppSettings } from '../types'
+
+interface SettingsPageProps {
+  settings: AppSettings
+  platformSystem?: 'windows' | 'darwin' | 'linux'
+  onSave: (s: AppSettings) => Promise<void>
+  onAutodetect: () => Promise<void>
+}
+
+function getEngineLabels(platformSystem: 'windows' | 'darwin' | 'linux') {
+  if (platformSystem === 'darwin') {
+    return [
+      { key: 'basalt', label: 'Basalt (basalt)', placeholder: '/usr/local/bin/basalt' },
+      { key: 'strata', label: 'Strata Terminal (strata)', placeholder: '~/.local/share/strata/terminal/current/bin/strata' },
+      { key: 'llamacpp', label: 'llama.cpp (llama-server)', placeholder: '/opt/homebrew/bin/llama-server' },
+      { key: 'vllm', label: 'vLLM / vllm-mlx (opcional)', placeholder: '/opt/homebrew/bin/vllm' },
+      { key: 'ollama', label: 'Ollama (ollama)', placeholder: '/opt/homebrew/bin/ollama' },
+    ]
+  }
+  if (platformSystem === 'linux') {
+    return [
+      { key: 'basalt', label: 'Basalt (basalt)', placeholder: '/usr/local/bin/basalt' },
+      { key: 'strata', label: 'Strata Terminal (strata)', placeholder: '~/.local/share/strata/terminal/current/bin/strata' },
+      { key: 'llamacpp', label: 'llama.cpp (llama-server)', placeholder: '/usr/local/bin/llama-server' },
+      { key: 'vllm', label: 'vLLM (nativo CUDA / ROCm)', placeholder: '~/.local/bin/vllm' },
+      { key: 'ollama', label: 'Ollama (ollama)', placeholder: '/usr/local/bin/ollama' },
+    ]
+  }
+  return [
+    { key: 'basalt', label: 'Basalt (basalt.exe)', placeholder: 'C:\\...\\basalt-v0.7.2-windows-x64\\bin\\basalt.exe' },
+    { key: 'strata', label: 'Strata (strata.cmd / strata.exe)', placeholder: '%LOCALAPPDATA%\\Strata\\terminal\\current\\bin\\strata.cmd' },
+    { key: 'llamacpp', label: 'llama.cpp (llama-server.exe)', placeholder: 'C:\\llama.cpp\\llama-server.exe' },
+    { key: 'vllm', label: 'vLLM (binario nativo, opcional si usas WSL2)', placeholder: 'vllm' },
+    { key: 'ollama', label: 'Ollama (ollama.exe)', placeholder: '%LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe' },
+  ]
+}
+
+export const SettingsPage: React.FC<SettingsPageProps> = ({
+  settings,
+  platformSystem = 'windows',
+  onSave,
+  onAutodetect,
+}) => {
+  const isWindows = platformSystem === 'windows'
+  const engineLabels = getEngineLabels(platformSystem)
+  const [draft, setDraft] = useState<AppSettings>(settings)
+  const [savedMsg, setSavedMsg] = useState('')
+  const [browserState, setBrowserState] = useState<{
+    open: boolean
+    mode: 'file' | 'folder'
+    title: string
+    initialPath: string
+    engineKey?: string
+  }>({ open: false, mode: 'file', title: '', initialPath: '' })
+
+  const handleSave = async () => {
+    await onSave(draft)
+    setSavedMsg('Configuración guardada correctamente')
+    setTimeout(() => setSavedMsg(''), 3000)
+  }
+
+  const pickExe = (engineKey: string) => {
+    setBrowserState({
+      open: true,
+      mode: 'file',
+      title: `Seleccionar ejecutable para ${engineKey}`,
+      initialPath: draft.engine_paths[engineKey] || '',
+      engineKey,
+    })
+  }
+
+  const pickDefaultDl = () => {
+    setBrowserState({
+      open: true,
+      mode: 'folder',
+      title: 'Seleccionar carpeta de descargas por defecto',
+      initialPath: draft.default_download_dir || '',
+    })
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h3 className="card-title">
+              <SettingsIcon size={16} color="var(--cyan)" />
+              Rutas de Motores de Inferencia
+            </h3>
+            <p className="section-subtitle">
+              Configura la ruta al ejecutable de cada motor o pulsa Autodetectar.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              className="btn"
+              type="button"
+              onClick={async () => {
+                await onAutodetect()
+                const fresh = await api.getSettings()
+                setDraft(fresh)
+              }}
+            >
+              <RefreshCw size={14} /> Autodetectar
+            </button>
+            <button className="btn btn-primary" type="button" onClick={handleSave}>
+              <Save size={14} /> Guardar Ajustes
+            </button>
+          </div>
+        </div>
+
+        {savedMsg && (
+          <div className="pill ok" style={{ marginBottom: 12 }}>
+            <CheckCircle2 size={13} /> {savedMsg}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {engineLabels.map((item) => (
+            <div className="field" key={item.key}>
+              <label>{item.label}</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input mono"
+                  placeholder={item.placeholder}
+                  value={draft.engine_paths[item.key] || ''}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      engine_paths: { ...prev.engine_paths, [item.key]: e.target.value },
+                    }))
+                  }
+                />
+                <button className="btn" type="button" onClick={() => pickExe(item.key)}>
+                  <FolderOpen size={14} /> Buscar...
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="two-col">
+        {isWindows ? (
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">vLLM en Windows (WSL2)</h3>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <label className="toggle-row">
+                <span>Ejecutar vLLM a través de WSL2 cuando no hay binario nativo</span>
+                <input
+                  type="checkbox"
+                  checked={draft.vllm_use_wsl}
+                  onChange={(e) => setDraft((p) => ({ ...p, vllm_use_wsl: e.target.checked }))}
+                />
+              </label>
+              <div className="field">
+                <label>Distro WSL2 (vacío = distro por defecto)</label>
+                <input
+                  className="input mono"
+                  placeholder="Ej: Ubuntu-24.04"
+                  value={draft.vllm_wsl_distro}
+                  onChange={(e) => setDraft((p) => ({ ...p, vllm_wsl_distro: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label>Comando vLLM o Python dentro de WSL2</label>
+                <input
+                  className="input mono"
+                  placeholder="vllm o /home/user/.venv/bin/python"
+                  value={draft.vllm_wsl_python}
+                  onChange={(e) => setDraft((p) => ({ ...p, vllm_wsl_python: e.target.value }))}
+                />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">
+                {platformSystem === 'darwin'
+                  ? 'Entorno Nativo (macOS / Apple Silicon)'
+                  : 'Entorno Nativo (Linux CUDA / ROCm)'}
+              </h3>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, color: 'var(--text-secondary)', fontSize: 13 }}>
+              <p style={{ margin: 0, lineHeight: 1.5 }}>
+                {platformSystem === 'darwin'
+                  ? 'Todos los motores se ejecutan de forma nativa en macOS aprovechando aceleración Metal (Apple Silicon) y memoria unificada.'
+                  : 'Todos los motores (incluido vLLM, llama.cpp, Strata y Ollama) se ejecutan de forma nativa sobre Linux con CUDA o ROCm sin capas de emulación.'}
+              </p>
+              <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: 12 }}>
+                Si algún binario descargado no arranca, asegúrate de darle permisos con <code className="mono">chmod +x</code>.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">Hugging Face & Descargas</h3>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="field">
+              <label>Carpeta de descarga por defecto</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input mono"
+                  value={draft.default_download_dir}
+                  onChange={(e) => setDraft((p) => ({ ...p, default_download_dir: e.target.value }))}
+                />
+                <button className="btn" type="button" onClick={pickDefaultDl}>
+                  <FolderOpen size={14} />
+                </button>
+              </div>
+            </div>
+            <div className="field">
+              <label>Token de Hugging Face (opcional, para repos privados o gated)</label>
+              <input
+                type="password"
+                className="input mono"
+                placeholder="hf_..."
+                value={draft.hf_token}
+                onChange={(e) => setDraft((p) => ({ ...p, hf_token: e.target.value }))}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <FileBrowserModal
+        open={browserState.open}
+        mode={browserState.mode}
+        title={browserState.title}
+        initialPath={browserState.initialPath}
+        extensions={browserState.mode === 'file' && isWindows ? '.exe,.cmd,.bat' : ''}
+        onSelect={(chosen) => {
+          if (browserState.engineKey) {
+            const k = browserState.engineKey
+            setDraft((prev) => ({
+              ...prev,
+              engine_paths: { ...prev.engine_paths, [k]: chosen },
+            }))
+          } else {
+            setDraft((prev) => ({ ...prev, default_download_dir: chosen }))
+          }
+        }}
+        onClose={() => setBrowserState((prev) => ({ ...prev, open: false }))}
+      />
+    </>
+  )
+}

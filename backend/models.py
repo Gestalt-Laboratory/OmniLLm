@@ -1,0 +1,322 @@
+"""Pydantic v2 data models for OmniLLm."""
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+EngineId = Literal["basalt", "strata", "llamacpp", "vllm", "ollama"]
+ModelFormat = Literal["basalt", "gguf", "strata", "safetensors", "ollama"]
+
+
+class EngineCapability(BaseModel):
+    """UI and parameter capability metadata for an engine."""
+
+    id: EngineId
+    name: str
+    tagline: str
+    accent: str
+    default_port: int
+    supported_formats: list[ModelFormat]
+    kv_options: list[str]
+    kv_v_separate: bool = False
+    supports_gpu_layers: bool = False
+    supports_vram_util: bool = False
+    supports_vram_reserve: bool = False
+    supports_budgets: bool = False
+    supports_resident_experts: bool = False
+    supports_ple_io: bool = False
+    supports_flash_attention: bool = False
+    supports_mmap_mlock: bool = False
+    supports_tensor_parallel: bool = False
+    supports_batch_sizes: bool = False
+    supports_cpu_threads: bool = False
+    supports_parallel: bool = True
+    supports_vision: bool = False
+    supports_mmproj: bool = False
+    supports_speculative: bool = False
+    supports_reasoning_effort: bool = False
+    supports_quantization_flag: bool = False
+    supports_dtype: bool = False
+    supports_prefix_caching: bool = False
+    supports_trust_remote_code: bool = False
+    supports_wsl: bool = False
+    max_context_limit: int = 1048576
+
+
+class EngineStatus(BaseModel):
+    """Runtime detection and installation status of an engine."""
+
+    id: EngineId
+    name: str
+    installed: bool
+    binary_path: str = ""
+    version: str = ""
+    wsl_enabled: bool = False
+    supported_formats: list[ModelFormat] = Field(default_factory=list)
+    default_port: int = 8080
+    notes: str = ""
+    capability: EngineCapability
+
+
+class ModelFolder(BaseModel):
+    """A configured local directory scanned for model files."""
+
+    path: str
+    label: str = ""
+    enabled: bool = True
+
+
+class LocalModel(BaseModel):
+    """A discovered local model across configured folders."""
+
+    id: str
+    name: str
+    path: str
+    folder: str
+    size_bytes: int = 0
+    format: ModelFormat
+    quantization: str = ""
+    shard_count: int = 1
+    mmproj_path: str = ""
+    compatible_engines: list[EngineId] = Field(default_factory=list)
+
+
+class LaunchConfig(BaseModel):
+    """Full parameter configuration before loading a model on an engine."""
+
+    engine: EngineId = "basalt"
+    model_path: str = ""
+    model_name: str = ""
+    host: str = "127.0.0.1"
+    port: int = 8080
+    api_key: str = ""
+
+    # Context & generation
+    max_context: int = 32768
+    max_output_tokens: int = 4096
+
+    # KV cache
+    kv_cache_type: str = "auto"
+    kv_cache_type_v: str = ""
+
+    # Hardware / Memory
+    gpu: str = "0"
+    gpu_layers: int = -1
+    gpu_memory_utilization: float = 0.85
+    vram_reserve_mib: int = 700
+    vram_budget_gib: Optional[float] = None
+    ram_budget_gib: Optional[float] = None
+    resident_experts: bool = True
+    ple_io: str = "direct"
+    flash_attention: str = "auto"
+    mmap: bool = True
+    mlock: bool = False
+    tensor_parallel_size: int = 1
+    cpu_threads: int = 0
+    batch_size: int = 2048
+    ubatch_size: int = 512
+
+    # Concurrency / Vision / Speculative / Engine specifics
+    parallel: int = 1
+    vision: str = "off"
+    mmproj_path: str = ""
+    spec_tokens: int = 0
+    drafter: str = "auto"
+    reasoning_effort: str = "auto"
+    quantization: str = ""
+    dtype: str = "auto"
+    trust_remote_code: bool = False
+    enable_prefix_caching: bool = True
+
+    # Sampling defaults
+    temperature: float = 0.7
+    top_p: float = 0.95
+    top_k: int = 40
+    min_p: float = 0.05
+    repeat_penalty: float = 1.0
+    seed: int = -1
+
+    extra_args: str = ""
+
+
+class ModelPreset(BaseModel):
+    """Saved parameter preset for a model and engine."""
+
+    id: str
+    name: str
+    engine: EngineId
+    model_path: str
+    config: LaunchConfig
+    updated_at: str
+
+
+class AppSettings(BaseModel):
+    """Persistent application configuration."""
+
+    model_folders: list[ModelFolder] = Field(default_factory=list)
+    default_download_dir: str = ""
+    hf_token: str = ""
+    engine_paths: dict[str, str] = Field(default_factory=dict)
+    vllm_use_wsl: bool = True
+    vllm_wsl_distro: str = ""
+    vllm_wsl_python: str = "vllm"
+
+
+class HFSearchResult(BaseModel):
+    """Summary of a Hugging Face model repository."""
+
+    repo_id: str
+    author: str = ""
+    name: str = ""
+    downloads: int = 0
+    likes: int = 0
+    tags: list[str] = Field(default_factory=list)
+    pipeline_tag: str = ""
+    last_modified: str = ""
+    variant: str = "official"
+    compatible_engines: list[EngineId] = Field(default_factory=list)
+    curated: bool = False
+    description: str = ""
+
+
+class HFQuantOption(BaseModel):
+    """A downloadable quantization or variant inside a Hugging Face repo."""
+
+    id: str
+    label: str
+    quantization: str
+    format: ModelFormat
+    files: list[str]
+    total_bytes: int
+    shard_count: int = 1
+    mmproj_files: list[str] = Field(default_factory=list)
+    fit_status: Literal["vram_fit", "hybrid_fit", "tight", "too_large", "unknown"] = "unknown"
+    fit_note: str = ""
+
+
+class DownloadRequest(BaseModel):
+    """Request to download a model quantization from Hugging Face."""
+
+    repo_id: str
+    files: list[str]
+    target_dir: str
+    quant_label: str = ""
+    include_mmproj: bool = True
+    mmproj_files: list[str] = Field(default_factory=list)
+    total_bytes: int = 0
+
+
+class DownloadTask(BaseModel):
+    """Live state of a Hugging Face download job."""
+
+    id: str
+    repo_id: str
+    quant_label: str
+    target_dir: str
+    files: list[str]
+    status: Literal["queued", "downloading", "completed", "failed", "cancelled"]
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    percent: float = 0.0
+    speed_mbps: float = 0.0
+    eta_seconds: Optional[int] = None
+    error: str = ""
+    saved_path: str = ""
+    created_at: str = ""
+
+
+class GpuTelemetry(BaseModel):
+    """Live telemetry for one NVIDIA GPU."""
+
+    index: int
+    name: str
+    util_gpu: float = 0.0
+    util_mem: float = 0.0
+    vram_used_mib: float = 0.0
+    vram_total_mib: float = 0.0
+    temp_c: float = 0.0
+    power_w: float = 0.0
+    power_limit_w: float = 0.0
+    sm_clock_mhz: float = 0.0
+    mem_clock_mhz: float = 0.0
+
+
+class TelemetrySnapshot(BaseModel):
+    """1-second system + active engine telemetry frame."""
+
+    timestamp: float
+    cpu_percent: float
+    cpu_per_core: list[float] = Field(default_factory=list)
+    ram_used_bytes: int = 0
+    ram_total_bytes: int = 0
+    ram_percent: float = 0.0
+    gpus: list[GpuTelemetry] = Field(default_factory=list)
+    decode_tps: float = 0.0
+    prefill_tps: float = 0.0
+    total_prompt_tokens: int = 0
+    total_output_tokens: int = 0
+    total_tokens: int = 0
+    total_requests: int = 0
+    last_ttft_ms: float = 0.0
+    peak_tps: float = 0.0
+    active_slots: int = 0
+    kv_used_pct: float = 0.0
+
+
+class ServerState(BaseModel):
+    """Current managed inference server state."""
+
+    status: Literal["stopped", "starting", "loading", "running", "error"] = "stopped"
+    engine: Optional[EngineId] = None
+    model_name: str = ""
+    model_path: str = ""
+    pid: Optional[int] = None
+    api_url: str = ""
+    health_url: str = ""
+    preview_cmd: str = ""
+    started_at: Optional[float] = None
+    error: str = ""
+    config: Optional[LaunchConfig] = None
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatStreamRequest(BaseModel):
+    messages: list[ChatMessage]
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+    top_p: Optional[float] = None
+    model: Optional[str] = None
+    stream: bool = True
+
+
+class FolderAddRequest(BaseModel):
+    path: str
+    label: str = ""
+
+
+class FolderDeleteRequest(BaseModel):
+    path: str
+
+
+class PickFileRequest(BaseModel):
+    title: str = "Seleccionar archivo de modelo o ejecutable"
+    filetypes: list[tuple[str, str]] = Field(
+        default_factory=lambda: [
+            ("Modelos LLM", "*.basalt *.gguf *.strata *.bin *.safetensors"),
+            ("Ejecutables", "*.exe *.cmd *.bat"),
+            ("Todos los archivos", "*.*"),
+        ]
+    )
+
+
+class EnginePreviewResponse(BaseModel):
+    command: str
+    argv: list[str]
+    api_url: str
+    health_url: str
+    generated_files: dict[str, Any] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)

@@ -1,0 +1,639 @@
+"""FastAPI application entry point for OmniLLm."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import string
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import httpx
+import psutil
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
+from backend.engines import ADAPTERS, get_adapter
+from backend.models import (
+    AppSettings,
+    ChatStreamRequest,
+    DownloadRequest,
+    EngineId,
+    EnginePreviewResponse,
+    FolderAddRequest,
+    FolderDeleteRequest,
+    LaunchConfig,
+    PickFileRequest,
+)
+from backend.services.client_connectors import (
+    configure_deepseek_harness,
+    configure_opencode,
+    get_clients_status,
+    resolve_served_model_id,
+)
+from backend.services.hf_service import HFService
+from backend.services.model_scanner import scan_local_models
+from backend.services.native_dialogs import pick_file, pick_folder
+from backend.services.process_manager import ProcessManager
+from backend.services.telemetry import TelemetryService, query_gpus
+
+def resolve_frontend_dist() -> Path:
+    bundled = bundle_root() / "frontend" / "dist"
+    if bundled.exists():
+        return bundled
+    return ROOT_DIR / "frontend" / "dist"
+
+
+FRONTEND_DIST = resolve_frontend_dist()
+
+
+class PresetSaveBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    config: LaunchConfig
+
+
+def create_app(data_dir: Optional[Path] = None) -> FastAPI:
+    store = ConfigStore(data_dir=data_dir)
+    proc_mgr = ProcessManager(runtime_dir=store.runtime_dir)
+
+    def active_engine_provider():
+        st = proc_mgr.get_state()
+        return st.engine, st.status, st.api_url
+
+    telemetry = TelemetryService(active_engine_provider=active_engine_provider)
+
+    def on_dl_complete(folder_path: str) -> None:
+        store.add_folder(folder_path)
+
+    hf_svc = HFService(on_download_complete=on_dl_complete)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        loop = asyncio.get_running_loop()
+        proc_mgr.bind_loop(loop)
+        telemetry.start()
+        try:
+            yield
+        finally:
+            await telemetry.stop()
+            proc_mgr.stop_engine(store.get_settings())
+
+    app = FastAPI(title="OmniLLm", version="1.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Store references on app.state for tests/introspection
+    app.state.store = store
+    app.state.proc_mgr = proc_mgr
+    app.state.telemetry = telemetry
+    app.state.hf_svc = hf_svc
+    app.state.client_paths = {}
+
+    # ── System & Telemetry ────────────────────────────────────────────────
+    @app.get("/api/system/info")
+    async def system_info() -> dict[str, Any]:
+        vm = psutil.virtual_memory()
+        gpus = await asyncio.to_thread(query_gpus)
+        return {
+            "os": platform.platform(),
+            "platform_system": platform_key(),
+            "python": platform.python_version(),
+            "cpu_count_logical": psutil.cpu_count(logical=True) or 0,
+            "cpu_count_physical": psutil.cpu_count(logical=False) or 0,
+            "ram_total_bytes": int(vm.total),
+            "ram_available_bytes": int(vm.available),
+            "gpus": [g.model_dump(mode="json") for g in gpus],
+        }
+
+    @app.get("/api/telemetry/history")
+    async def telemetry_history() -> list[dict[str, Any]]:
+        hist = telemetry.get_history()
+        if not hist:
+            hist = [await asyncio.to_thread(telemetry.get_latest)]
+        return [h.model_dump(mode="json") for h in hist]
+
+    @app.post("/api/telemetry/reset")
+    async def telemetry_reset() -> dict[str, str]:
+        telemetry.reset_token_counters()
+        return {"status": "ok"}
+
+    # ── Engines ───────────────────────────────────────────────────────────
+    @app.get("/api/engines")
+    async def list_engines() -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        statuses = await asyncio.to_thread(
+            lambda: [ADAPTERS[eid].detect(settings).model_dump(mode="json") for eid in ADAPTERS]
+        )
+        return statuses
+
+    @app.post("/api/engines/detect")
+    async def autodetect_engines() -> AppSettings:
+        settings = store.get_settings()
+        detected = await asyncio.to_thread(detect_default_engine_paths)
+        for k, v in detected.items():
+            if v and not settings.engine_paths.get(k):
+                settings.engine_paths[k] = v
+        return store.save_settings(settings)
+
+    @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
+    async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:
+        settings = store.get_settings()
+        adapter = get_adapter(config.engine)
+        spec = adapter.build_launch_spec(config, settings, store.runtime_dir)
+        return EnginePreviewResponse(
+            command=spec.preview_cmd,
+            argv=spec.argv,
+            api_url=spec.api_base_url,
+            health_url=spec.health_url,
+            generated_files=spec.generated_files,
+            warnings=spec.warnings,
+        )
+
+    @app.post("/api/engines/start")
+    async def start_engine(config: LaunchConfig) -> dict[str, Any]:
+        settings = store.get_settings()
+        state = await asyncio.to_thread(proc_mgr.start_engine, config, settings)
+        return state.model_dump(mode="json")
+
+    @app.post("/api/engines/stop")
+    async def stop_engine() -> dict[str, Any]:
+        settings = store.get_settings()
+        state = await asyncio.to_thread(proc_mgr.stop_engine, settings)
+        return state.model_dump(mode="json")
+
+    @app.get("/api/engines/status")
+    async def engine_status() -> dict[str, Any]:
+        return proc_mgr.get_state().model_dump(mode="json")
+
+    @app.get("/api/logs")
+    async def get_logs() -> dict[str, Any]:
+        return {"lines": proc_mgr.get_logs()}
+
+    @app.post("/api/logs/clear")
+    async def clear_logs() -> dict[str, str]:
+        proc_mgr.clear_logs()
+        return {"status": "ok"}
+
+    # ── Local Models & Folders ────────────────────────────────────────────
+    @app.get("/api/models/local")
+    async def list_local_models() -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        models = await asyncio.to_thread(scan_local_models, settings, True)
+        return [m.model_dump(mode="json") for m in models]
+
+    @app.post("/api/models/rescan")
+    async def rescan_models() -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        models = await asyncio.to_thread(scan_local_models, settings, True)
+        return [m.model_dump(mode="json") for m in models]
+
+    @app.get("/api/folders")
+    async def get_folders() -> list[dict[str, Any]]:
+        return [f.model_dump(mode="json") for f in store.get_settings().model_folders]
+
+    @app.post("/api/folders")
+    async def add_folder(req: FolderAddRequest) -> AppSettings:
+        if not req.path.strip():
+            raise HTTPException(status_code=400, detail="Ruta vacía")
+        return store.add_folder(req.path.strip(), req.label.strip())
+
+    @app.delete("/api/folders")
+    async def delete_folder(req: FolderDeleteRequest) -> AppSettings:
+        return store.remove_folder(req.path)
+
+    @app.post("/api/dialogs/pick-folder")
+    async def dialog_pick_folder() -> dict[str, Optional[str]]:
+        chosen = await asyncio.to_thread(pick_folder)
+        return {"path": chosen}
+
+    @app.post("/api/dialogs/pick-file")
+    async def dialog_pick_file(req: PickFileRequest) -> dict[str, Optional[str]]:
+        chosen = await asyncio.to_thread(pick_file, req.title, req.filetypes)
+        return {"path": chosen}
+
+    @app.get("/api/fs/browse")
+    async def fs_browse(
+        path: str = Query(default=""),
+        mode: Literal["file", "folder"] = Query(default="file"),
+        extensions: str = Query(default=""),
+    ) -> dict[str, Any]:
+        settings = store.get_settings()
+
+        def _browse() -> dict[str, Any]:
+            if os.name == "nt":
+                drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+            else:
+                drives = ["/"]
+
+            shortcuts: list[dict[str, str]] = []
+            seen_sc: set[str] = set()
+            home = Path.home()
+            candidates: list[tuple[str, Path]] = []
+            if os.name != "nt":
+                candidates.append(("Inicio", home))
+            candidates.extend([
+                ("Escritorio", home / "Desktop"),
+                ("Documentos", home / "Documents"),
+                ("Descargas", home / "Downloads"),
+            ])
+            if sys.platform == "darwin":
+                candidates.append(("Volúmenes", Path("/Volumes")))
+            elif os.name != "nt":
+                candidates.extend([
+                    ("Montajes (/mnt)", Path("/mnt")),
+                    ("Discos (/media)", Path("/media")),
+                ])
+            for mf in settings.model_folders:
+                candidates.append((mf.label or Path(mf.path).name or mf.path, Path(mf.path)))
+
+            for label, p in candidates:
+                if p.exists() and p.is_dir():
+                    norm = str(p).rstrip("\\/").lower()
+                    if norm not in seen_sc:
+                        seen_sc.add(norm)
+                        shortcuts.append({"label": label, "path": str(p)})
+
+            ext_set = {
+                e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}"
+                for e in extensions.split(",")
+                if e.strip()
+            }
+
+            raw_path = path.strip()
+            if not raw_path:
+                entries = [
+                    {"name": drv, "path": drv, "is_dir": True, "size_bytes": 0}
+                    for drv in drives
+                ]
+                return {
+                    "current_path": "",
+                    "parent_path": "",
+                    "drives": drives,
+                    "shortcuts": shortcuts,
+                    "entries": entries,
+                }
+
+            target = Path(raw_path).expanduser()
+            if target.is_file():
+                target = target.parent
+            if not target.exists() or not target.is_dir():
+                raise HTTPException(status_code=400, detail=f"La carpeta no existe: {raw_path}")
+
+            resolved = target.resolve()
+            parent = str(resolved.parent) if resolved.parent != resolved else ""
+
+            dirs: list[dict[str, Any]] = []
+            files: list[dict[str, Any]] = []
+            try:
+                with os.scandir(resolved) as it:
+                    for entry in it:
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if is_dir:
+                            dirs.append(
+                                {
+                                    "name": entry.name,
+                                    "path": entry.path,
+                                    "is_dir": True,
+                                    "size_bytes": 0,
+                                }
+                            )
+                        elif mode == "file":
+                            if ext_set and Path(entry.name).suffix.lower() not in ext_set:
+                                continue
+                            try:
+                                sz = entry.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                sz = 0
+                            files.append(
+                                {
+                                    "name": entry.name,
+                                    "path": entry.path,
+                                    "is_dir": False,
+                                    "size_bytes": sz,
+                                }
+                            )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=f"Sin permisos para leer {resolved}: {exc}") from exc
+
+            dirs.sort(key=lambda x: x["name"].lower())
+            files.sort(key=lambda x: x["name"].lower())
+            return {
+                "current_path": str(resolved),
+                "parent_path": parent,
+                "drives": drives,
+                "shortcuts": shortcuts,
+                "entries": [*dirs, *files],
+            }
+
+        return await asyncio.to_thread(_browse)
+
+    # ── Presets ───────────────────────────────────────────────────────────
+    @app.get("/api/presets")
+    async def get_presets() -> list[dict[str, Any]]:
+        return [p.model_dump(mode="json") for p in store.list_presets()]
+
+    @app.post("/api/presets")
+    async def save_preset(body: PresetSaveBody) -> dict[str, Any]:
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="Nombre de preset requerido")
+        p = store.save_preset(body.name, body.config, body.id)
+        return p.model_dump(mode="json")
+
+    @app.delete("/api/presets/{preset_id}")
+    async def delete_preset(preset_id: str) -> dict[str, bool]:
+        return {"deleted": store.delete_preset(preset_id)}
+
+    # ── Hugging Face ──────────────────────────────────────────────────────
+    @app.get("/api/hf/search")
+    async def hf_search(
+        q: str = Query(default=""),
+        engine: str = Query(default="all"),
+        variant: str = Query(default="all"),
+        limit: int = Query(default=24, ge=1, le=50),
+    ) -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        res = await asyncio.to_thread(hf_svc.search_models, q, engine, variant, limit, settings.hf_token)
+        return [r.model_dump(mode="json") for r in res]
+
+    @app.get("/api/hf/repo-files")
+    async def hf_repo_files(repo_id: str = Query(...)) -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        snap = await asyncio.to_thread(telemetry.get_latest)
+        gpu_vram = snap.gpus[0].vram_total_mib if snap.gpus else 0.0
+        try:
+            opts = await asyncio.to_thread(
+                hf_svc.get_repo_quants,
+                repo_id,
+                gpu_vram,
+                snap.ram_total_bytes,
+                settings.hf_token,
+            )
+            return [o.model_dump(mode="json") for o in opts]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"No se pudo inspeccionar {repo_id}: {exc}") from exc
+
+    @app.post("/api/hf/download")
+    async def hf_download(req: DownloadRequest) -> dict[str, Any]:
+        settings = store.get_settings()
+        target = req.target_dir.strip() or settings.default_download_dir
+        if not target:
+            raise HTTPException(status_code=400, detail="Carpeta de destino requerida")
+        req.target_dir = target
+        task = hf_svc.start_download(req, token=settings.hf_token)
+        return task.model_dump(mode="json")
+
+    @app.get("/api/hf/downloads")
+    async def hf_downloads() -> list[dict[str, Any]]:
+        return [d.model_dump(mode="json") for d in hf_svc.list_downloads()]
+
+    @app.post("/api/hf/downloads/{task_id}/cancel")
+    async def hf_cancel_download(task_id: str) -> dict[str, bool]:
+        return {"cancelled": hf_svc.cancel_download(task_id)}
+
+    # ── Chat Playground Proxy (measures TTFT & tok/s in real time) ────────
+    @app.post("/api/chat/stream")
+    async def chat_stream(req: ChatStreamRequest):
+        st = proc_mgr.get_state()
+        if st.status != "running" or not st.api_url:
+            raise HTTPException(status_code=503, detail="No hay ningún servidor de modelo activo y listo.")
+
+        model_name = req.model or st.model_name or "default"
+        if st.engine == "ollama" and st.model_path.lower().endswith(".gguf"):
+            slug = Path(st.model_path).stem.lower()
+            model_name = f"llmforge-{slug}"
+
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [m.model_dump(mode="json") for m in req.messages],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if req.temperature is not None:
+            payload["temperature"] = req.temperature
+        if req.max_tokens is not None:
+            payload["max_tokens"] = req.max_tokens
+        if req.top_p is not None:
+            payload["top_p"] = req.top_p
+
+        headers = {"Content-Type": "application/json"}
+        if st.config and st.config.api_key:
+            headers["Authorization"] = f"Bearer {st.config.api_key}"
+
+        endpoint = f"{st.api_url}/v1/chat/completions"
+
+        async def event_gen():
+            t0 = time.perf_counter()
+            first_token_at: Optional[float] = None
+            output_chunks = 0
+            usage_prompt = 0
+            usage_output = 0
+
+            try:
+                async with httpx.AsyncClient(timeout=None) as client:
+                    async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+                        if resp.status_code >= 400:
+                            err_text = await resp.aread()
+                            yield f"data: {json.dumps({'error': err_text.decode('utf-8', 'replace')})}\n\n"
+                            return
+
+                        async for raw_line in resp.aiter_lines():
+                            if not raw_line:
+                                continue
+                            if not raw_line.startswith("data:"):
+                                continue
+                            data_part = raw_line[5:].strip()
+                            if data_part == "[DONE]":
+                                break
+                            try:
+                                parsed = json.loads(data_part)
+                            except json.JSONDecodeError:
+                                continue
+
+                            if isinstance(parsed.get("usage"), dict):
+                                u = parsed["usage"]
+                                usage_prompt = int(u.get("prompt_tokens") or usage_prompt or 0)
+                                usage_output = int(u.get("completion_tokens") or usage_output or 0)
+
+                            choices = parsed.get("choices") or []
+                            if choices:
+                                delta = choices[0].get("delta") or {}
+                                content_piece = delta.get("content") or delta.get("reasoning_content") or ""
+                                if content_piece:
+                                    now = time.perf_counter()
+                                    if first_token_at is None:
+                                        first_token_at = now
+                                    output_chunks += 1
+                                    gen_elapsed = max(0.05, now - first_token_at)
+                                    live_tps = (usage_output or output_chunks) / gen_elapsed
+                                    ttft_ms = (first_token_at - t0) * 1000.0
+                                    telemetry.record_generation_progress(decode_tps=live_tps, ttft_ms=ttft_ms)
+
+                            yield f"data: {data_part}\n\n"
+
+                total_elapsed = max(0.05, time.perf_counter() - (first_token_at or t0))
+                final_out = usage_output or output_chunks
+                final_tps = final_out / total_elapsed if final_out > 0 else 0.0
+                ttft_ms = ((first_token_at - t0) * 1000.0) if first_token_at else 0.0
+                telemetry.record_generation_complete(
+                    prompt_tokens=usage_prompt,
+                    output_tokens=final_out,
+                    decode_tps=final_tps,
+                    ttft_ms=ttft_ms,
+                )
+                meta = {
+                    "llm_forge_stats": {
+                        "ttft_ms": round(ttft_ms, 1),
+                        "decode_tps": round(final_tps, 2),
+                        "prompt_tokens": usage_prompt,
+                        "output_tokens": final_out,
+                    }
+                }
+                yield f"data: {json.dumps(meta)}\n\n"
+                yield "data: [DONE]\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+
+        return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+    # ── Client Connectors (OpenCode & DeepSeek Harness) ───────────────────
+    @app.get("/api/clients/status")
+    async def clients_status() -> dict[str, Any]:
+        cp = getattr(app.state, "client_paths", {}) or {}
+        return await asyncio.to_thread(
+            get_clients_status,
+            cp.get("opencode"),
+            cp.get("deepseek-harness"),
+        )
+
+    @app.post("/api/clients/configure/{client}")
+    async def configure_client_endpoint(
+        client: Literal["opencode", "deepseek-harness"],
+    ) -> dict[str, Any]:
+        st = proc_mgr.get_state()
+        if st.status != "running" or not st.api_url:
+            raise HTTPException(
+                status_code=409,
+                detail="Debes levantar un servidor de modelo antes de configurar este cliente.",
+            )
+
+        cfg = st.config
+        api_key = cfg.api_key if cfg else ""
+        max_ctx = cfg.max_context if cfg else 32768
+        max_out = cfg.max_output_tokens if cfg else 4096
+        vision = cfg.vision if cfg else "off"
+        engine = st.engine or (cfg.engine if cfg else "basalt")
+
+        model_id = await asyncio.to_thread(
+            resolve_served_model_id,
+            st.api_url,
+            st.model_name,
+            api_key,
+        )
+        cp = getattr(app.state, "client_paths", {}) or {}
+        if client == "opencode":
+            return await asyncio.to_thread(
+                configure_opencode,
+                st.api_url,
+                model_id,
+                engine,
+                max_ctx,
+                max_out,
+                api_key,
+                vision,
+                cp.get("opencode"),
+            )
+        return await asyncio.to_thread(
+            configure_deepseek_harness,
+            st.api_url,
+            model_id,
+            engine,
+            max_ctx,
+            max_out,
+            api_key,
+            vision,
+            cp.get("deepseek-harness"),
+        )
+
+    # ── Settings ──────────────────────────────────────────────────────────
+    @app.get("/api/settings")
+    async def get_settings() -> AppSettings:
+        return store.get_settings()
+
+    @app.put("/api/settings")
+    async def update_settings(new_settings: AppSettings) -> AppSettings:
+        return store.save_settings(new_settings)
+
+    # ── WebSockets ────────────────────────────────────────────────────────
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(ws: WebSocket) -> None:
+        await ws.accept()
+        q = telemetry.subscribe()
+        try:
+            latest = telemetry.get_latest()
+            await ws.send_json(latest.model_dump(mode="json"))
+            while True:
+                snap = await q.get()
+                await ws.send_json(snap.model_dump(mode="json"))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            telemetry.unsubscribe(q)
+
+    @app.websocket("/ws/logs")
+    async def ws_logs(ws: WebSocket) -> None:
+        await ws.accept()
+        q = proc_mgr.subscribe_logs()
+        try:
+            for line in proc_mgr.get_logs():
+                await ws.send_text(line)
+            while True:
+                line = await q.get()
+                await ws.send_text(line)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            proc_mgr.unsubscribe_logs(q)
+
+    # ── Frontend Static SPA Hosting ───────────────────────────────────────
+    if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
+        assets_dir = FRONTEND_DIST / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/favicon.ico")
+        async def serve_favicon():
+            ico = FRONTEND_DIST / "favicon.ico"
+            if ico.exists() and ico.is_file():
+                return FileResponse(str(ico))
+            raise HTTPException(status_code=404, detail="Not found")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/") or full_path.startswith("ws/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = FRONTEND_DIST / full_path
+            if full_path and candidate.exists() and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(FRONTEND_DIST / "index.html"))
+
+    return app
+
+
+app = create_app()

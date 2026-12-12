@@ -1,0 +1,901 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import {
+  BookmarkPlus,
+  CheckCircle2,
+  Cpu,
+  FolderOpen,
+  Layers,
+  Play,
+  Sliders,
+  Square,
+  Terminal,
+  Trash2,
+  Zap,
+} from 'lucide-react'
+import { api, formatBytes } from '../api'
+import { FileBrowserModal } from '../components/FileBrowserModal'
+import {
+  EngineId,
+  EnginePreviewResponse,
+  EngineStatus,
+  LaunchConfig,
+  LocalModel,
+  ModelPreset,
+  ServerState,
+} from '../types'
+
+interface LauncherPageProps {
+  engines: EngineStatus[]
+  localModels: LocalModel[]
+  presets: ModelPreset[]
+  config: LaunchConfig
+  setConfig: React.Dispatch<React.SetStateAction<LaunchConfig>>
+  serverState: ServerState
+  onStart: (cfg: LaunchConfig) => Promise<void>
+  onStop: () => Promise<void>
+  onPresetsChanged: () => Promise<void>
+}
+
+const CONTEXT_QUICK = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+
+export const LauncherPage: React.FC<LauncherPageProps> = ({
+  engines,
+  localModels,
+  presets,
+  config,
+  setConfig,
+  serverState,
+  onStart,
+  onStop,
+  onPresetsChanged,
+}) => {
+  const [showAllModels, setShowAllModels] = useState(false)
+  const [preview, setPreview] = useState<EnginePreviewResponse | null>(null)
+  const [presetName, setPresetName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const [browserTarget, setBrowserTarget] = useState<'model' | 'mmproj' | null>(null)
+
+  const activeEngine = useMemo(
+    () => engines.find((e) => e.id === config.engine) ?? engines[0],
+    [engines, config.engine],
+  )
+  const cap = activeEngine?.capability
+
+  const filteredModels = useMemo(() => {
+    if (showAllModels) return localModels
+    return localModels.filter((m) => m.compatible_engines.includes(config.engine))
+  }, [localModels, showAllModels, config.engine])
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      api
+        .previewEngine(config)
+        .then(setPreview)
+        .catch(() => {})
+    }, 180)
+    return () => clearTimeout(timer)
+  }, [config])
+
+  const selectEngine = (eid: EngineId) => {
+    const eng = engines.find((e) => e.id === eid)
+    setConfig((prev) => ({
+      ...prev,
+      engine: eid,
+      port: eng?.default_port ?? prev.port,
+      kv_cache_type: 'auto',
+      kv_cache_type_v: '',
+    }))
+  }
+
+  const selectLocalModel = (modelPath: string) => {
+    const found = localModels.find((m) => m.path === modelPath)
+    if (!found) {
+      setConfig((prev) => ({ ...prev, model_path: modelPath }))
+      return
+    }
+    setConfig((prev) => ({
+      ...prev,
+      model_path: found.path,
+      model_name: found.name,
+      mmproj_path: found.mmproj_path || prev.mmproj_path,
+      vision: found.mmproj_path && prev.vision === 'off' ? 'gpu' : prev.vision,
+    }))
+  }
+
+  const handleBrowseModel = () => {
+    setBrowserTarget('model')
+  }
+
+  const handleBrowseMmproj = () => {
+    setBrowserTarget('mmproj')
+  }
+
+  const handleSavePreset = async () => {
+    const name = presetName.trim() || `${config.engine}-${config.model_name || 'custom'}`
+    await api.savePreset(name, config)
+    setPresetName('')
+    setFeedback(`Preset "${name}" guardado`)
+    setTimeout(() => setFeedback(''), 3000)
+    await onPresetsChanged()
+  }
+
+  const handleLaunch = async () => {
+    setBusy(true)
+    try {
+      await onStart(config)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const isRunning = serverState.status === 'running' || serverState.status === 'loading' || serverState.status === 'starting'
+
+  return (
+    <>
+      {/* 1. Engine selector */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h3 className="card-title">
+              <Cpu size={16} color="var(--cyan)" />
+              1. Seleccionar Motor de Inferencia
+            </h3>
+            <p className="section-subtitle">
+              Elige el backend que ejecutará el modelo. Los parámetros inferiores se adaptan automáticamente.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {presets.length > 0 && (
+              <select
+                className="select"
+                style={{ width: 220 }}
+                value=""
+                onChange={(e) => {
+                  const p = presets.find((x) => x.id === e.target.value)
+                  if (p) setConfig({ ...p.config })
+                }}
+              >
+                <option value="">Cargar preset guardado...</option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{p.engine}] {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </div>
+
+        <div className="engine-grid">
+          {engines.map((eng) => {
+            const selected = eng.id === config.engine
+            return (
+              <button
+                key={eng.id}
+                type="button"
+                onClick={() => selectEngine(eng.id)}
+                className={`engine-card ${selected ? 'selected' : ''}`}
+                style={{ color: selected ? eng.capability.accent : 'var(--text-primary)' }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 15 }}>{eng.name}</strong>
+                  <span className={`pill ${eng.installed ? 'ok' : 'warn'}`} style={{ fontSize: 11, padding: '2px 8px' }}>
+                    {eng.installed ? (eng.wsl_enabled ? 'WSL2' : 'Listo') : 'No instalado'}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                  {eng.capability.tagline}
+                </div>
+                <div className="chip-row">
+                  {eng.supported_formats.map((f) => (
+                    <span key={f} className="chip mono">
+                      .{f}
+                    </span>
+                  ))}
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* 2. Model selection + presets */}
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">
+            <Layers size={16} color="var(--violet)" />
+            2. Seleccionar Modelo ({filteredModels.length} disponibles)
+          </h3>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={showAllModels}
+              onChange={(e) => setShowAllModels(e.target.checked)}
+            />
+            Mostrar todos los formatos
+          </label>
+        </div>
+
+        <div className="form-grid" style={{ gridTemplateColumns: '1.4fr 1fr auto' }}>
+          <div className="field">
+            <label>Modelo detectado en tus carpetas</label>
+            <select
+              className="select"
+              value={localModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
+              onChange={(e) => selectLocalModel(e.target.value)}
+            >
+              <option value="">-- Elige un modelo escaneado o escribe ruta/repo --</option>
+              {filteredModels.map((m) => (
+                <option key={m.id} value={m.path}>
+                  [{m.folder}] {m.name} ({m.quantization || m.format.toUpperCase()} · {formatBytes(m.size_bytes)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label>Ruta local o Repo HuggingFace / Tag Ollama</label>
+            <input
+              className="input mono"
+              placeholder={
+                config.engine === 'vllm'
+                  ? 'Ej: Qwen/Qwen3-8B-FP8 o ruta a carpeta'
+                  : config.engine === 'ollama'
+                    ? 'Ej: qwen3:32b o ruta a .gguf'
+                    : 'Ruta completa al modelo...'
+              }
+              value={config.model_path}
+              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value }))}
+            />
+          </div>
+
+          <div className="field" style={{ justifyContent: 'flex-end' }}>
+            <label>&nbsp;</label>
+            <button className="btn" type="button" onClick={handleBrowseModel}>
+              <FolderOpen size={15} />
+              Elegir archivo...
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Full Parameter Configuration */}
+      <div className="two-col">
+        {/* Context, KV, Memory */}
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">
+              <Sliders size={16} color="var(--emerald)" />
+              3. Contexto, Salida, KV Cache y Memoria
+            </h3>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="field">
+              <label>
+                <span>Contexto máximo (tokens)</span>
+                <span className="mono" style={{ color: 'var(--cyan)' }}>
+                  {config.max_context.toLocaleString()}
+                </span>
+              </label>
+              <input
+                type="range"
+                min={2048}
+                max={cap?.max_context_limit ?? 262144}
+                step={2048}
+                value={config.max_context}
+                onChange={(e) => setConfig((p) => ({ ...p, max_context: Number(e.target.value) }))}
+              />
+              <div className="chip-row">
+                {CONTEXT_QUICK.filter((v) => v <= (cap?.max_context_limit ?? 1048576)).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={`chip mono ${config.max_context === v ? 'active' : ''}`}
+                    onClick={() => setConfig((p) => ({ ...p, max_context: v }))}
+                  >
+                    {v >= 1048576 ? '1M' : `${Math.round(v / 1024)}K`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="form-grid">
+              <div className="field">
+                <label>Salida máxima de tokens</label>
+                <input
+                  type="number"
+                  className="input mono"
+                  min={128}
+                  max={262144}
+                  value={config.max_output_tokens}
+                  onChange={(e) => setConfig((p) => ({ ...p, max_output_tokens: Number(e.target.value) || 4096 }))}
+                />
+              </div>
+
+              <div className="field">
+                <label>Caché KV ({cap?.kv_v_separate ? 'K' : 'Formato'})</label>
+                <select
+                  className="select mono"
+                  value={config.kv_cache_type}
+                  onChange={(e) => setConfig((p) => ({ ...p, kv_cache_type: e.target.value }))}
+                >
+                  {(cap?.kv_options ?? ['auto', 'fp16', 'int8']).map((kv) => (
+                    <option key={kv} value={kv}>
+                      {kv}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {cap?.kv_v_separate && (
+                <div className="field">
+                  <label>Caché KV (V separado)</label>
+                  <select
+                    className="select mono"
+                    value={config.kv_cache_type_v}
+                    onChange={(e) => setConfig((p) => ({ ...p, kv_cache_type_v: e.target.value }))}
+                  >
+                    <option value="">Igual que K</option>
+                    {cap.kv_options
+                      .filter((x) => x !== 'auto')
+                      .map((kv) => (
+                        <option key={kv} value={kv}>
+                          {kv}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="field">
+                <label>Slots paralelos</label>
+                <input
+                  type="number"
+                  className="input mono"
+                  min={1}
+                  max={64}
+                  value={config.parallel}
+                  onChange={(e) => setConfig((p) => ({ ...p, parallel: Math.max(1, Number(e.target.value) || 1) }))}
+                />
+              </div>
+            </div>
+
+            <div className="form-grid">
+              <div className="field">
+                <label>GPU(s) ID</label>
+                <input
+                  className="input mono"
+                  value={config.gpu}
+                  onChange={(e) => setConfig((p) => ({ ...p, gpu: e.target.value }))}
+                  placeholder="0 o 0,1"
+                />
+              </div>
+
+              {cap?.supports_gpu_layers && (
+                <div className="field">
+                  <label>Capas en GPU (-ngl, -1=todas)</label>
+                  <input
+                    type="number"
+                    className="input mono"
+                    min={-1}
+                    max={256}
+                    value={config.gpu_layers}
+                    onChange={(e) => setConfig((p) => ({ ...p, gpu_layers: Number(e.target.value) }))}
+                  />
+                </div>
+              )}
+
+              {cap?.supports_vram_reserve && (
+                <div className="field">
+                  <label>Reserva VRAM libre (MiB)</label>
+                  <input
+                    type="number"
+                    className="input mono"
+                    min={256}
+                    max={8192}
+                    value={config.vram_reserve_mib}
+                    onChange={(e) => setConfig((p) => ({ ...p, vram_reserve_mib: Number(e.target.value) || 700 }))}
+                  />
+                </div>
+              )}
+
+              {cap?.supports_vram_util && (
+                <div className="field">
+                  <label>Utilización VRAM (0.1 - 0.99)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="0.99"
+                    className="input mono"
+                    value={config.gpu_memory_utilization}
+                    onChange={(e) => setConfig((p) => ({ ...p, gpu_memory_utilization: Number(e.target.value) || 0.85 }))}
+                  />
+                </div>
+              )}
+
+              {cap?.supports_budgets && (
+                <>
+                  <div className="field">
+                    <label>Presupuesto VRAM (GiB, vacío=auto)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      className="input mono"
+                      value={config.vram_budget_gib ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({
+                          ...p,
+                          vram_budget_gib: e.target.value ? Number(e.target.value) : null,
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Presupuesto RAM (GiB, vacío=auto)</label>
+                    <input
+                      type="number"
+                      step="1"
+                      className="input mono"
+                      value={config.ram_budget_gib ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({
+                          ...p,
+                          ram_budget_gib: e.target.value ? Number(e.target.value) : null,
+                        }))
+                      }
+                    />
+                  </div>
+                </>
+              )}
+
+              {cap?.supports_ple_io && (
+                <div className="field">
+                  <label>Tabla PLE (n-gram I/O)</label>
+                  <select
+                    className="select"
+                    value={config.ple_io}
+                    onChange={(e) => setConfig((p) => ({ ...p, ple_io: e.target.value }))}
+                  >
+                    <option value="direct">direct (SSD bajo demanda)</option>
+                    <option value="ram">ram (bloquear en RAM)</option>
+                  </select>
+                </div>
+              )}
+
+              {cap?.supports_flash_attention && (
+                <div className="field">
+                  <label>Flash Attention</label>
+                  <select
+                    className="select"
+                    value={config.flash_attention}
+                    onChange={(e) => setConfig((p) => ({ ...p, flash_attention: e.target.value }))}
+                  >
+                    <option value="auto">auto</option>
+                    <option value="on">on</option>
+                    <option value="off">off</option>
+                  </select>
+                </div>
+              )}
+
+              {cap?.supports_batch_sizes && (
+                <>
+                  <div className="field">
+                    <label>Batch / uBatch</label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={config.batch_size}
+                        onChange={(e) => setConfig((p) => ({ ...p, batch_size: Number(e.target.value) || 2048 }))}
+                      />
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={config.ubatch_size}
+                        onChange={(e) => setConfig((p) => ({ ...p, ubatch_size: Number(e.target.value) || 512 }))}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>Hilos CPU (0=auto)</label>
+                    <input
+                      type="number"
+                      className="input mono"
+                      min={0}
+                      max={128}
+                      value={config.cpu_threads}
+                      onChange={(e) => setConfig((p) => ({ ...p, cpu_threads: Number(e.target.value) || 0 }))}
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="form-grid">
+              {cap?.supports_resident_experts && (
+                <label className="toggle-row">
+                  <span>Expertos MoE residentes en RAM</span>
+                  <input
+                    type="checkbox"
+                    checked={config.resident_experts}
+                    onChange={(e) => setConfig((p) => ({ ...p, resident_experts: e.target.checked }))}
+                  />
+                </label>
+              )}
+              {cap?.supports_mmap_mlock && (
+                <>
+                  <label className="toggle-row">
+                    <span>Usar mmap</span>
+                    <input
+                      type="checkbox"
+                      checked={config.mmap}
+                      onChange={(e) => setConfig((p) => ({ ...p, mmap: e.target.checked }))}
+                    />
+                  </label>
+                  <label className="toggle-row">
+                    <span>Bloquear RAM (mlock)</span>
+                    <input
+                      type="checkbox"
+                      checked={config.mlock}
+                      onChange={(e) => setConfig((p) => ({ ...p, mlock: e.target.checked }))}
+                    />
+                  </label>
+                </>
+              )}
+              {cap?.supports_prefix_caching && (
+                <label className="toggle-row">
+                  <span>Prefix Caching</span>
+                  <input
+                    type="checkbox"
+                    checked={config.enable_prefix_caching}
+                    onChange={(e) => setConfig((p) => ({ ...p, enable_prefix_caching: e.target.checked }))}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Sampling, Vision, Speculative, Network */}
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">
+              <Zap size={16} color="var(--amber)" />
+              4. Sampling, Visión, Speculative y Red
+            </h3>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label>Temperature</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0}
+                  max={2}
+                  className="input mono"
+                  value={config.temperature}
+                  onChange={(e) => setConfig((p) => ({ ...p, temperature: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="field">
+                <label>Top P</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0}
+                  max={1}
+                  className="input mono"
+                  value={config.top_p}
+                  onChange={(e) => setConfig((p) => ({ ...p, top_p: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="field">
+                <label>Top K</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  className="input mono"
+                  value={config.top_k}
+                  onChange={(e) => setConfig((p) => ({ ...p, top_k: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="field">
+                <label>Min P</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  max={1}
+                  className="input mono"
+                  value={config.min_p}
+                  onChange={(e) => setConfig((p) => ({ ...p, min_p: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="field">
+                <label>Repeat Penalty</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0.5}
+                  max={2}
+                  className="input mono"
+                  value={config.repeat_penalty}
+                  onChange={(e) => setConfig((p) => ({ ...p, repeat_penalty: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="field">
+                <label>Seed (-1 aleatorio)</label>
+                <input
+                  type="number"
+                  className="input mono"
+                  value={config.seed}
+                  onChange={(e) => setConfig((p) => ({ ...p, seed: Number(e.target.value) }))}
+                />
+              </div>
+            </div>
+
+            <div className="form-grid">
+              {cap?.supports_vision && (
+                <div className="field">
+                  <label>Visión / Imágenes</label>
+                  <select
+                    className="select"
+                    value={config.vision}
+                    onChange={(e) => setConfig((p) => ({ ...p, vision: e.target.value }))}
+                  >
+                    <option value="off">off (desactivado)</option>
+                    <option value="dynamic">dynamic (GPU sin VRAM fija)</option>
+                    <option value="gpu">gpu (en VRAM)</option>
+                    <option value="cpu">cpu</option>
+                  </select>
+                </div>
+              )}
+
+              {cap?.supports_mmproj && (
+                <div className="field">
+                  <label>Archivo mmproj (Visión GGUF)</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="input mono"
+                      value={config.mmproj_path}
+                      onChange={(e) => setConfig((p) => ({ ...p, mmproj_path: e.target.value }))}
+                      placeholder="Opcional..."
+                    />
+                    <button className="btn btn-sm" type="button" onClick={handleBrowseMmproj}>
+                      ...
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {cap?.supports_speculative && (
+                <>
+                  <div className="field">
+                    <label>Speculative / Drafter</label>
+                    <select
+                      className="select"
+                      value={config.drafter}
+                      onChange={(e) => setConfig((p) => ({ ...p, drafter: e.target.value }))}
+                    >
+                      <option value="auto">auto</option>
+                      <option value="dflash2">dflash2</option>
+                      <option value="mtp">mtp</option>
+                      <option value="dfly">dfly</option>
+                      <option value="off">off</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Draft tokens (--spec, 0=default)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={32}
+                      className="input mono"
+                      value={config.spec_tokens}
+                      onChange={(e) => setConfig((p) => ({ ...p, spec_tokens: Number(e.target.value) || 0 }))}
+                    />
+                  </div>
+                </>
+              )}
+
+              {cap?.supports_reasoning_effort && (
+                <div className="field">
+                  <label>Reasoning Effort</label>
+                  <select
+                    className="select"
+                    value={config.reasoning_effort}
+                    onChange={(e) => setConfig((p) => ({ ...p, reasoning_effort: e.target.value }))}
+                  >
+                    <option value="auto">auto</option>
+                    <option value="none">none / off</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </div>
+              )}
+
+              {cap?.supports_quantization_flag && (
+                <div className="field">
+                  <label>Cuantización vLLM (fp8, awq, gptq...)</label>
+                  <input
+                    className="input mono"
+                    value={config.quantization}
+                    onChange={(e) => setConfig((p) => ({ ...p, quantization: e.target.value }))}
+                    placeholder="Vacío = auto"
+                  />
+                </div>
+              )}
+
+              {cap?.supports_dtype && (
+                <div className="field">
+                  <label>Dtype</label>
+                  <select
+                    className="select"
+                    value={config.dtype}
+                    onChange={(e) => setConfig((p) => ({ ...p, dtype: e.target.value }))}
+                  >
+                    <option value="auto">auto</option>
+                    <option value="bfloat16">bfloat16</option>
+                    <option value="float16">float16</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="form-grid">
+              <div className="field">
+                <label>Host</label>
+                <input
+                  className="input mono"
+                  value={config.host}
+                  onChange={(e) => setConfig((p) => ({ ...p, host: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label>Puerto</label>
+                <input
+                  type="number"
+                  className="input mono"
+                  value={config.port}
+                  onChange={(e) => setConfig((p) => ({ ...p, port: Number(e.target.value) || 8080 }))}
+                />
+              </div>
+              <div className="field">
+                <label>API Key (opcional)</label>
+                <input
+                  className="input mono"
+                  value={config.api_key}
+                  onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
+                  placeholder="Sin clave en 127.0.0.1"
+                />
+              </div>
+            </div>
+
+            <div className="field">
+              <label>Argumentos CLI extra</label>
+              <input
+                className="input mono"
+                value={config.extra_args}
+                onChange={(e) => setConfig((p) => ({ ...p, extra_args: e.target.value }))}
+                placeholder="Flags adicionales pasados al motor..."
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Preview + Actions */}
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">
+            <Terminal size={16} color="var(--cyan)" />
+            Vista previa del comando y lanzamiento
+          </h3>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input
+              className="input"
+              style={{ width: 190 }}
+              placeholder="Nombre del preset..."
+              value={presetName}
+              onChange={(e) => setPresetName(e.target.value)}
+            />
+            <button className="btn" type="button" onClick={handleSavePreset}>
+              <BookmarkPlus size={15} />
+              Guardar Preset
+            </button>
+            {isRunning && (
+              <button className="btn btn-danger" type="button" onClick={onStop}>
+                <Square size={15} />
+                Detener Servidor
+              </button>
+            )}
+            <button
+              className="btn btn-primary"
+              type="button"
+              disabled={busy || !config.model_path}
+              onClick={handleLaunch}
+            >
+              <Play size={15} />
+              {isRunning ? 'Reiniciar con esta config' : 'Lanzar Servidor'}
+            </button>
+          </div>
+        </div>
+
+        {feedback && (
+          <div className="pill ok" style={{ marginBottom: 10 }}>
+            <CheckCircle2 size={13} /> {feedback}
+          </div>
+        )}
+
+        {preview?.warnings.map((w, i) => (
+          <div key={i} className="alert-banner warn" style={{ marginBottom: 10 }}>
+            {w}
+          </div>
+        ))}
+
+        <div className="console-box" style={{ height: 'auto', maxHeight: 110 }}>
+          <div className="log-line">{preview?.command || 'Selecciona un modelo para generar el comando...'}</div>
+        </div>
+
+        {presets.length > 0 && (
+          <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {presets.map((p) => (
+              <div key={p.id} className="pill">
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
+                  onClick={() => setConfig({ ...p.config })}
+                >
+                  [{p.engine}] {p.name}
+                </button>
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', color: 'var(--rose)', cursor: 'pointer', padding: 0, display: 'flex' }}
+                  onClick={async () => {
+                    await api.deletePreset(p.id)
+                    await onPresetsChanged()
+                  }}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <FileBrowserModal
+        open={browserTarget !== null}
+        mode="file"
+        title={
+          browserTarget === 'mmproj'
+            ? 'Seleccionar proyector de visión (mmproj.gguf)'
+            : 'Seleccionar archivo de modelo (.basalt / .gguf / .strata)'
+        }
+        initialPath={
+          browserTarget === 'mmproj'
+            ? config.mmproj_path || config.model_path
+            : config.model_path
+        }
+        extensions={browserTarget === 'mmproj' ? '.gguf' : '.basalt,.gguf,.strata,.safetensors,.bin'}
+        onSelect={(chosen) => {
+          if (browserTarget === 'mmproj') {
+            setConfig((prev) => ({ ...prev, mmproj_path: chosen }))
+          } else {
+            const name = chosen.split(/[\\/]/).pop() || ''
+            setConfig((prev) => ({ ...prev, model_path: chosen, model_name: name }))
+          }
+        }}
+        onClose={() => setBrowserTarget(null)}
+      />
+    </>
+  )
+}

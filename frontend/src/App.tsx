@@ -1,0 +1,437 @@
+import React, { useCallback, useEffect, useState } from 'react'
+import {
+  Activity,
+  CloudDownload,
+  Copy,
+  Cpu,
+  FolderKanban,
+  MessageSquare,
+  Plug,
+  Rocket,
+  Settings as SettingsIcon,
+  Square,
+} from 'lucide-react'
+import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
+import { DashboardPage } from './pages/DashboardPage'
+import { HubPage } from './pages/HubPage'
+import { LauncherPage } from './pages/LauncherPage'
+import { ModelsPage } from './pages/ModelsPage'
+import { PlaygroundPage } from './pages/PlaygroundPage'
+import { SettingsPage } from './pages/SettingsPage'
+import {
+  AppSettings,
+  ClientConfigResult,
+  ClientsStatus,
+  EngineId,
+  EngineStatus,
+  ExternalClientId,
+  LaunchConfig,
+  LocalModel,
+  ModelPreset,
+  ServerState,
+  SystemInfo,
+  TelemetrySnapshot,
+} from './types'
+
+type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'chat' | 'settings'
+
+const EMPTY_TELEMETRY: TelemetrySnapshot = {
+  timestamp: 0,
+  cpu_percent: 0,
+  cpu_per_core: [],
+  ram_used_bytes: 0,
+  ram_total_bytes: 0,
+  ram_percent: 0,
+  gpus: [],
+  decode_tps: 0,
+  prefill_tps: 0,
+  total_prompt_tokens: 0,
+  total_output_tokens: 0,
+  total_tokens: 0,
+  total_requests: 0,
+  last_ttft_ms: 0,
+  peak_tps: 0,
+  active_slots: 0,
+  kv_used_pct: 0,
+}
+
+export function App() {
+  const [tab, setTab] = useState<TabId>('monitor')
+  const [engines, setEngines] = useState<EngineStatus[]>([])
+  const [localModels, setLocalModels] = useState<LocalModel[]>([])
+  const [presets, setPresets] = useState<ModelPreset[]>([])
+  const [settings, setSettings] = useState<AppSettings>({
+    model_folders: [],
+    default_download_dir: '',
+    hf_token: '',
+    engine_paths: {},
+    vllm_use_wsl: true,
+    vllm_wsl_distro: '',
+    vllm_wsl_python: 'vllm',
+  })
+  const [serverState, setServerState] = useState<ServerState>({
+    status: 'stopped',
+    engine: null,
+    model_name: '',
+    model_path: '',
+    pid: null,
+    api_url: '',
+    health_url: '',
+    preview_cmd: '',
+    started_at: null,
+    error: '',
+    config: null,
+  })
+  const [config, setConfig] = useState<LaunchConfig>(DEFAULT_LAUNCH_CONFIG)
+  const [history, setHistory] = useState<TelemetrySnapshot[]>([])
+  const [latest, setLatest] = useState<TelemetrySnapshot>(EMPTY_TELEMETRY)
+  const [logs, setLogs] = useState<string[]>([])
+  const [clientsStatus, setClientsStatus] = useState<ClientsStatus | null>(null)
+  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null)
+  const [clientBusy, setClientBusy] = useState<ExternalClientId | null>(null)
+  const [clientResult, setClientResult] = useState<ClientConfigResult | null>(null)
+  const [clientError, setClientError] = useState('')
+
+  const refreshAll = useCallback(async () => {
+    const [eng, mods, pres, sett, st, hist, clSt, sysInfo] = await Promise.all([
+      api.getEngines(),
+      api.getLocalModels(),
+      api.getPresets(),
+      api.getSettings(),
+      api.getEngineStatus(),
+      api.getTelemetryHistory(),
+      api.getClientsStatus().catch(() => null),
+      api.getSystemInfo().catch(() => null),
+    ])
+    setEngines(eng)
+    setLocalModels(mods)
+    setPresets(pres)
+    setSettings(sett)
+    setServerState(st)
+    if (clSt) setClientsStatus(clSt)
+    if (sysInfo) setSystemInfo(sysInfo)
+    if (hist.length > 0) {
+      setHistory(hist)
+      setLatest(hist[hist.length - 1])
+    }
+  }, [])
+
+  useEffect(() => {
+    refreshAll().catch(() => {})
+  }, [refreshAll])
+
+  // Poll server status lightly every 2s so status pill always reflects health
+  useEffect(() => {
+    const id = setInterval(() => {
+      api
+        .getEngineStatus()
+        .then(setServerState)
+        .catch(() => {})
+    }, 2000)
+    return () => clearInterval(id)
+  }, [])
+
+  // WebSocket Telemetry
+  useEffect(() => {
+    let ws: WebSocket | null = null
+    let closed = false
+    const connect = () => {
+      ws = new WebSocket(wsUrl('/ws/telemetry'))
+      ws.onmessage = (ev) => {
+        try {
+          const snap = JSON.parse(ev.data) as TelemetrySnapshot
+          setLatest(snap)
+          setHistory((prev) => [...prev.slice(-119), snap])
+        } catch {
+          /* ignore */
+        }
+      }
+      ws.onclose = () => {
+        if (!closed) setTimeout(connect, 2000)
+      }
+    }
+    connect()
+    return () => {
+      closed = true
+      ws?.close()
+    }
+  }, [])
+
+  // WebSocket Logs
+  useEffect(() => {
+    let ws: WebSocket | null = null
+    let closed = false
+    const connect = () => {
+      setLogs([])
+      ws = new WebSocket(wsUrl('/ws/logs'))
+      ws.onmessage = (ev) => {
+        setLogs((prev) => [...prev.slice(-1999), ev.data])
+      }
+      ws.onclose = () => {
+        if (!closed) setTimeout(connect, 2500)
+      }
+    }
+    connect()
+    return () => {
+      closed = true
+      ws?.close()
+    }
+  }, [])
+
+  const handleStart = async (cfg: LaunchConfig) => {
+    const st = await api.startEngine(cfg)
+    setServerState(st)
+    setTab('monitor')
+  }
+
+  const handleStop = async () => {
+    const st = await api.stopEngine()
+    setServerState(st)
+  }
+
+  const handleConfigureClient = async (client: ExternalClientId) => {
+    setClientBusy(client)
+    setClientError('')
+    try {
+      const res = await api.configureClient(client)
+      setClientResult(res)
+      const clSt = await api.getClientsStatus().catch(() => null)
+      if (clSt) setClientsStatus(clSt)
+    } catch (e) {
+      setClientError(e instanceof Error ? e.message : 'No se pudo configurar el cliente')
+    } finally {
+      setClientBusy(null)
+    }
+  }
+
+  const handleLoadInLauncher = (model: LocalModel, preferredEngine?: EngineId) => {
+    const eng = preferredEngine || model.compatible_engines[0] || 'llamacpp'
+    const engObj = engines.find((e) => e.id === eng)
+    setConfig((prev) => ({
+      ...prev,
+      engine: eng,
+      port: engObj?.default_port ?? prev.port,
+      model_path: model.path,
+      model_name: model.name,
+      mmproj_path: model.mmproj_path || '',
+      vision: model.mmproj_path ? 'gpu' : 'off',
+      kv_cache_type: 'auto',
+    }))
+    setTab('launcher')
+  }
+
+  const statusPillClass =
+    serverState.status === 'running'
+      ? 'pill ok'
+      : serverState.status === 'loading' || serverState.status === 'starting'
+        ? 'pill info'
+        : serverState.status === 'error'
+          ? 'pill err'
+          : 'pill'
+
+  const statusLabel: Record<ServerState['status'], string> = {
+    stopped: 'Detenido',
+    starting: 'Iniciando...',
+    loading: 'Cargando pesos...',
+    running: 'En línea',
+    error: 'Error',
+  }
+
+  const gpu0 = latest.gpus[0]
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <img src="/logo-icon.png" alt="OmniLLm" className="brand-logo" />
+          <div>
+            <div className="brand-title">OmniLLm</div>
+            <div className="brand-sub">Local Multi-Engine Inference</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          <button className={`nav-item ${tab === 'monitor' ? 'active' : ''}`} onClick={() => setTab('monitor')}>
+            <Activity size={17} />
+            Monitor
+          </button>
+          <button className={`nav-item ${tab === 'launcher' ? 'active' : ''}`} onClick={() => setTab('launcher')}>
+            <Rocket size={17} />
+            Lanzador
+          </button>
+          <button className={`nav-item ${tab === 'models' ? 'active' : ''}`} onClick={() => setTab('models')}>
+            <FolderKanban size={17} />
+            Modelos Locales
+            <span className="nav-badge mono">{localModels.length}</span>
+          </button>
+          <button className={`nav-item ${tab === 'hub' ? 'active' : ''}`} onClick={() => setTab('hub')}>
+            <CloudDownload size={17} />
+            Hugging Face
+          </button>
+          <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
+            <MessageSquare size={17} />
+            Chat Prueba
+          </button>
+          <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
+            <SettingsIcon size={17} />
+            Ajustes
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+            <span>Motores listos</span>
+            <span className="mono">
+              {engines.filter((e) => e.installed).length}/{engines.length}
+            </span>
+          </div>
+          {gpu0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)' }}>
+              <Cpu size={13} color="var(--emerald)" />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{gpu0.name}</span>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <div className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <span className={statusPillClass}>
+              <span className={`dot ${serverState.status !== 'stopped' && serverState.status !== 'error' ? 'pulse' : ''}`} />
+              {statusLabel[serverState.status]}
+            </span>
+            {serverState.engine && (
+              <span className="pill violet mono">
+                {serverState.engine} · {serverState.model_name || 'sin nombre'}
+              </span>
+            )}
+            {serverState.api_url && serverState.status === 'running' && (
+              <>
+                <button
+                  className="pill info mono"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => navigator.clipboard?.writeText(`${serverState.api_url}/v1`)}
+                  title="Copiar URL API OpenAI"
+                >
+                  {serverState.api_url}/v1 <Copy size={11} />
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={clientBusy !== null}
+                  onClick={() => handleConfigureClient('opencode')}
+                  title="Configurar OpenCode para usar el modelo activo"
+                >
+                  <Plug size={12} color="var(--cyan)" />
+                  {clientBusy === 'opencode' ? 'Configurando...' : 'Configurar OpenCode'}
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={clientBusy !== null}
+                  onClick={() => handleConfigureClient('deepseek-harness')}
+                  title="Configurar DeepSeek Harness para usar el modelo activo"
+                >
+                  <Plug size={12} color="var(--violet)" />
+                  {clientBusy === 'deepseek-harness' ? 'Configurando...' : 'Configurar DeepSeek Harness'}
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="topbar-right">
+            <span className="pill mono" style={{ color: 'var(--cyan)' }}>
+              {latest.decode_tps.toFixed(1)} tok/s
+            </span>
+            {gpu0 && (
+              <span className="pill mono">
+                VRAM {(gpu0.vram_used_mib / 1024).toFixed(1)}/{(gpu0.vram_total_mib / 1024).toFixed(1)} GiB
+              </span>
+            )}
+            {(serverState.status === 'running' ||
+              serverState.status === 'loading' ||
+              serverState.status === 'starting') && (
+              <button className="btn btn-sm btn-danger" onClick={handleStop}>
+                <Square size={13} /> Detener
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="content-scroll">
+          {tab === 'monitor' && (
+            <DashboardPage
+              history={history}
+              latest={latest}
+              serverState={serverState}
+              logs={logs}
+              clientsStatus={clientsStatus}
+              clientBusy={clientBusy}
+              clientResult={clientResult}
+              clientError={clientError}
+              onConfigureClient={handleConfigureClient}
+              onClearLogs={async () => {
+                await api.clearLogs()
+                setLogs([])
+              }}
+              onResetTokens={async () => {
+                await api.resetTelemetry()
+              }}
+            />
+          )}
+
+          {tab === 'launcher' && (
+            <LauncherPage
+              engines={engines}
+              localModels={localModels}
+              presets={presets}
+              config={config}
+              setConfig={setConfig}
+              serverState={serverState}
+              onStart={handleStart}
+              onStop={handleStop}
+              onPresetsChanged={async () => setPresets(await api.getPresets())}
+            />
+          )}
+
+          {tab === 'models' && (
+            <ModelsPage
+              folders={settings.model_folders}
+              models={localModels}
+              onRefresh={refreshAll}
+              onLoadInLauncher={handleLoadInLauncher}
+            />
+          )}
+
+          {tab === 'hub' && (
+            <HubPage
+              folders={settings.model_folders}
+              defaultDownloadDir={settings.default_download_dir}
+              onDownloadCompleted={refreshAll}
+            />
+          )}
+
+          {tab === 'chat' && <PlaygroundPage serverState={serverState} />}
+
+          {tab === 'settings' && (
+            <SettingsPage
+              settings={settings}
+              platformSystem={systemInfo?.platform_system || 'windows'}
+              onSave={async (s) => {
+                const updated = await api.saveSettings(s)
+                setSettings(updated)
+                setEngines(await api.getEngines())
+              }}
+              onAutodetect={async () => {
+                const updated = await api.autodetectEngines()
+                setSettings(updated)
+                setEngines(await api.getEngines())
+              }}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  )
+}
+
+export default App

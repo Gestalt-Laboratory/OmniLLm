@@ -1,0 +1,267 @@
+"""Native desktop launcher for OmniLLm (PyWebView: Edge WebView2 / Cocoa WKWebView / WebKitGTK + Uvicorn)."""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+import uvicorn
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from backend.config_store import DATA_DIR, bundle_root, is_frozen  # noqa: E402
+from backend.main import app  # noqa: E402
+
+EDGE_PATHS = [
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+]
+
+
+def select_webview_gui(plat: str | None = None) -> str | None:
+    """Return PyWebView GUI backend name for the current platform."""
+    target = plat or sys.platform
+    if target == "win32":
+        return "edgechromium"
+    if target == "darwin":
+        return "cocoa"
+    return None
+
+
+def find_edge() -> str:
+    for p in EDGE_PATHS:
+        if p.exists():
+            return str(p)
+    return shutil.which("msedge") or ""
+
+
+def find_posix_browser_binary() -> str:
+    """Find a Chromium-based browser on macOS or Linux for app-window fallback."""
+    if sys.platform == "darwin":
+        mac_apps = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+        for app_bin in mac_apps:
+            if Path(app_bin).exists():
+                return app_bin
+        return ""
+
+    for cmd in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "brave-browser"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return ""
+
+
+def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: int = 40) -> int:
+    """Return preferred port if available, else next free port unless strict is True."""
+    candidates = [preferred] if strict else [preferred + i for i in range(max_tries)]
+    for port in candidates:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+                return port
+            except OSError:
+                continue
+    return preferred
+
+
+def wait_for_server(url: str, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def open_browser_app_window(url: str) -> None:
+    """Open OmniLLm in a chromeless browser app window or default browser."""
+    if sys.platform == "win32":
+        edge = find_edge()
+        if edge:
+            user_data_dir = DATA_DIR / "edge_profile"
+            user_data_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                subprocess.Popen(
+                    [
+                        edge,
+                        f"--app={url}",
+                        "--window-size=1440,920",
+                        f"--user-data-dir={user_data_dir}",
+                        "--no-first-run",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except Exception:
+                pass
+        webbrowser.open(url)
+        return
+
+    browser_bin = find_posix_browser_binary()
+    if browser_bin:
+        profile_dir = DATA_DIR / "browser_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.Popen(
+                [
+                    browser_bin,
+                    f"--app={url}",
+                    "--window-size=1440,920",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        except Exception:
+            pass
+
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    if shutil.which(opener):
+        try:
+            subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
+open_edge_app_window = open_browser_app_window
+
+
+def resolve_window_icon() -> str | None:
+    if sys.platform == "win32":
+        candidates = [
+            bundle_root() / "frontend" / "dist" / "favicon.ico",
+            bundle_root() / "frontend" / "public" / "favicon.ico",
+            ROOT_DIR / "frontend" / "dist" / "favicon.ico",
+            ROOT_DIR / "frontend" / "public" / "favicon.ico",
+        ]
+    else:
+        candidates = [
+            bundle_root() / "frontend" / "dist" / "logo-icon.png",
+            bundle_root() / "frontend" / "public" / "logo-icon.png",
+            ROOT_DIR / "frontend" / "dist" / "logo-icon.png",
+            ROOT_DIR / "frontend" / "public" / "logo-icon.png",
+        ]
+    for p in candidates:
+        if p.exists() and p.is_file():
+            return str(p)
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OmniLLm Desktop Launcher")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--strict-port", action="store_true", help="Fail instead of picking next free port")
+    parser.add_argument("--no-window", action="store_true", help="Run backend server without opening a window")
+    parser.add_argument("--browser", action="store_true", help="Open in Edge app window instead of PyWebView")
+    args = parser.parse_args()
+
+    port = find_free_port(args.host, args.port, strict=args.strict_port)
+    url = f"http://{args.host}:{port}/"
+    health_url = f"http://{args.host}:{port}/api/system/info"
+
+    frozen = is_frozen()
+    # When frozen with console=False, sys.stdout/stderr may be None; disable uvicorn's tty log formatter
+    uv_kwargs: dict = {
+        "host": args.host,
+        "port": port,
+        "log_level": "warning" if frozen else "info",
+        "ws": "websockets",
+    }
+    if frozen:
+        uv_kwargs["log_config"] = None
+    uv_config = uvicorn.Config(app, **uv_kwargs)
+    server = uvicorn.Server(uv_config)
+
+    if args.no_window:
+        if not frozen:
+            print(f"[OmniLLm] Iniciando en {url}", flush=True)
+        server.run()
+        return
+
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+
+    if not wait_for_server(health_url, timeout=20.0):
+        server.should_exit = True
+        raise SystemExit("OmniLLm backend failed to start in time.")
+
+    if args.browser:
+        open_browser_app_window(url)
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.should_exit = True
+            server_thread.join(timeout=5)
+        return
+
+    try:
+        import webview
+
+        icon_path = resolve_window_icon()
+        webview.create_window(
+            "OmniLLm — Local Multi-Engine Inference",
+            url,
+            width=1440,
+            height=920,
+            min_size=(1024, 680),
+            background_color="#070a10",
+            text_select=True,
+        )
+        storage_dir = DATA_DIR / "webview_cache"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        start_kwargs: dict = {
+            "private_mode": False,
+            "storage_path": str(storage_dir),
+        }
+        gui_backend = select_webview_gui()
+        if gui_backend:
+            start_kwargs["gui"] = gui_backend
+        if icon_path and sys.platform != "darwin":
+            start_kwargs["icon"] = icon_path
+        webview.start(**start_kwargs)
+    except Exception:
+        open_browser_app_window(url)
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        try:
+            app.state.proc_mgr.stop_engine(app.state.store.get_settings())
+        except Exception:
+            pass
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    main()
