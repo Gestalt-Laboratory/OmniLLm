@@ -269,7 +269,7 @@ async def test_micro_harness_tool_calling_loop_with_mock_sse(monkeypatch, tmp_pa
 
 def test_app_exposes_agent_and_installer_routes(tmp_path: Path):
     app = create_app(data_dir=tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         r_cat = client.get("/api/engines/install/catalog")
         assert r_cat.status_code == 200
         assert len(r_cat.json()) == 5
