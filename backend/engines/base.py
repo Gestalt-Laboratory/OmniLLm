@@ -176,6 +176,10 @@ class BaseEngineAdapter(ABC):
         """Query engine metrics/health endpoint and return normalized telemetry dict."""
         return {}
 
+    def resolve_api_key(self, config: LaunchConfig, settings: AppSettings) -> str:
+        """API key the engine will require when OmniLLm did not set one (e.g. a saved Strata preset)."""
+        return ""
+
     def stop_extra(self, config: LaunchConfig | None, settings: AppSettings) -> None:
         """Optional secondary stop hook (e.g., `strata launch --stop`)."""
         return None

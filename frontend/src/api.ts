@@ -25,6 +25,7 @@ import {
   ModelFolder,
   ModelPreset,
   ServerState,
+  StrataPreset,
   SystemInfo,
   TelemetrySnapshot,
   UpdateState,
@@ -105,6 +106,7 @@ export const api = {
   installEngine: (engineId: EngineId) =>
     request<EngineInstallJob>(`/api/engines/install/${engineId}`, { method: 'POST' }),
   getEngineInstallJobs: () => request<EngineInstallJob[]>('/api/engines/install/jobs'),
+  getStrataPresets: () => request<StrataPreset[]>('/api/engines/strata/presets'),
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {
       method: 'POST',

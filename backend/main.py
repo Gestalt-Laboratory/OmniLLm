@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines import ADAPTERS, get_adapter
+from backend.engines.strata import list_presets as list_strata_presets
 from backend.models import (
     AppSettings,
     ChatStreamRequest,
@@ -220,6 +221,15 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.get("/api/engines/install/jobs")
     async def list_engine_install_jobs() -> list[dict[str, Any]]:
         return [j.model_dump(mode="json") for j in installer.list_jobs()]
+
+    @app.get("/api/engines/strata/presets")
+    async def strata_presets() -> list[dict[str, Any]]:
+        settings = store.get_settings()
+        try:
+            presets = await asyncio.to_thread(list_strata_presets, settings)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"No se pudieron leer los presets de Strata: {exc}") from exc
+        return [p.model_dump(mode="json") for p in presets]
 
     @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:

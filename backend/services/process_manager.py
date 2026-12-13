@@ -86,6 +86,10 @@ class ProcessManager:
         self.stop_engine(settings)
 
         adapter = get_adapter(config.engine)
+        key = adapter.resolve_api_key(config, settings)
+        if key:
+            # Chat, agents and connectors read the key from the running config.
+            config = config.model_copy(update={"api_key": key})
         spec = adapter.build_launch_spec(config, settings, self.runtime_dir)
         self._current_settings = settings
 
