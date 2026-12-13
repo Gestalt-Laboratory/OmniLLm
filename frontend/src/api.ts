@@ -53,6 +53,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   model_path: '',
   model_name: '',
   host: '127.0.0.1',
+  allow_external: false,
   port: 8080,
   api_key: '',
   max_context: 262144,

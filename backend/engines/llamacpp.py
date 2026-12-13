@@ -11,8 +11,10 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    build_external_urls,
     format_cmd_preview,
     parse_prometheus_metrics,
+    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -78,14 +80,16 @@ class LlamaCppAdapter(BaseEngineAdapter):
         exe = settings.engine_paths.get("llamacpp", "").strip() or default_bin
         exe_path = Path(exe)
 
+        bind_host, external = resolve_bind_host(config)
+        port = int(config.port)
         argv = [
             str(exe_path),
             "-m",
             config.model_path,
             "--host",
-            config.host or "127.0.0.1",
+            bind_host,
             "--port",
-            str(int(config.port)),
+            str(port),
             "-c",
             str(int(config.max_context)),
             "-n",
@@ -137,16 +141,23 @@ class LlamaCppAdapter(BaseEngineAdapter):
         warnings: list[str] = []
         if config.model_path and not config.model_path.lower().endswith(".gguf"):
             warnings.append("llama.cpp requiere archivos .gguf (para shards multi-parte selecciona el -00001-of-NNNNN.gguf).")
+        if external and not config.api_key:
+            warnings.append(
+                "El servidor es accesible desde la red local sin API Key. Configura una API Key si compartes la red."
+            )
 
         cwd = str(exe_path.parent) if exe_path.parent.exists() else str(runtime_dir)
-        host_url = "127.0.0.1" if config.host in ("0.0.0.0", "::", "") else config.host
-        base_url = f"http://{host_url}:{config.port}"
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=cwd,
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
             warnings=warnings,
         )
 

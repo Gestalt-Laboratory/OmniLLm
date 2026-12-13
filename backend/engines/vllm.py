@@ -13,8 +13,10 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    build_external_urls,
     format_cmd_preview,
     parse_prometheus_metrics,
+    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -113,13 +115,15 @@ class VllmAdapter(BaseEngineAdapter):
         if use_wsl and re.match(r"^[a-zA-Z]:[\\/]", model_arg):
             model_arg = windows_to_wsl_path(model_arg)
 
+        bind_host, external = resolve_bind_host(config)
+        port = int(config.port)
         vllm_args = [
             "serve",
             model_arg,
             "--host",
-            config.host or "127.0.0.1",
+            bind_host,
             "--port",
-            str(int(config.port)),
+            str(port),
             "--max-model-len",
             str(int(config.max_context)),
             "--gpu-memory-utilization",
@@ -157,14 +161,24 @@ class VllmAdapter(BaseEngineAdapter):
         else:
             argv = [raw_path or "vllm", *vllm_args]
 
-        host_url = "127.0.0.1" if config.host in ("0.0.0.0", "::", "") else config.host
-        base_url = f"http://{host_url}:{config.port}"
+        warnings: list[str] = []
+        if external and not config.api_key:
+            warnings.append(
+                "El servidor es accesible desde la red local sin API Key. Configura una API Key si compartes la red."
+            )
+
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
+            warnings=warnings,
         )
 
     async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:

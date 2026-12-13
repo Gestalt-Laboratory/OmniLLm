@@ -12,8 +12,10 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    build_external_urls,
     format_cmd_preview,
     parse_basalt_metrics_json,
+    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -85,15 +87,23 @@ class StrataAdapter(BaseEngineAdapter):
         if model_target:
             argv.extend(["--model-path", model_target])
 
+        bind_host, external = resolve_bind_host(config)
+        port = int(config.port)
         argv.extend([
             "--context",
             str(int(config.max_context)),
             "--parallel",
             str(max(1, int(config.parallel))),
-            "--listen",
-            config.host or "127.0.0.1",
+        ])
+        if not external:
+            argv.extend(["--access", "local"])
+        elif bind_host in ("0.0.0.0", "::", ""):
+            argv.extend(["--access", "lan"])
+        else:
+            argv.extend(["--access", "address", "--listen", bind_host])
+        argv.extend([
             "--port",
-            str(int(config.port)),
+            str(port),
             "--yes",
             "--no-tui",
             "--restart",
@@ -128,14 +138,24 @@ class StrataAdapter(BaseEngineAdapter):
 
         argv.extend(split_extra_args(config.extra_args))
 
-        host_url = "127.0.0.1" if config.host in ("0.0.0.0", "::", "") else config.host
-        base_url = f"http://{host_url}:{config.port}"
+        warnings: list[str] = []
+        if external and not config.api_key:
+            warnings.append(
+                "El servidor es accesible desde la red local sin API Key. Configura una API Key si compartes la red."
+            )
+
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
+            warnings=warnings,
         )
 
     async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:

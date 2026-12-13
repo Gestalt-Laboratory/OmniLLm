@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines import ADAPTERS, get_adapter
+from backend.engines.base import get_lan_ipv4_addresses
 from backend.models import (
     AppSettings,
     ChatStreamRequest,
@@ -173,6 +174,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             "ram_total_bytes": int(vm.total),
             "ram_available_bytes": int(vm.available),
             "gpus": [g.model_dump(mode="json") for g in gpus],
+            "lan_ips": await asyncio.to_thread(get_lan_ipv4_addresses),
         }
 
     @app.get("/api/telemetry/history")
@@ -231,6 +233,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             argv=spec.argv,
             api_url=spec.api_base_url,
             health_url=spec.health_url,
+            bind_host=spec.bind_host,
+            external_access=spec.external_access,
+            external_urls=spec.external_urls,
             generated_files=spec.generated_files,
             warnings=spec.warnings,
         )

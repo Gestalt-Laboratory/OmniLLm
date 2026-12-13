@@ -1,5 +1,5 @@
 import React from 'react'
-import { Activity, CheckCircle2, Copy, Cpu, Flame, Gauge, HardDrive, Plug, RotateCcw, Zap } from 'lucide-react'
+import { Activity, CheckCircle2, Copy, Cpu, Flame, Gauge, Globe, HardDrive, Lock, Plug, RotateCcw, Zap } from 'lucide-react'
 import { api, formatBytes, formatCompactNumber } from '../api'
 import { LogConsole } from '../components/LogConsole'
 import { SparkChart } from '../components/SparkChart'
@@ -193,6 +193,34 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </button>
           </div>
         </div>
+
+        {serverState.status === 'running' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            {serverState.external_access ? (
+              <>
+                <span className="pill ok" style={{ fontSize: 11.5 }}>
+                  <Globe size={12} /> Accesible en red local (LAN)
+                </span>
+                {(serverState.external_urls || []).map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    className="pill info mono"
+                    style={{ cursor: 'pointer', fontSize: 11.5 }}
+                    onClick={() => navigator.clipboard?.writeText(`${u}/v1`)}
+                    title="Copiar URL externa"
+                  >
+                    {u}/v1 <Copy size={11} />
+                  </button>
+                ))}
+              </>
+            ) : (
+              <span className="pill" style={{ fontSize: 11.5 }}>
+                <Lock size={12} /> Solo accesible desde este equipo (127.0.0.1)
+              </span>
+            )}
+          </div>
+        )}
 
         {clientsStatus && (
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: clientResult || clientError ? 10 : 0 }}>

@@ -12,7 +12,9 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    build_external_urls,
     format_cmd_preview,
+    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -70,11 +72,11 @@ class OllamaAdapter(BaseEngineAdapter):
         default_bin = "ollama.exe" if sys.platform == "win32" else "ollama"
         exe = settings.engine_paths.get("ollama", "").strip() or default_bin
         exe_path = Path(exe)
-        host = config.host or "127.0.0.1"
+        bind_host, external = resolve_bind_host(config)
         port = int(config.port)
 
         env = dict(os.environ)
-        env["OLLAMA_HOST"] = f"{host}:{port}"
+        env["OLLAMA_HOST"] = f"{bind_host}:{port}"
         env["OLLAMA_NUM_PARALLEL"] = str(max(1, int(config.parallel)))
         if config.kv_cache_type and config.kv_cache_type != "auto":
             env["OLLAMA_KV_CACHE_TYPE"] = config.kv_cache_type
@@ -106,15 +108,23 @@ class OllamaAdapter(BaseEngineAdapter):
                 f"Se generará el modelo Ollama `llmforge-{slug or 'custom'}` desde el GGUF usando Modelfile."
             )
 
-        host_url = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        if external:
+            warnings.append(
+                "Ollama queda accesible en la red local (no valida API Key de forma nativa; revisa tu firewall)."
+            )
+
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
         base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
             env=env,
-            preview_cmd=f"OLLAMA_HOST={host}:{port} " + format_cmd_preview(argv),
+            preview_cmd=f"OLLAMA_HOST={bind_host}:{port} " + format_cmd_preview(argv),
             health_url=f"{base_url}/api/tags",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
             generated_files=generated_files,
             warnings=warnings,
         )
