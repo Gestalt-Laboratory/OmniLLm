@@ -21,13 +21,67 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel, StrataPreset
+
+# Preset names go on the command line (through `cmd /c` for strata.cmd on Windows): only plain names.
+_SAFE_PRESET_NAME = re.compile(r"^[\w][\w .+-]{0,79}$")
 
 
 def _is_hy4_flash(config: LaunchConfig) -> bool:
     """Strata only accepts the expert placement flags for Hy4-Flash models."""
     target = f"{config.model_path} {config.model_name}".lower()
     return "hy4" in target
+
+
+def _strata_argv(settings: AppSettings, *args: str) -> list[str]:
+    exe = settings.engine_paths.get("strata", "").strip() or ("strata.cmd" if sys.platform == "win32" else "strata")
+    p = Path(exe)
+    if sys.platform == "win32" and p.suffix.lower() in (".cmd", ".bat"):
+        return ["cmd", "/c", str(p), *args]
+    return [str(p), *args]
+
+
+def _run_strata(settings: AppSettings, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _strata_argv(settings, *args),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def parse_presets(raw: str) -> list[StrataPreset]:
+    """Read `strata launch --list-presets --output json`."""
+    data = json.loads(raw)
+    out: list[StrataPreset] = []
+    for item in data.get("presets") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        out.append(
+            StrataPreset(
+                name=str(item["name"]),
+                family=str(item.get("family") or ""),
+                model=str(item.get("model") or item.get("custom_label") or ""),
+                model_path=str(item.get("model_path") or ""),
+                context=item.get("context") if isinstance(item.get("context"), int) else None,
+                port=int(item.get("port") or 8080),
+                access=str(item.get("access") or ""),
+                vision=str(item.get("vision") or ""),
+                has_api_key=item.get("api_key") == "set" and not item.get("no_key"),
+                last_used=str(item.get("last_used") or ""),
+            )
+        )
+    return out
+
+
+def list_presets(settings: AppSettings) -> list[StrataPreset]:
+    res = _run_strata(settings, "launch", "--list-presets", "--output", "json")
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or "strata launch --list-presets falló").strip()[-400:])
+    return parse_presets(res.stdout)
 
 
 def _clean_version(version: str) -> str:
@@ -98,6 +152,10 @@ class StrataAdapter(BaseEngineAdapter):
             argv = ["cmd", "/c", str(exe_path), "launch"]
         else:
             argv = [str(exe_path), "launch"]
+
+        preset = config.strata_preset.strip()
+        if preset:
+            return self._preset_launch_spec(argv, preset, config, runtime_dir)
 
         model_target = config.model_path
         if model_target:
@@ -175,6 +233,45 @@ class StrataAdapter(BaseEngineAdapter):
             external_urls=build_external_urls(bind_host, port, external),
             warnings=warnings,
         )
+
+    def _preset_launch_spec(
+        self, argv: list[str], preset: str, config: LaunchConfig, runtime_dir: Path
+    ) -> LaunchSpec:
+        """Start a preset saved in Strata with its own settings.
+
+        Any other flag would change the preset for this start, so only the port (to know where to
+        find the server), the unattended flags and the user's extra arguments are added.
+        """
+        warnings: list[str] = []
+        if not _SAFE_PRESET_NAME.match(preset):
+            warnings.append(f"Nombre de preset no válido: {preset!r}")
+            preset = ""
+        argv = [*argv, "--preset", preset] if preset else list(argv)
+        argv.extend(["--port", str(int(config.port)), "--yes", "--no-tui", "--restart"])
+        argv.extend(split_extra_args(config.extra_args))
+        base_url = f"http://127.0.0.1:{config.port}"
+        return LaunchSpec(
+            argv=argv,
+            cwd=str(runtime_dir),
+            preview_cmd=format_cmd_preview(argv),
+            health_url=f"{base_url}/health",
+            api_base_url=base_url,
+            warnings=warnings,
+        )
+
+    def resolve_api_key(self, config: LaunchConfig, settings: AppSettings) -> str:
+        """A preset that shares beyond this computer has a key: ask Strata for it so OmniLLm can talk to it."""
+        preset = config.strata_preset.strip()
+        if not preset or config.api_key or not _SAFE_PRESET_NAME.match(preset):
+            return ""
+        try:
+            res = _run_strata(settings, "launch", "--show-key", "--preset", preset, timeout=15)
+        except Exception:
+            return ""
+        if res.returncode != 0:
+            return ""
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        return lines[-1] if len(lines) == 1 else ""
 
     async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
         out: dict[str, Any] = {}

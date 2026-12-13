@@ -92,6 +92,8 @@ export interface LaunchConfig {
   engine: EngineId
   model_path: string
   model_name: string
+  /** Strata only: start a preset saved in Strata instead of model_path. */
+  strata_preset?: string
   host: string
   allow_external?: boolean
   port: number
@@ -314,6 +316,19 @@ export interface ClientConfigResult {
   base_url: string
   provider: string
   preview: string
+}
+
+export interface StrataPreset {
+  name: string
+  family: string
+  model: string
+  model_path: string
+  context: number | null
+  port: number
+  access: string
+  vision: string
+  has_api_key: boolean
+  last_used: string
 }
 
 export interface EngineInstallCatalogItem {
