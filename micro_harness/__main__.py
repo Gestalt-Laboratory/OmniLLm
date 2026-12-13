@@ -6,6 +6,7 @@ import asyncio
 import os
 import string
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Iterable, Literal, Optional
 
@@ -17,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from micro_harness.engine import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
+from micro_harness.updater import UpdateManager, create_updates_router
+from micro_harness.version import APP_NAME as MH_APP_NAME, APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
 
 
 def is_frozen() -> bool:
@@ -63,15 +66,31 @@ def build_standalone_app(
         engine="standalone",
         ready=bool(base_url),
     )
+    updater = UpdateManager(
+        app_name=MH_APP_NAME,
+        current_version=MH_APP_VERSION,
+        github_repo=MH_GITHUB_REPO,
+        data_dir=agent_dir,
+        is_frozen_fn=is_frozen,
+        project_root=Path(__file__).resolve().parents[1],
+    )
 
-    app = FastAPI(title="MicroHarness Standalone", version="1.0.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        updater.startup_check_and_maybe_update()
+        try:
+            yield
+        finally:
+            await updater.stop()
+
+    app = FastAPI(title="MicroHarness Standalone", version=MH_APP_VERSION, lifespan=lifespan)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: MICROHARNESS_ALLOWED_HOSTS=my-pc.local,192.168.1.20
     app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="MICROHARNESS_ALLOWED_HOSTS")
 
     @app.get("/api/app/mode")
     async def app_mode() -> dict[str, str]:
-        return {"mode": "microharness", "name": "MicroHarness", "version": "1.0.0"}
+        return {"mode": "microharness", "name": MH_APP_NAME, "version": MH_APP_VERSION}
 
     @app.get("/api/fs/browse")
     async def fs_browse(
@@ -164,7 +183,9 @@ def build_standalone_app(
         return await asyncio.to_thread(_browse)
 
     app.include_router(create_agent_router(harness, lambda: ep), prefix="/api/agent")
+    app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.state.harness = harness
+    app.state.updater = updater
 
     dist = frontend_dist or resolve_frontend_dist()
     if dist.exists():

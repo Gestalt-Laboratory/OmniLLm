@@ -44,9 +44,11 @@ from backend.services.model_scanner import scan_local_models
 from backend.services.native_dialogs import pick_file, pick_folder
 from backend.services.process_manager import ProcessManager
 from backend.services.telemetry import TelemetryService, query_gpus
+from backend.version import APP_NAME, APP_VERSION, GITHUB_REPO
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
+from micro_harness.updater import UpdateManager, create_updates_router
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -108,18 +110,34 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         on_complete=telemetry.record_generation_complete,
     )
 
+    def _can_auto_install_update() -> bool:
+        st = proc_mgr.get_state()
+        return st.status not in ("starting", "loading", "running")
+
+    updater = UpdateManager(
+        app_name=APP_NAME,
+        current_version=APP_VERSION,
+        github_repo=GITHUB_REPO,
+        data_dir=store.data_dir,
+        is_frozen_fn=lambda: bool(getattr(sys, "frozen", False)),
+        project_root=ROOT_DIR,
+        can_auto_install_fn=_can_auto_install_update,
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
         proc_mgr.bind_loop(loop)
         telemetry.start()
+        updater.startup_check_and_maybe_update()
         try:
             yield
         finally:
+            await updater.stop()
             await telemetry.stop()
             proc_mgr.stop_engine(store.get_settings())
 
-    app = FastAPI(title="OmniLLm", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: OMNILLM_ALLOWED_HOSTS=my-pc.local,192.168.1.20
     app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="OMNILLM_ALLOWED_HOSTS")
@@ -131,14 +149,16 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.hf_svc = hf_svc
     app.state.installer = installer
     app.state.agent_harness = agent_harness
+    app.state.updater = updater
     app.state.client_paths = {}
 
     app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
+    app.include_router(create_updates_router(updater), prefix="/api/updates")
 
     # ── System & Telemetry ────────────────────────────────────────────────
     @app.get("/api/app/mode")
     async def app_mode() -> dict[str, str]:
-        return {"mode": "omnillm", "name": "OmniLLm", "version": "1.0.0"}
+        return {"mode": "omnillm", "name": APP_NAME, "version": APP_VERSION}
 
     @app.get("/api/system/info")
     async def system_info() -> dict[str, Any]:

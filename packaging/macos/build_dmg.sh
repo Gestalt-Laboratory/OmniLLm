@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build OmniLLm.app and OmniLLm-<version>-macos-<arch>.dmg on macOS (Apple Silicon / Intel)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${OMNILLM_VERSION:-1.0.0}"
+VERSION="${OMNILLM_VERSION:-1.0.2}"
 ARCH="$(uname -m)"
 PY_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
 

@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Download, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
+import { CheckCircle2, Download, ExternalLink, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
 import { api } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
-import { AppSettings, EngineId, EngineInstallCatalogItem, EngineInstallJob } from '../types'
+import { AppSettings, EngineId, EngineInstallCatalogItem, EngineInstallJob, UpdateState } from '../types'
 
 interface SettingsPageProps {
   settings: AppSettings
@@ -52,6 +52,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
   const [installErr, setInstallErr] = useState('')
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [browserState, setBrowserState] = useState<{
     open: boolean
     mode: 'file' | 'folder'
@@ -63,6 +65,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
     api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
+    api.getUpdateStatus().then(setUpdateState).catch(() => {})
   }, [])
 
   const hasRunningInstall = installJobs.some((j) => j.status === 'running')
@@ -300,6 +303,90 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               />
             </div>
           </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Download size={16} color="var(--cyan)" />
+            <h3 className="card-title">Actualizaciones desde GitHub</h3>
+            {updateState && (
+              <span className="pill info mono" style={{ fontSize: 11.5 }}>
+                v{updateState.current_version}
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className="btn"
+              type="button"
+              disabled={checkingUpdate || updateState?.status === 'downloading' || updateState?.status === 'installing'}
+              onClick={async () => {
+                setCheckingUpdate(true)
+                try {
+                  setUpdateState(await api.checkUpdates())
+                } finally {
+                  setCheckingUpdate(false)
+                }
+              }}
+            >
+              <RefreshCw size={14} className={checkingUpdate ? 'spin' : ''} /> Buscar actualizaciones ahora
+            </button>
+            {updateState?.update_available && (
+              <button
+                className="btn btn-primary"
+                type="button"
+                disabled={updateState.status === 'downloading' || updateState.status === 'installing'}
+                onClick={async () => {
+                  setUpdateState(await api.applyUpdate())
+                }}
+              >
+                <Download size={14} /> Actualizar a v{updateState.latest_version}
+              </button>
+            )}
+            {updateState?.release_url && (
+              <a
+                className="btn"
+                href={updateState.release_url}
+                target="_blank"
+                rel="noreferrer"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLink size={14} /> GitHub Releases
+              </a>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <label className="toggle-row">
+            <span>Buscar nuevas versiones automáticamente al iniciar</span>
+            <input
+              type="checkbox"
+              checked={updateState?.auto_check_updates ?? true}
+              onChange={async (e) => {
+                const next = await api.saveUpdatePrefs({ auto_check_updates: e.target.checked })
+                setUpdateState(next)
+              }}
+            />
+          </label>
+          <label className="toggle-row">
+            <span>Descargar e instalar automáticamente al iniciar cuando haya actualización (solo si no hay motor activo)</span>
+            <input
+              type="checkbox"
+              checked={updateState?.auto_install_updates ?? false}
+              onChange={async (e) => {
+                const next = await api.saveUpdatePrefs({ auto_install_updates: e.target.checked })
+                setUpdateState(next)
+              }}
+            />
+          </label>
+          {updateState?.message && (
+            <div className="mono" style={{ fontSize: 12, color: updateState.error ? 'var(--rose)' : 'var(--text-secondary)' }}>
+              {updateState.message}
+            </div>
+          )}
         </div>
       </div>
 

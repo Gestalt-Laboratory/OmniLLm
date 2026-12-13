@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build Linux packages (.tar.gz, .deb if dpkg-deb exists, .AppImage if appimagetool exists)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${OMNILLM_VERSION:-1.0.0}"
+VERSION="${OMNILLM_VERSION:-1.0.2}"
 ARCH_UNAME="$(uname -m)"
 PY_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
 

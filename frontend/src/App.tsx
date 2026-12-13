@@ -12,6 +12,7 @@ import {
   Square,
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
+import { UpdateBanner } from './components/UpdateBanner'
 import { AgentPage } from './pages/AgentPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
@@ -57,6 +58,7 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
+  const [appVersion, setAppVersion] = useState('')
   const [tab, setTab] = useState<TabId>('monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
@@ -120,7 +122,10 @@ export function App() {
   useEffect(() => {
     api
       .getAppMode()
-      .then((res) => setAppMode(res.mode))
+      .then((res) => {
+        setAppMode(res.mode)
+        setAppVersion(res.version || '')
+      })
       .catch(() => setAppMode('omnillm'))
   }, [])
 
@@ -265,9 +270,12 @@ export function App() {
               </span>
             </div>
             <div className="topbar-right">
-              <span className="chip mono">Standalone</span>
+              <span className="chip mono">
+                Standalone{appVersion ? ` · v${appVersion}` : ''}
+              </span>
             </div>
           </header>
+          <UpdateBanner />
           <main className="content-scroll">
             <AgentPage serverState={serverState} standalone />
           </main>
@@ -322,6 +330,12 @@ export function App() {
               {engines.filter((e) => e.installed).length}/{engines.length}
             </span>
           </div>
+          {appVersion && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 11.5 }}>
+              <span>Versión</span>
+              <span className="mono">v{appVersion}</span>
+            </div>
+          )}
           {gpu0 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)' }}>
               <Cpu size={13} color="var(--emerald)" />
@@ -393,6 +407,8 @@ export function App() {
             )}
           </div>
         </header>
+
+        <UpdateBanner />
 
         <main className="content-scroll">
           {tab === 'monitor' && (

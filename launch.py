@@ -202,6 +202,23 @@ def main() -> None:
     uv_config = uvicorn.Config(app, **uv_kwargs)
     server = uvicorn.Server(uv_config)
 
+    def _request_shutdown() -> None:
+        try:
+            app.state.proc_mgr.stop_engine(app.state.store.get_settings())
+        except Exception:
+            pass
+        server.should_exit = True
+        try:
+            import webview
+
+            for win in list(webview.windows):
+                win.destroy()
+        except Exception:
+            pass
+
+    if hasattr(app.state, "updater"):
+        app.state.updater.set_shutdown_callback(_request_shutdown)
+
     if args.no_window:
         if not frozen:
             print(f"[OmniLLm] Iniciando en {url}", flush=True)
