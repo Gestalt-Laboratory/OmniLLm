@@ -174,6 +174,45 @@ def test_issue6_preview_logs_and_engines_never_leak_api_keys(tmp_path: Path):
     assert "****" in logs
 
 
+def test_issue6_preset_resolved_api_key_is_masked_and_redacted(monkeypatch, tmp_path: Path):
+    preset_secret = "sk-strata-preset-key-5555"
+    adapter = get_adapter("strata")
+    monkeypatch.setattr(adapter, "resolve_api_key", lambda cfg, s: preset_secret)
+
+    # Dummy script that prints a log line containing the secret and exits 0
+    helper = tmp_path / "dummy_strata.py"
+    helper.write_text(f"print('preset key leaked: {preset_secret}')\n", encoding="utf-8")
+
+    pm = ProcessManager(tmp_path)
+    monkeypatch.setattr(
+        adapter,
+        "build_launch_spec",
+        lambda cfg, s, r: __import__("backend.engines.base", fromlist=["LaunchSpec"]).LaunchSpec(
+            argv=[sys.executable, str(helper)],
+            cwd=str(tmp_path),
+            preview_cmd=f"{sys.executable} {helper}",
+            health_url="http://127.0.0.1:8080/health",
+            api_base_url="http://127.0.0.1:8080",
+        ),
+    )
+    pm.start_engine(LaunchConfig(engine="strata", strata_preset="Qwen4-LAN"), AppSettings())
+
+    masked = pm.get_state(mask_secrets=True)
+    unmasked = pm.get_state(mask_secrets=False)
+    assert masked.config is not None and masked.config.api_key == "sk-…5555"
+    assert unmasked.config is not None and unmasked.config.api_key == preset_secret
+
+    # Wait briefly for log reader thread to process stdout
+    import time
+    for _ in range(30):
+        if any("preset key leaked:" in ln for ln in pm.get_logs()):
+            break
+        time.sleep(0.05)
+    logs = "\n".join(pm.get_logs())
+    assert preset_secret not in logs
+    assert "****" in logs
+
+
 def test_issue6_api_masks_secrets_and_does_not_store_plaintext_in_json(tmp_path: Path):
     hf_secret = "hf_VerySecretToken123456"
     provider_secret = "sk-provider-secret-9999"
@@ -481,7 +520,7 @@ async def test_issue3_bash_approval_and_workspace_trust_flow(monkeypatch, tmp_pa
     rendered1, _, _ = await harness.preview_system_prompt(str(ws))
     assert "INSTRUCCION_UNTRUSTED_REPO" in rendered1
 
-    monkeypatch.setattr(httpx, "AsyncClient", make_client(f"echo allowed > {marker}"))
+    monkeypatch.setattr(httpx, "AsyncClient", make_client("echo allowed > ran.txt"))
     sess2 = harness.sessions.create_session("Allow test", str(ws))
     events2: list[dict[str, Any]] = []
     async for ev in harness.run_turn(sess2.id, "Run echo", ep):

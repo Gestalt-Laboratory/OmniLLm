@@ -10,6 +10,7 @@ AppId={{8E3C6F2A-7C91-4B5A-9D1E-42A7A1C9F012}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+LicenseFile=..\LICENSE
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

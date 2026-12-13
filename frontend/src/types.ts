@@ -66,11 +66,36 @@ export interface LocalModel {
   compatible_engines: EngineId[]
 }
 
+export interface ModelCompatibilityResult {
+  model_id: string
+  model_path: string
+  model_name: string
+  format: ModelFormat
+  engine: EngineId
+  compatible: boolean
+  status: 'compatible' | 'incompatible' | 'engine_not_installed' | 'cloud_offloaded' | 'error'
+  reason: string
+  checked_at: number
+  cached: boolean
+}
+
+export interface EngineCompatibleModelsResponse {
+  engine: EngineId
+  engine_installed: boolean
+  engine_notes: string
+  compatible_models: LocalModel[]
+  rejected_models: ModelCompatibilityResult[]
+  probed_count: number
+}
+
 export interface LaunchConfig {
   engine: EngineId
   model_path: string
   model_name: string
+  /** Strata only: start a preset saved in Strata instead of model_path. */
+  strata_preset?: string
   host: string
+  allow_external?: boolean
   port: number
   api_key: string
   max_context: number
@@ -217,6 +242,9 @@ export interface ServerState {
   pid: number | null
   api_url: string
   health_url: string
+  bind_host?: string
+  external_access?: boolean
+  external_urls?: string[]
   preview_cmd: string
   started_at: number | null
   error: string
@@ -232,6 +260,7 @@ export interface SystemInfo {
   ram_total_bytes: number
   ram_available_bytes: number
   gpus: GpuTelemetry[]
+  lan_ips?: string[]
 }
 
 export interface EnginePreviewResponse {
@@ -239,6 +268,9 @@ export interface EnginePreviewResponse {
   argv: string[]
   api_url: string
   health_url: string
+  bind_host?: string
+  external_access?: boolean
+  external_urls?: string[]
   generated_files: Record<string, unknown>
   warnings: string[]
 }
@@ -284,6 +316,19 @@ export interface ClientConfigResult {
   base_url: string
   provider: string
   preview: string
+}
+
+export interface StrataPreset {
+  name: string
+  family: string
+  model: string
+  model_path: string
+  context: number | null
+  port: number
+  access: string
+  vision: string
+  has_api_key: boolean
+  last_used: string
 }
 
 export interface EngineInstallCatalogItem {

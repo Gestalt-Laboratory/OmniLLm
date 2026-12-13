@@ -10,6 +10,7 @@ import {
   ClientConfigResult,
   ClientsStatus,
   DownloadTask,
+  EngineCompatibleModelsResponse,
   EngineId,
   EngineInstallCatalogItem,
   EngineInstallJob,
@@ -25,6 +26,7 @@ import {
   ModelFolder,
   ModelPreset,
   ServerState,
+  StrataPreset,
   SystemInfo,
   TelemetrySnapshot,
   UpdateState,
@@ -54,6 +56,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   model_path: '',
   model_name: '',
   host: '127.0.0.1',
+  allow_external: false,
   port: 8080,
   api_key: '',
   max_context: 262144,
@@ -106,6 +109,7 @@ export const api = {
   installEngine: (engineId: EngineId) =>
     request<EngineInstallJob>(`/api/engines/install/${engineId}`, { method: 'POST' }),
   getEngineInstallJobs: () => request<EngineInstallJob[]>('/api/engines/install/jobs'),
+  getStrataPresets: () => request<StrataPreset[]>('/api/engines/strata/presets'),
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {
       method: 'POST',
@@ -121,6 +125,10 @@ export const api = {
   clearLogs: () => request<{ status: string }>('/api/logs/clear', { method: 'POST' }),
 
   getLocalModels: () => request<LocalModel[]>('/api/models/local'),
+  getCompatibleModels: (engine: EngineId, refresh = false) => {
+    const params = new URLSearchParams({ engine, refresh: String(refresh) })
+    return request<EngineCompatibleModelsResponse>(`/api/models/compatible?${params.toString()}`)
+  },
   rescanModels: () => request<LocalModel[]>('/api/models/rescan', { method: 'POST' }),
   getFolders: () => request<ModelFolder[]>('/api/folders'),
   addFolder: (path: string, label = '') =>

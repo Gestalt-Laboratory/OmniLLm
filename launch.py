@@ -20,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.config_store import DATA_DIR, bundle_root, is_frozen  # noqa: E402
+from backend.engines.base import get_lan_ipv4_addresses  # noqa: E402
 from backend.main import app  # noqa: E402
 
 EDGE_PATHS = [
@@ -178,21 +179,34 @@ def main() -> None:
     parser.add_argument("--strict-port", action="store_true", help="Fail instead of picking next free port")
     parser.add_argument("--no-window", action="store_true", help="Run backend server without opening a window")
     parser.add_argument("--browser", action="store_true", help="Open in Edge app window instead of PyWebView")
+    parser.add_argument(
+        "--allow-external",
+        action="store_true",
+        help="Allow accessing OmniLLm web UI from other devices on the LAN (binds 0.0.0.0)",
+    )
     args = parser.parse_args()
+
+    effective_host = args.host
+    if args.allow_external and effective_host in ("", "127.0.0.1", "localhost", "::1"):
+        effective_host = "0.0.0.0"
 
     # The API only answers local hosts; when listening on another address, allow that one too.
     # (The middleware reads the variable when the server starts, after `app` was created.)
     extra_hosts = [h for h in os.environ.get("OMNILLM_ALLOWED_HOSTS", "").split(",") if h.strip()]
-    os.environ["OMNILLM_ALLOWED_HOSTS"] = ",".join([*extra_hosts, args.host])
+    allowed = [*extra_hosts, effective_host]
+    if effective_host in ("0.0.0.0", "::"):
+        allowed.extend(get_lan_ipv4_addresses())
+    os.environ["OMNILLM_ALLOWED_HOSTS"] = ",".join(dict.fromkeys(allowed))
 
-    port = find_free_port(args.host, args.port, strict=args.strict_port)
-    url = f"http://{args.host}:{port}/"
-    health_url = f"http://{args.host}:{port}/api/system/info"
+    probe_host = "127.0.0.1" if effective_host in ("0.0.0.0", "::", "") else effective_host
+    port = find_free_port(probe_host, args.port, strict=args.strict_port)
+    url = f"http://{probe_host}:{port}/"
+    health_url = f"http://{probe_host}:{port}/api/system/info"
 
     frozen = is_frozen()
     # When frozen with console=False, sys.stdout/stderr may be None; disable uvicorn's tty log formatter
     uv_kwargs: dict = {
-        "host": args.host,
+        "host": effective_host,
         "port": port,
         "log_level": "warning" if frozen else "info",
         "ws": "websockets",

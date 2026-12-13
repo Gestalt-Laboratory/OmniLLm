@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import socket
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -10,8 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
 
 
 @dataclass
@@ -24,6 +26,9 @@ class LaunchSpec:
     preview_cmd: str = ""
     health_url: str = ""
     api_base_url: str = ""
+    bind_host: str = "127.0.0.1"
+    external_access: bool = False
+    external_urls: list[str] = field(default_factory=list)
     generated_files: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     pre_commands: list[list[str]] = field(default_factory=list)
@@ -32,6 +37,66 @@ class LaunchSpec:
 _SECRET_CLI_FLAGS = frozenset(
     {"--api-key", "--hf-token", "--token", "--password", "--secret", "--auth-token"}
 )
+_LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
+
+
+def get_lan_ipv4_addresses() -> list[str]:
+    """Return deduplicated non-loopback IPv4 addresses for this host, preferred route first."""
+    found: list[str] = []
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("10.255.255.255", 1))
+        primary = sock.getsockname()[0]
+        if primary and not primary.startswith("127.") and not primary.startswith("169.254.") and primary != "0.0.0.0":
+            found.append(primary)
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    try:
+        for addrs in psutil.net_if_addrs().values():
+            for addr in addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip = (addr.address or "").strip()
+                if (
+                    ip
+                    and not ip.startswith("127.")
+                    and not ip.startswith("169.254.")
+                    and ip != "0.0.0.0"
+                    and ip not in found
+                ):
+                    found.append(ip)
+    except Exception:
+        pass
+
+    return found
+
+
+def resolve_bind_host(config: LaunchConfig) -> tuple[str, bool]:
+    """Resolve effective bind address and whether the server accepts external connections."""
+    raw = (config.host or "").strip()
+    is_loopback = raw.lower() in _LOOPBACK_HOSTS
+    if config.allow_external:
+        return ("0.0.0.0" if is_loopback else raw), True
+    if not is_loopback:
+        return raw, True
+    return "127.0.0.1", False
+
+
+def build_external_urls(bind_host: str, port: int, external_access: bool) -> list[str]:
+    """Build externally reachable HTTP base URLs for a bound host and port."""
+    if not external_access:
+        return []
+    if bind_host in ("0.0.0.0", "::", ""):
+        return [f"http://{ip}:{port}" for ip in get_lan_ipv4_addresses()]
+    return [f"http://{bind_host}:{port}"]
 
 
 def format_cmd_preview(argv: list[str]) -> str:
@@ -175,6 +240,9 @@ class BaseEngineAdapter(ABC):
     """Abstract adapter implemented by each inference engine."""
 
     capability: EngineCapability
+    # True when the launch command starts the server in the background and exits with code 0
+    # (`strata launch --no-tui`): the server is then followed by its health URL, not by the process.
+    detaches_server: bool = False
 
     @abstractmethod
     def detect(self, settings: AppSettings) -> EngineStatus:
@@ -192,6 +260,24 @@ class BaseEngineAdapter(ABC):
     async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
         """Query engine metrics/health endpoint and return normalized telemetry dict."""
         return {}
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Verify whether *model* can actually load on this engine.
+
+        Returns `(True, "")` when compatible, or `(False, reason)` otherwise.
+        """
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por {self.capability.name}"
+        return True, ""
+
+    def resolve_api_key(self, config: LaunchConfig, settings: AppSettings) -> str:
+        """API key the engine will require when OmniLLm did not set one (e.g. a saved Strata preset)."""
+        return ""
 
     def stop_extra(self, config: LaunchConfig | None, settings: AppSettings) -> None:
         """Optional secondary stop hook (e.g., `strata launch --stop`)."""

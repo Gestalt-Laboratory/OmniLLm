@@ -34,6 +34,9 @@ class ProcessManager:
         self._health_task: Optional[asyncio.Task[None]] = None
         self._current_settings: Optional[AppSettings] = None
         self._active_secrets: set[str] = set()
+        # The launcher exited cleanly and left the server running in the background.
+        self._detached = False
+        self._detached_misses = 0
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -90,10 +93,15 @@ class ProcessManager:
     def start_engine(self, config: LaunchConfig, settings: AppSettings) -> ServerState:
         self.stop_engine(settings)
 
+        adapter = get_adapter(config.engine)
+        key = adapter.resolve_api_key(config, settings)
+        if key:
+            # Chat, agents and connectors read the key from the running config.
+            config = config.model_copy(update={"api_key": key})
+
         with self._lock:
             self._active_secrets = {s for s in (config.api_key, settings.hf_token) if s and s.strip()}
 
-        adapter = get_adapter(config.engine)
         spec = adapter.build_launch_spec(config, settings, self.runtime_dir)
         self._current_settings = settings
 
@@ -146,6 +154,9 @@ class ProcessManager:
                     model_path=config.model_path,
                     api_url=spec.api_base_url,
                     health_url=spec.health_url,
+                    bind_host=spec.bind_host,
+                    external_access=spec.external_access,
+                    external_urls=list(spec.external_urls),
                     preview_cmd=spec.preview_cmd,
                     error=msg,
                     config=config,
@@ -169,6 +180,9 @@ class ProcessManager:
                     model_path=config.model_path,
                     api_url=spec.api_base_url,
                     health_url=spec.health_url,
+                    bind_host=spec.bind_host,
+                    external_access=spec.external_access,
+                    external_urls=list(spec.external_urls),
                     preview_cmd=spec.preview_cmd,
                     error=msg,
                     config=config,
@@ -177,6 +191,8 @@ class ProcessManager:
 
         with self._lock:
             self._proc = proc
+            self._detached = False
+            self._detached_misses = 0
             self._state = ServerState(
                 status="starting",
                 engine=config.engine,
@@ -185,6 +201,9 @@ class ProcessManager:
                 pid=proc.pid,
                 api_url=spec.api_base_url,
                 health_url=spec.health_url,
+                bind_host=spec.bind_host,
+                external_access=spec.external_access,
+                external_urls=list(spec.external_urls),
                 preview_cmd=spec.preview_cmd,
                 started_at=time.time(),
                 error="",
@@ -210,6 +229,26 @@ class ProcessManager:
 
         rc = proc.wait()
         self._emit_log(f"[omnillm] Proceso finalizado con código {rc}")
+        detaches = False
+        try:
+            detaches = bool(self._state.engine and get_adapter(self._state.engine).detaches_server)
+        except Exception:
+            detaches = False
+        with self._lock:
+            if self._proc is proc and self._state.status != "stopped" and rc == 0 and detaches:
+                # The server keeps running in the background: follow it by its health URL.
+                self._proc = None
+                self._detached = True
+                self._detached_misses = 0
+                self._state.pid = None
+                if self._state.status == "starting":
+                    self._state.status = "loading"
+                detached_now = True
+            else:
+                detached_now = False
+        if detached_now:
+            self._emit_log("[omnillm] El lanzador terminó; el servidor sigue en segundo plano.")
+            return
         with self._lock:
             if self._proc is proc:
                 self._proc = None
@@ -231,6 +270,7 @@ class ProcessManager:
             self._state.status = "stopped"
             self._state.pid = None
             self._proc = None
+            self._detached = False
 
         if prev_engine and (settings or self._current_settings):
             try:
@@ -299,6 +339,18 @@ class ProcessManager:
         self._emit_log("[omnillm] Servidor detenido.")
         return self.get_state()
 
+    def _detached_health_missed(self) -> None:
+        """A background server that answered before and stops answering has gone away."""
+        with self._lock:
+            if not self._detached or self._state.status != "running":
+                return
+            self._detached_misses += 1
+            if self._detached_misses < 3:
+                return
+            self._detached = False
+            self._state.status = "stopped"
+        self._emit_log("[omnillm] El servidor en segundo plano dejó de responder.")
+
     async def _health_poll_loop(self) -> None:
         async with httpx.AsyncClient() as client:
             while True:
@@ -306,7 +358,8 @@ class ProcessManager:
                     with self._lock:
                         st = self._state
                         proc = self._proc
-                    if proc is not None and st.health_url and st.status in ("starting", "loading", "running"):
+                        detached = self._detached
+                    if (proc is not None or detached) and st.health_url and st.status in ("starting", "loading", "running"):
                         try:
                             r = await client.get(st.health_url, timeout=1.5)
                             if r.status_code == 200:
@@ -320,10 +373,12 @@ class ProcessManager:
                                 except Exception:
                                     pass
                                 with self._lock:
-                                    if self._proc is proc:
+                                    if self._proc is proc and (proc is not None or self._detached):
                                         self._state.status = new_status
+                                        self._detached_misses = 0
                         except Exception:
-                            pass
+                            if detached:
+                                self._detached_health_missed()
                 except asyncio.CancelledError:
                     raise
                 except Exception:

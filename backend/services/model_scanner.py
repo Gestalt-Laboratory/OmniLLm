@@ -4,8 +4,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
+import struct
 import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Optional
 
 from backend.models import AppSettings, EngineId, LocalModel, ModelFormat
 
@@ -17,6 +22,171 @@ QUANT_RE = re.compile(
     r"NVFP4(?:-[A-Z0-9_]+)?|MXFP4|MXFP8|FP8|BF16|F16|FP16|AWQ|GPTQ|EXL3)",
     re.IGNORECASE,
 )
+
+AUXILIARY_GGUF_RE = re.compile(
+    r"(?:^|[-_.\s])(mtp|ple|projector|lora|adapter|drafter|dflash\d*|vocab)(?:$|[-_.\s])"
+    r"|^imatrix(?:[-_.\s]|$)",
+    re.IGNORECASE,
+)
+
+AUXILIARY_GGUF_TYPES = frozenset({"mmproj", "adapter", "lora", "imatrix", "mtp", "ple", "drafter", "projector", "clip"})
+AUXILIARY_GGUF_ARCHS = frozenset({"clip", "mmproj", "projector", "mtp"})
+MMPROJ_GGUF_TYPES = frozenset({"mmproj", "projector", "clip"})
+
+_GGUF_SCALAR_FORMATS: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<?", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
+
+
+@dataclass
+class GgufHeaderInfo:
+    """Lightweight metadata extracted from a GGUF file header."""
+
+    valid_magic: bool
+    version: int = 0
+    tensor_count: int = 0
+    kv_count: int = 0
+    general_type: str = ""
+    architecture: str = ""
+    has_tokenizer: bool = False
+    block_count: Optional[int] = None
+    split_count: Optional[int] = None
+    cloud_offloaded: bool = False
+    error: str = ""
+
+
+def is_cloud_offloaded(path: Path) -> bool:
+    """Return True when a file on macOS is an iCloud Drive dataless placeholder."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    sf_dataless = getattr(stat, "SF_DATALESS", 0x40000000)
+    return bool(getattr(st, "st_flags", 0) & sf_dataless)
+
+
+def is_auxiliary_gguf_name(filename: str) -> bool:
+    """Return True for auxiliary non-standalone GGUF filenames (MTP, PLE, LoRA, etc.)."""
+    stem = Path(filename).stem
+    return bool(AUXILIARY_GGUF_RE.search(stem))
+
+
+def _canonical_path_key(path: Path) -> str:
+    try:
+        return str(path.resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
+    """Inspect a GGUF header safely without touching macOS dataless cloud files."""
+    if is_cloud_offloaded(path):
+        return GgufHeaderInfo(
+            valid_magic=False,
+            cloud_offloaded=True,
+            error="Archivo en iCloud Drive no descargado localmente",
+        )
+
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+            if magic != b"GGUF":
+                return GgufHeaderInfo(valid_magic=False, error="El archivo no tiene cabecera GGUF válida")
+            header_bytes = f.read(20)
+            if len(header_bytes) < 20:
+                return GgufHeaderInfo(valid_magic=False, error="Cabecera GGUF truncada")
+            version, tensor_count, kv_count = struct.unpack("<IQQ", header_bytes)
+            if version not in (1, 2, 3):
+                return GgufHeaderInfo(
+                    valid_magic=False,
+                    version=version,
+                    error=f"Versión de GGUF no soportada ({version})",
+                )
+
+            def read_exact(n: int) -> bytes:
+                data = f.read(n)
+                if len(data) != n:
+                    raise EOFError("Cabecera GGUF truncada")
+                return data
+
+            def read_str() -> str:
+                slen = struct.unpack("<Q", read_exact(8))[0]
+                if slen > 16_777_216:
+                    raise ValueError("Cadena de metadatos GGUF demasiado larga")
+                return read_exact(slen).decode("utf-8", "replace")
+
+            def skip_array() -> None:
+                elem_type, count = struct.unpack("<IQ", read_exact(12))
+                if count > 2_000_000:
+                    raise ValueError("Array GGUF demasiado grande")
+                if elem_type in _GGUF_SCALAR_FORMATS:
+                    _, sz = _GGUF_SCALAR_FORMATS[elem_type]
+                    f.seek(count * sz, 1)
+                elif elem_type == 8:
+                    for _ in range(count):
+                        slen = struct.unpack("<Q", read_exact(8))[0]
+                        if slen > 16_777_216:
+                            raise ValueError("Elemento string de array GGUF demasiado largo")
+                        f.seek(slen, 1)
+                elif elem_type == 9:
+                    for _ in range(count):
+                        skip_array()
+                else:
+                    raise ValueError(f"Tipo de array GGUF desconocido: {elem_type}")
+
+            def read_value(vtype: int) -> Any:
+                if vtype in _GGUF_SCALAR_FORMATS:
+                    fmt, sz = _GGUF_SCALAR_FORMATS[vtype]
+                    return struct.unpack(fmt, read_exact(sz))[0]
+                if vtype == 8:
+                    return read_str()
+                if vtype == 9:
+                    skip_array()
+                    return None
+                raise ValueError(f"Tipo de metadato GGUF desconocido: {vtype}")
+
+            info = GgufHeaderInfo(
+                valid_magic=True,
+                version=version,
+                tensor_count=tensor_count,
+                kv_count=kv_count,
+            )
+
+            max_kvs = min(kv_count, 4096)
+            for _ in range(max_kvs):
+                key = read_str()
+                vtype = struct.unpack("<I", read_exact(4))[0]
+                if key == "tokenizer.ggml.tokens" and vtype == 9:
+                    info.has_tokenizer = True
+                    skip_array()
+                    continue
+                val = read_value(vtype)
+                if key == "general.type" and isinstance(val, str):
+                    info.general_type = val.strip().lower()
+                elif key == "general.architecture" and isinstance(val, str):
+                    info.architecture = val.strip().lower()
+                elif key == "tokenizer.ggml.model":
+                    info.has_tokenizer = True
+                elif key.endswith(".block_count") and isinstance(val, int) and not isinstance(val, bool):
+                    info.block_count = val
+                elif key == "split.count" and isinstance(val, int) and not isinstance(val, bool):
+                    info.split_count = val
+
+            return info
+    except (OSError, EOFError, ValueError, struct.error) as exc:
+        return GgufHeaderInfo(valid_magic=False, error=f"Error leyendo cabecera GGUF: {exc}")
 
 
 def extract_quantization(name: str) -> str:
@@ -123,7 +293,7 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
                             )
                         )
 
-            for fn in filenames:
+            for fn in sorted(filenames, key=lambda n: ((cur_dir / n).is_symlink(), n.lower())):
                 lower = fn.lower()
                 fpath = cur_dir / fn
                 try:
@@ -142,15 +312,27 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
                     m = SHARD_RE.match(fn)
                     if m:
                         stem = m.group(1)
+                        if is_auxiliary_gguf_name(stem):
+                            continue
                         idx = int(m.group(2))
                         total = int(m.group(3))
                         gguf_shards.setdefault((cur_dir, stem), []).append((idx, total, fpath))
                     else:
+                        if is_auxiliary_gguf_name(fn):
+                            continue
+                        if not is_cloud_offloaded(fpath):
+                            header = inspect_gguf_header(fpath)
+                            if header.valid_magic:
+                                if header.general_type in MMPROJ_GGUF_TYPES or header.architecture in ("clip", "mmproj", "projector"):
+                                    mmproj_by_dir.setdefault(cur_dir, []).append(fpath)
+                                    continue
+                                if header.general_type in AUXILIARY_GGUF_TYPES or header.architecture in AUXILIARY_GGUF_ARCHS:
+                                    continue
                         standalone_files.append(("gguf", fpath, fsize))
 
         # Emit standalone files
         for fmt, fpath, fsize in standalone_files:
-            key = str(fpath).lower()
+            key = _canonical_path_key(fpath)
             if key in seen_paths:
                 continue
             seen_paths.add(key)
@@ -176,7 +358,15 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
         for (cur_dir, stem), entries in gguf_shards.items():
             entries.sort(key=lambda item: item[0])
             first_path = entries[0][2]
-            key = str(first_path).lower()
+            if not is_cloud_offloaded(first_path):
+                header = inspect_gguf_header(first_path)
+                if header.valid_magic:
+                    if header.general_type in MMPROJ_GGUF_TYPES or header.architecture in ("clip", "mmproj", "projector"):
+                        mmproj_by_dir.setdefault(cur_dir, []).append(first_path)
+                        continue
+                    if header.general_type in AUXILIARY_GGUF_TYPES or header.architecture in AUXILIARY_GGUF_ARCHS:
+                        continue
+            key = _canonical_path_key(first_path)
             if key in seen_paths:
                 continue
             seen_paths.add(key)

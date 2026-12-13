@@ -1,8 +1,30 @@
+import os
+import struct
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
+
+
+def _write_gguf(path: Path) -> None:
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs = [
+        ("general.architecture", 8, pack_str("llama")),
+        ("general.type", 8, pack_str("model")),
+        ("tokenizer.ggml.model", 8, pack_str("llama")),
+        ("llama.block_count", 4, struct.pack("<I", 8)),
+    ]
+    with open(path, "wb") as f:
+        f.write(b"GGUF")
+        f.write(struct.pack("<IQQ", 3, 4, len(kvs)))
+        for k, vt, raw in kvs:
+            f.write(pack_str(k))
+            f.write(struct.pack("<I", vt))
+            f.write(raw)
 
 
 def test_api_endpoints_end_to_end(tmp_path: Path):
@@ -125,3 +147,71 @@ def test_fs_browse_and_exact_repo_search(tmp_path: Path, monkeypatch):
         )
         assert r_hf.status_code == 200
         assert r_hf.json()[0]["repo_id"] == "custom/MyModel-GGUF"
+
+
+def test_api_compatible_models_and_rescan_invalidation(tmp_path: Path, monkeypatch):
+    models_dir = tmp_path / "models_compat"
+    models_dir.mkdir()
+    good = models_dir / "GoodLlama-Q4_K_M.gguf"
+    bad = models_dir / "BadQwen4-Q4_K_M.gguf"
+    aux = models_dir / "mtp-q2_0.gguf"
+    _write_gguf(good)
+    _write_gguf(bad)
+    _write_gguf(aux)
+
+    fake_llama = tmp_path / "llama-server"
+    fake_strata = tmp_path / "strata"
+    for exe in (fake_llama, fake_strata):
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(exe, 0o755)
+
+    from backend.engines.llamacpp import LlamaCppAdapter
+    from backend.engines.strata import StrataAdapter
+
+    probe_calls: list[tuple[str, str]] = []
+
+    def fake_llama_probe(self, model, settings, runtime_dir):
+        probe_calls.append(("llamacpp", model.name))
+        if model.name == "GoodLlama-Q4_K_M":
+            return True, ""
+        return False, "unknown pre-tokenizer type: 'qwen4'"
+
+    def fake_strata_probe(self, model, settings, runtime_dir):
+        probe_calls.append(("strata", model.name))
+        return False, "this is not a model size Strata knows"
+
+    monkeypatch.setattr(LlamaCppAdapter, "probe_model", fake_llama_probe)
+    monkeypatch.setattr(StrataAdapter, "probe_model", fake_strata_probe)
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        r_set = client.get("/api/settings")
+        assert r_set.status_code == 200
+        sett = r_set.json()
+        sett["model_folders"] = [{"path": str(models_dir), "label": "Compat", "enabled": True}]
+        sett["engine_paths"]["llamacpp"] = str(fake_llama)
+        sett["engine_paths"]["strata"] = str(fake_strata)
+        assert client.put("/api/settings", json=sett).status_code == 200
+
+        r_llama = client.get("/api/models/compatible", params={"engine": "llamacpp"})
+        assert r_llama.status_code == 200
+        d_llama = r_llama.json()
+        assert d_llama["engine_installed"] is True
+        assert [m["name"] for m in d_llama["compatible_models"]] == ["GoodLlama-Q4_K_M"]
+        assert [r["model_name"] for r in d_llama["rejected_models"]] == ["BadQwen4-Q4_K_M"]
+        assert "unknown pre-tokenizer type" in d_llama["rejected_models"][0]["reason"]
+        # Auxiliary mtp-q2_0.gguf was filtered at scan time so it isn't even probed
+        assert all("mtp" not in name for _, name in probe_calls)
+
+        r_strata = client.get("/api/models/compatible", params={"engine": "strata"})
+        assert r_strata.status_code == 200
+        assert r_strata.json()["compatible_models"] == []
+
+        # Cached on repeat call; rescan invalidates cache so probe runs again.
+        before = len(probe_calls)
+        assert client.get("/api/models/compatible", params={"engine": "llamacpp"}).status_code == 200
+        assert len(probe_calls) == before
+
+        assert client.post("/api/models/rescan").status_code == 200
+        assert client.get("/api/models/compatible", params={"engine": "llamacpp"}).status_code == 200
+        assert len(probe_calls) > before

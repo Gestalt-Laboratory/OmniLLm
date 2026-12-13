@@ -1,12 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookmarkPlus,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FolderOpen,
+  Globe,
+  KeyRound,
   Layers,
+  Lock,
   Play,
+  RefreshCw,
   Sliders,
   Square,
   Terminal,
@@ -16,6 +21,7 @@ import {
 import { api, formatBytes } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
 import {
+  EngineCompatibleModelsResponse,
   EngineId,
   EngineInstallCatalogItem,
   EngineInstallJob,
@@ -25,6 +31,7 @@ import {
   LocalModel,
   ModelPreset,
   ServerState,
+  StrataPreset,
 } from '../types'
 
 interface LauncherPageProps {
@@ -34,6 +41,7 @@ interface LauncherPageProps {
   config: LaunchConfig
   setConfig: React.Dispatch<React.SetStateAction<LaunchConfig>>
   serverState: ServerState
+  lanIps?: string[]
   onStart: (cfg: LaunchConfig) => Promise<void>
   onStop: () => Promise<void>
   onPresetsChanged: () => Promise<void>
@@ -42,6 +50,22 @@ interface LauncherPageProps {
 
 const CONTEXT_QUICK = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
 
+function isExternalHostValue(host: string): boolean {
+  const v = (host || '').trim().toLowerCase()
+  return Boolean(v && v !== '127.0.0.1' && v !== 'localhost' && v !== '::1')
+}
+
+function generateRandomApiKey(): string {
+  const bytes = new Uint8Array(12)
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `omnillm-${hex}`
+}
+
 export const LauncherPage: React.FC<LauncherPageProps> = ({
   engines,
   localModels,
@@ -49,12 +73,17 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   config,
   setConfig,
   serverState,
+  lanIps = [],
   onStart,
   onStop,
   onPresetsChanged,
   onEnginesChanged,
 }) => {
-  const [showAllModels, setShowAllModels] = useState(false)
+  const [compatData, setCompatData] = useState<EngineCompatibleModelsResponse | null>(null)
+  const [probingModels, setProbingModels] = useState(false)
+  const [probeError, setProbeError] = useState('')
+  const [probeNonce, setProbeNonce] = useState(0)
+  const forceRefreshRef = useRef(false)
   const [preview, setPreview] = useState<EnginePreviewResponse | null>(null)
   const [presetName, setPresetName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -63,6 +92,8 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
   const [installErr, setInstallErr] = useState('')
+  const [strataPresets, setStrataPresets] = useState<StrataPreset[]>([])
+  const [strataPresetsErr, setStrataPresetsErr] = useState('')
 
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
@@ -111,10 +142,46 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   )
   const cap = activeEngine?.capability
 
-  const filteredModels = useMemo(() => {
-    if (showAllModels) return localModels
-    return localModels.filter((m) => m.compatible_engines.includes(config.engine))
-  }, [localModels, showAllModels, config.engine])
+  useEffect(() => {
+    let cancelled = false
+    const isManualRefresh = forceRefreshRef.current
+    forceRefreshRef.current = false
+
+    setCompatData(null)
+    setProbingModels(true)
+    setProbeError('')
+
+    api
+      .getCompatibleModels(config.engine, isManualRefresh)
+      .then((res) => {
+        if (cancelled) return
+        setCompatData(res)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setProbeError(err instanceof Error ? err.message : 'No se pudieron verificar los modelos compatibles')
+      })
+      .finally(() => {
+        if (!cancelled) setProbingModels(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [config.engine, localModels, engines, probeNonce])
+
+  const compatibleModels = useMemo(
+    () => (compatData?.engine === config.engine ? compatData.compatible_models : []),
+    [compatData, config.engine],
+  )
+
+  const relevantRejected = useMemo(() => {
+    if (!compatData || compatData.engine !== config.engine) return []
+    const supported = activeEngine?.supported_formats ?? []
+    return compatData.rejected_models.filter(
+      (r) => r.status !== 'engine_not_installed' && supported.includes(r.format),
+    )
+  }, [compatData, config.engine, activeEngine])
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -128,23 +195,55 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
 
   const selectEngine = (eid: EngineId) => {
     const eng = engines.find((e) => e.id === eid)
-    setConfig((prev) => ({
-      ...prev,
-      engine: eid,
-      port: eng?.default_port ?? prev.port,
-      kv_cache_type: 'auto',
-      kv_cache_type_v: '',
-    }))
+    setConfig((prev) => {
+      const wasScannedModel = localModels.some((m) => m.path === prev.model_path)
+      return {
+        ...prev,
+        engine: eid,
+        port: eng?.default_port ?? prev.port,
+        kv_cache_type: 'auto',
+        kv_cache_type_v: '',
+        ...(wasScannedModel ? { model_path: '', model_name: '', mmproj_path: '' } : {}),
+      }
+    })
   }
 
-  const selectLocalModel = (modelPath: string) => {
-    const found = localModels.find((m) => m.path === modelPath)
-    if (!found) {
-      setConfig((prev) => ({ ...prev, model_path: modelPath }))
+  useEffect(() => {
+    if (config.engine !== 'strata') return
+    setStrataPresetsErr('')
+    api
+      .getStrataPresets()
+      .then(setStrataPresets)
+      .catch((e: unknown) => setStrataPresetsErr(e instanceof Error ? e.message : String(e)))
+  }, [config.engine, activeEngine?.installed])
+
+  const selectStrataPreset = (name: string) => {
+    const preset = strataPresets.find((p) => p.name === name)
+    if (!preset) {
+      setConfig((prev) => ({ ...prev, strata_preset: '' }))
       return
     }
     setConfig((prev) => ({
       ...prev,
+      strata_preset: preset.name,
+      model_path: '',
+      model_name: `${preset.name} (${preset.model || preset.family})`,
+      port: preset.port || prev.port,
+      max_context: preset.context || prev.max_context,
+    }))
+  }
+
+  const usingStrataPreset = config.engine === 'strata' && !!config.strata_preset
+
+  const selectLocalModel = (modelPath: string) => {
+    const found = compatibleModels.find((m) => m.path === modelPath)
+    if (!found) {
+      setConfig((prev) => ({ ...prev, model_path: modelPath, strata_preset: '' }))
+      return
+    }
+    setConfig((prev) => ({
+      ...prev,
+      strata_preset: '',
       model_path: found.path,
       model_name: found.name,
       mmproj_path: found.mmproj_path || prev.mmproj_path,
@@ -202,7 +301,12 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 value=""
                 onChange={(e) => {
                   const p = presets.find((x) => x.id === e.target.value)
-                  if (p) setConfig({ ...p.config })
+                  if (p) {
+                    setConfig({
+                      ...p.config,
+                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
+                    })
+                  }
                 }}
               >
                 <option value="">Cargar preset guardado...</option>
@@ -302,28 +406,76 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         <div className="card-header">
           <h3 className="card-title">
             <Layers size={16} color="var(--violet)" />
-            2. Seleccionar Modelo ({filteredModels.length} disponibles)
+            2. Seleccionar Modelo ({probingModels ? 'verificando...' : `${compatibleModels.length} compatibles`})
           </h3>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={showAllModels}
-              onChange={(e) => setShowAllModels(e.target.checked)}
-            />
-            Mostrar todos los formatos
-          </label>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={probingModels}
+            onClick={() => {
+              forceRefreshRef.current = true
+              setProbeNonce((n) => n + 1)
+            }}
+          >
+            <RefreshCw size={13} />
+            {probingModels ? 'Verificando...' : 'Re-verificar'}
+          </button>
         </div>
+
+        {config.engine === 'strata' && (
+          <div className="field" style={{ marginBottom: 14 }}>
+            <label>Preset guardado en Strata (modelos oficiales: elige por nombre, no por ruta)</label>
+            <select
+              className="select"
+              value={config.strata_preset || ''}
+              onChange={(e) => selectStrataPreset(e.target.value)}
+            >
+              <option value="">-- Sin preset: usar un archivo de modelo --</option>
+              {strataPresets.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name} · {p.model || p.family}
+                  {p.context ? ` · ${Math.round(p.context / 1024)}K` : ''}
+                  {p.access ? ` · acceso ${p.access}` : ''}
+                  {p.has_api_key ? ' · con clave' : ''}
+                </option>
+              ))}
+            </select>
+            {strataPresetsErr && (
+              <span style={{ fontSize: 12, color: 'var(--rose)' }}>{strataPresetsErr}</span>
+            )}
+            {!strataPresetsErr && strataPresets.length === 0 && (
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                No hay presets: créalos con <code>strata launch</code> o <code>--save-preset NOMBRE</code>.
+              </span>
+            )}
+            {usingStrataPreset && (
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Se arranca con los ajustes del preset. De esta página solo se usan el puerto y los
+                argumentos extra; el resto de parámetros no cambia el preset.
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="form-grid" style={{ gridTemplateColumns: '1.4fr 1fr auto' }}>
           <div className="field">
-            <label>Modelo detectado en tus carpetas</label>
+            <label>Modelo compatible verificado con {activeEngine?.name ?? config.engine}</label>
             <select
               className="select"
-              value={localModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
+              disabled={probingModels}
+              value={!probingModels && compatibleModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
               onChange={(e) => selectLocalModel(e.target.value)}
             >
-              <option value="">-- Elige un modelo escaneado o escribe ruta/repo --</option>
-              {filteredModels.map((m) => (
+              <option value="">
+                {probingModels
+                  ? `Verificando modelos compatibles con ${activeEngine?.name ?? config.engine}...`
+                  : compatData && !compatData.engine_installed
+                    ? `-- ${activeEngine?.name ?? config.engine} no está instalado --`
+                    : compatibleModels.length === 0
+                      ? `-- No hay modelos compatibles verificados para ${activeEngine?.name ?? config.engine} --`
+                      : '-- Elige un modelo compatible verificado o escribe ruta/repo --'}
+              </option>
+              {compatibleModels.map((m) => (
                 <option key={m.id} value={m.path}>
                   [{m.folder}] {m.name} ({m.quantization || m.format.toUpperCase()} · {formatBytes(m.size_bytes)})
                 </option>
@@ -343,7 +495,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                     : 'Ruta completa al modelo...'
               }
               value={config.model_path}
-              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value }))}
+              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value, strata_preset: '' }))}
             />
           </div>
 
@@ -355,6 +507,33 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             </button>
           </div>
         </div>
+
+        {probeError && (
+          <div className="alert-banner" style={{ marginTop: 10 }}>
+            {probeError}
+          </div>
+        )}
+
+        {!probeError && !probingModels && compatData && !compatData.engine_installed && compatData.engine_notes && (
+          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-muted)' }}>
+            {compatData.engine_notes}
+          </div>
+        )}
+
+        {!probeError && !probingModels && relevantRejected.length > 0 && (
+          <details style={{ marginTop: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
+            <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+              {relevantRejected.length} archivo(s) de formato compatible descartado(s) al probar la carga
+            </summary>
+            <ul style={{ margin: '8px 0 0 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {relevantRejected.map((r) => (
+                <li key={`${r.engine}-${r.model_path}`} className="mono" style={{ fontSize: 11.5 }}>
+                  <strong>{r.model_name || r.model_path}</strong> — {r.reason}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
 
       {/* 3. Full Parameter Configuration */}
@@ -847,34 +1026,148 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
               )}
             </div>
 
-            <div className="form-grid">
-              <div className="field">
-                <label>Host</label>
-                <input
-                  className="input mono"
-                  value={config.host}
-                  onChange={(e) => setConfig((p) => ({ ...p, host: e.target.value }))}
-                />
-              </div>
-              <div className="field">
-                <label>Puerto</label>
-                <input
-                  type="number"
-                  className="input mono"
-                  value={config.port}
-                  onChange={(e) => setConfig((p) => ({ ...p, port: Number(e.target.value) || 8080 }))}
-                />
-              </div>
-              <div className="field">
-                <label>API Key (opcional)</label>
-                <input
-                  className="input mono"
-                  value={config.api_key}
-                  onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
-                  placeholder="Sin clave en 127.0.0.1"
-                />
-              </div>
-            </div>
+            {(() => {
+              const externalEnabled = Boolean(config.allow_external || isExternalHostValue(config.host))
+              const previewExternalUrls =
+                preview?.external_urls && preview.external_urls.length > 0
+                  ? preview.external_urls
+                  : externalEnabled
+                    ? isExternalHostValue(config.host) && config.host !== '0.0.0.0' && config.host !== '::'
+                      ? [`http://${config.host}:${config.port}`]
+                      : lanIps.map((ip) => `http://${ip}:${config.port}`)
+                    : []
+
+              return (
+                <div
+                  style={{
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 10,
+                    padding: 12,
+                    background: 'rgba(255,255,255,0.02)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>Acceso de red al servidor</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                        Elige si el modelo responde únicamente en este equipo o también desde otros dispositivos de tu red.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${!externalEnabled ? 'btn-primary' : ''}`}
+                        onClick={() => setConfig((p) => ({ ...p, allow_external: false, host: '127.0.0.1' }))}
+                      >
+                        <Lock size={13} /> Solo este equipo
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${externalEnabled ? 'btn-primary' : ''}`}
+                        onClick={() =>
+                          setConfig((p) => ({
+                            ...p,
+                            allow_external: true,
+                            host: isExternalHostValue(p.host) ? p.host : '0.0.0.0',
+                          }))
+                        }
+                      >
+                        <Globe size={13} /> Permitir acceso externo (LAN)
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>Host de escucha</label>
+                      <input
+                        className="input mono"
+                        value={config.host}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          setConfig((p) => ({ ...p, host: v, allow_external: isExternalHostValue(v) }))
+                        }}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Puerto</label>
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={config.port}
+                        onChange={(e) => setConfig((p) => ({ ...p, port: Number(e.target.value) || 8080 }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>API Key {externalEnabled ? '(recomendada)' : '(opcional)'}</label>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          className="input mono"
+                          value={config.api_key}
+                          onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
+                          placeholder={externalEnabled ? 'Recomendada para red local...' : 'Sin clave en 127.0.0.1'}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Generar una API Key aleatoria"
+                          onClick={() => setConfig((p) => ({ ...p, api_key: generateRandomApiKey() }))}
+                        >
+                          <KeyRound size={13} /> Generar
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {externalEnabled && (
+                    <div
+                      style={{
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        background: 'rgba(34, 211, 238, 0.08)',
+                        border: '1px solid rgba(34, 211, 238, 0.28)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Globe size={13} color="var(--cyan)" />
+                        <span>Accesible desde fuera del equipo:</span>
+                        {previewExternalUrls.length > 0 ? (
+                          previewExternalUrls.map((u) => (
+                            <button
+                              key={u}
+                              type="button"
+                              className="pill info mono"
+                              style={{ cursor: 'pointer' }}
+                              title="Copiar URL externa OpenAI (/v1)"
+                              onClick={() => navigator.clipboard?.writeText(`${u}/v1`)}
+                            >
+                              {u}/v1 <Copy size={11} />
+                            </button>
+                          ))
+                        ) : (
+                          <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                            Escuchando en todas las interfaces ({config.host || '0.0.0.0'}:{config.port})
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}>
+                        {!config.api_key && config.engine !== 'ollama'
+                          ? 'Aviso: sin API Key cualquiera en tu red podrá usar el servidor. '
+                          : ''}
+                        Si otro equipo no logra conectar, permite el puerto {config.port} en el firewall del sistema.
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
 
             <div className="field">
               <label>Argumentos CLI extra</label>
@@ -917,7 +1210,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             <button
               className="btn btn-primary"
               type="button"
-              disabled={busy || !config.model_path}
+              disabled={busy || (!config.model_path && !usingStrataPreset)}
               onClick={handleLaunch}
             >
               <Play size={15} />
@@ -949,7 +1242,12 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 <button
                   type="button"
                   style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
-                  onClick={() => setConfig({ ...p.config })}
+                  onClick={() =>
+                    setConfig({
+                      ...p.config,
+                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
+                    })
+                  }
                 >
                   [{p.engine}] {p.name}
                 </button>

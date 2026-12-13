@@ -81,13 +81,57 @@ class LocalModel(BaseModel):
     compatible_engines: list[EngineId] = Field(default_factory=list)
 
 
+class ModelCompatibilityResult(BaseModel):
+    """Result of probing whether a local model loads on a given engine."""
+
+    model_id: str
+    model_path: str
+    model_name: str = ""
+    format: ModelFormat
+    engine: EngineId
+    compatible: bool
+    status: Literal["compatible", "incompatible", "engine_not_installed", "cloud_offloaded", "error"]
+    reason: str = ""
+    checked_at: float = 0.0
+    cached: bool = False
+
+
+class EngineCompatibleModelsResponse(BaseModel):
+    """Filtered compatible models and rejection reasons for a target engine."""
+
+    engine: EngineId
+    engine_installed: bool
+    engine_notes: str = ""
+    compatible_models: list[LocalModel] = Field(default_factory=list)
+    rejected_models: list[ModelCompatibilityResult] = Field(default_factory=list)
+    probed_count: int = 0
+
+
+class StrataPreset(BaseModel):
+    """A launch preset saved in Strata (`strata launch --list-presets --output json`)."""
+
+    name: str
+    family: str = ""
+    model: str = ""
+    model_path: str = ""
+    context: Optional[int] = None
+    port: int = 8080
+    access: str = ""
+    vision: str = ""
+    has_api_key: bool = False
+    last_used: str = ""
+
+
 class LaunchConfig(BaseModel):
     """Full parameter configuration before loading a model on an engine."""
 
     engine: EngineId = "basalt"
     model_path: str = ""
     model_name: str = ""
+    # Strata only: start a preset saved in Strata (`strata launch --preset NAME`) instead of model_path.
+    strata_preset: str = ""
     host: str = "127.0.0.1"
+    allow_external: bool = False
     port: int = 8080
     api_key: str = ""
 
@@ -273,6 +317,9 @@ class ServerState(BaseModel):
     pid: Optional[int] = None
     api_url: str = ""
     health_url: str = ""
+    bind_host: str = "127.0.0.1"
+    external_access: bool = False
+    external_urls: list[str] = Field(default_factory=list)
     preview_cmd: str = ""
     started_at: Optional[float] = None
     error: str = ""
@@ -318,5 +365,8 @@ class EnginePreviewResponse(BaseModel):
     argv: list[str]
     api_url: str
     health_url: str
+    bind_host: str = "127.0.0.1"
+    external_access: bool = False
+    external_urls: list[str] = Field(default_factory=list)
     generated_files: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
