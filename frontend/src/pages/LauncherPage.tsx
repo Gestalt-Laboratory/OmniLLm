@@ -88,6 +88,14 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }, [hasRunningInstall, onEnginesChanged])
 
   const handleInstallEngine = async (eid: EngineId) => {
+    const cat = installCatalog.find((c) => c.engine === eid)
+    if (cat) {
+      const ver = cat.version ? ` (${cat.version})` : ''
+      const ok = window.confirm(
+        `¿Instalar ${cat.name}${ver}?\n\nAcción exacta:\n${cat.command_preview}`,
+      )
+      if (!ok) return
+    }
     setInstallErr('')
     try {
       await api.installEngine(eid)

@@ -118,12 +118,17 @@ async def test_micro_harness_core_tools_and_prompts(tmp_path: Path):
     ok_b, out_b = await execute_core_tool(ws, "bash", {"command": "echo ok_bash"})
     assert ok_b and "ok_bash" in out_b
 
-    # Prompts transparency + reset
+    # Prompts transparency + Workspace Trust + reset
     harness.prompts.save_prompt("tool_guidelines", "MI_GUIA_PERSONALIZADA")
-    rendered, tools, _ = await harness.preview_system_prompt(str(ws))
-    assert "MI_GUIA_PERSONALIZADA" in rendered
-    assert "Usa pytest siempre." in rendered
+    rendered_untrusted, tools, warnings = await harness.preview_system_prompt(str(ws))
+    assert "MI_GUIA_PERSONALIZADA" in rendered_untrusted
+    assert "Usa pytest siempre." not in rendered_untrusted
+    assert any("AGENTS.md" in w for w in warnings)
     assert len(tools) == 4
+
+    harness.trust_workspace(str(ws), trusted=True)
+    rendered, tools, _ = await harness.preview_system_prompt(str(ws))
+    assert "Usa pytest siempre." in rendered
 
     harness.prompts.reset_prompt("tool_guidelines")
     assert harness.prompts.get_prompt("tool_guidelines").is_customized is False

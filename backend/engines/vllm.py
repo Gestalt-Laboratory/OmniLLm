@@ -140,8 +140,17 @@ class VllmAdapter(BaseEngineAdapter):
             vllm_args.append("--enable-prefix-caching")
         if config.trust_remote_code:
             vllm_args.append("--trust-remote-code")
+
+        env: dict[str, str] = {}
         if config.api_key:
-            vllm_args.extend(["--api-key", config.api_key])
+            env = dict(os.environ)
+            env["VLLM_API_KEY"] = config.api_key
+            if use_wsl:
+                prev_wslenv = env.get("WSLENV", "")
+                entries = [p for p in prev_wslenv.split(":") if p]
+                if "VLLM_API_KEY/u" not in entries:
+                    entries.append("VLLM_API_KEY/u")
+                env["WSLENV"] = ":".join(entries)
 
         vllm_args.extend(split_extra_args(config.extra_args))
 
@@ -162,6 +171,7 @@ class VllmAdapter(BaseEngineAdapter):
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
+            env=env,
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from backend.models import AppSettings, LaunchConfig, ModelFolder, ModelPreset
+from micro_harness.secrets import CLEAR_SECRET_SENTINEL, SecretStore, is_masked_or_empty, mask_secret
 
 
 def is_frozen() -> bool:
@@ -249,6 +250,7 @@ class ConfigStore:
         self._lock = threading.Lock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self._secrets = SecretStore(service_name="omnillm", fallback_file=self.data_dir / ".secrets.json")
         self._settings = self._load_or_init_settings()
         self._presets = self._load_presets()
 
@@ -257,9 +259,13 @@ class ConfigStore:
             try:
                 raw = json.loads(self.settings_file.read_text(encoding="utf-8"))
                 settings = AppSettings.model_validate(raw)
+                changed = False
+                if settings.hf_token and not is_masked_or_empty(settings.hf_token):
+                    self._secrets.set_secret("hf_token", settings.hf_token.strip())
+                    changed = True
+                settings.hf_token = self._secrets.get_secret("hf_token")
                 # Fill any newly discovered engine paths only if unset
                 detected = detect_default_engine_paths(data_dir=self.data_dir)
-                changed = False
                 for k, v in detected.items():
                     if not settings.engine_paths.get(k) and v:
                         settings.engine_paths[k] = v
@@ -279,7 +285,7 @@ class ConfigStore:
         settings = AppSettings(
             model_folders=folders,
             default_download_dir=default_dl,
-            hf_token="",
+            hf_token=self._secrets.get_secret("hf_token"),
             engine_paths=engine_paths,
             vllm_use_wsl=(
                 platform_key() == "windows"
@@ -293,8 +299,9 @@ class ConfigStore:
         return settings
 
     def _write_settings(self, settings: AppSettings) -> None:
+        scrubbed = settings.model_copy(update={"hf_token": ""})
         self.settings_file.write_text(
-            json.dumps(settings.model_dump(mode="json"), indent=2, ensure_ascii=False),
+            json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
@@ -302,9 +309,26 @@ class ConfigStore:
         with self._lock:
             return self._settings.model_copy(deep=True)
 
+    def get_settings_masked(self) -> AppSettings:
+        with self._lock:
+            masked = self._settings.model_copy(deep=True)
+        masked.hf_token = mask_secret(masked.hf_token)
+        return masked
+
     def save_settings(self, settings: AppSettings) -> AppSettings:
         with self._lock:
+            incoming_token = settings.hf_token
+            if incoming_token == CLEAR_SECRET_SENTINEL:
+                self._secrets.delete_secret("hf_token")
+                resolved_token = ""
+            elif is_masked_or_empty(incoming_token):
+                resolved_token = self._settings.hf_token
+            else:
+                resolved_token = incoming_token.strip()
+                self._secrets.set_secret("hf_token", resolved_token)
+
             self._settings = settings.model_copy(deep=True)
+            self._settings.hf_token = resolved_token
             self._write_settings(self._settings)
             return self._settings.model_copy(deep=True)
 

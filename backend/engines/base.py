@@ -29,10 +29,30 @@ class LaunchSpec:
     pre_commands: list[list[str]] = field(default_factory=list)
 
 
+_SECRET_CLI_FLAGS = frozenset(
+    {"--api-key", "--hf-token", "--token", "--password", "--secret", "--auth-token"}
+)
+
+
 def format_cmd_preview(argv: list[str]) -> str:
-    """Format an argv list into a readable command line string."""
+    """Format an argv list into a readable command line string, masking secrets."""
     out: list[str] = []
+    mask_next = False
     for arg in argv:
+        if mask_next:
+            out.append("****")
+            mask_next = False
+            continue
+        low = arg.lower()
+        if low in _SECRET_CLI_FLAGS:
+            out.append(arg)
+            mask_next = True
+            continue
+        if "=" in arg:
+            flag, _, _ = arg.partition("=")
+            if flag.lower() in _SECRET_CLI_FLAGS:
+                out.append(f"{flag}=****")
+                continue
         if any(c in arg for c in (' ', '"', '\t', '&', '|', ';', '(', ')')) or arg == "":
             escaped = arg.replace('"', '\\"')
             out.append(f'"{escaped}"')
