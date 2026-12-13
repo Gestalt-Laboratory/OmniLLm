@@ -36,6 +36,8 @@ def _clean_version(version: str) -> str:
 
 
 class StrataAdapter(BaseEngineAdapter):
+    # `strata launch --no-tui` serves in the background, prints the address and returns.
+    detaches_server = True
     capability = EngineCapability(
         id="strata",
         name="Strata",
