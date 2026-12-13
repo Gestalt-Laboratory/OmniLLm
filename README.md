@@ -14,57 +14,56 @@
 - **Monitor en tiempo real:** Uso de GPU/VRAM (`nvidia-smi` en Windows/Linux, Metal/Unified Memory en macOS, `rocm-smi`/sysfs en Linux AMD), CPU por núcleo, RAM, tok/s de decode/prefill y consola de logs en vivo.
 - **Hugging Face Hub integrado:** Búsqueda, variantes Unsloth / OpenUncensored / Basalt / Oficiales, estimación de ajuste a VRAM/RAM y descarga con progreso real.
 - **Instalación de motores en 1 clic:** Si falta Strata, Ollama, llama.cpp, Basalt o vLLM, pulsa **Instalar** desde el Lanzador o Ajustes para ejecutar el instalador oficial o descargar el release con logs en vivo.
-- **Harness Agéntico `MicroHarness` (ligero y completamente transparente):** Sustituye al chat simple con herramientas nativas (`read`, `write`, `edit`, `bash`), soporte de servidores **MCP** (`stdio` y `http`), sesiones JSONL, compactación y **prompts internos Markdown completamente editables y transparentes**. También usable de forma independiente desde terminal o API propia (`python -m micro_harness`).
+- **Harness Agéntico `MicroHarness` (fuente única compartida desde [cobraneeo/MicroHarness](https://github.com/cobraneeo/MicroHarness)):** integrado de forma transparente mediante submódulo en `external/MicroHarness`, con **9 herramientas nativas** (`read`, `list_dir`, `glob`, `grep`, `write`, `edit`, `bash`, `skill`, `browser` por CDP nativo), **permisos en 3 modos** (`strict`, `balanced`, `allow_all`), **skills transparentes** (`SKILL.md`), servidores **MCP** (`stdio` aislado y `http`), chat Markdown multimodal, keyring del SO para secretos, *Workspace Trust* y **detección e instalación automática de actualizaciones de MicroHarness desde el propio OmniLLm**.
 - **Conexión en 1 clic:** Configura automáticamente **OpenCode** y **DeepSeek Harness** apuntando al servidor activo.
 
 ---
 
-## Harness Agéntico Independiente (`MicroHarness`)
+## Integración de MicroHarness (sin código duplicado)
 
-Puedes usar **MicroHarness** tanto dentro de la pestaña **MicroHarness** de OmniLLm como como aplicación de escritorio independiente (con su propio instalador `MicroHarness-Setup-1.0.0.exe` / `.dmg` / `.deb` / `.tar.gz`):
+A partir de OmniLLm `v1.0.4`, todo el código del harness agéntico (**Python + UI**) vive exclusivamente en el repositorio **[cobraneeo/MicroHarness](https://github.com/cobraneeo/MicroHarness)** y se integra en **OmniLLm** sin duplicación mediante el submódulo Git `external/MicroHarness` y [`backend/harness_loader.py`](backend/harness_loader.py).
 
-- **Servicios Locales:** **OmniLLm** (destacado con detección automática), **Ollama**, **llama.cpp**, **LM Studio**, **vLLM / SGLang**.
-- **Servicios Remotos / Cloud:** **GitHub Copilot / Models**, **Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, **OpenCode Go / Zen**, **DeepSeek**, **Groq**, **Mistral AI**, **xAI (Grok)**, **Together AI** y **Endpoint personalizado** (OpenAI o Anthropic).
+- **Todos los cambios unificados:** las mejoras de seguridad hechas originalmente en el harness integrado de OmniLLm (`SecretStore` en keyring, aislamiento de entorno en MCP `stdio`, confinamiento al workspace/symlinks, *Workspace Trust*, aprobaciones y verificación `SHA256SUMS`/Ed25519 en `updater.py`) y todas las nuevas capacidades de `cobraneeo/MicroHarness` (navegador nativo CDP `browser`, *skills* autocreables, permisos en 3 modos, `list_dir`/`glob`/`grep`, Markdown y adjuntos de imagen) están integradas en un único código base dentro de `cobraneeo/MicroHarness`.
+- **Instalación todo-en-uno transparente:** al instalar OmniLLm (con `.exe`, `.dmg`, `.deb` o `.tar.gz`, o ejecutando `OmniLLm.sh`/`OmniLLm.bat`), **todo queda instalado de serie**: `MicroHarness` se empaqueta automáticamente en `micro_harness_bundled/` y su interfaz embebida se sirve en `/micro-harness/?embedded=1`.
+- **Actualizaciones independientes desde el propio entorno:** OmniLLm comprueba automáticamente las releases de `cobraneeo/MicroHarness`, descarga `MicroHarness-runtime-<version>.tar.gz`, verifica su `SHA256SUMS` (y firma Ed25519 si está configurada) e instala la actualización como *overlay* en `<DATA_DIR>/micro_harness_runtime/` desde la cabecera o desde **Ajustes → Actualizaciones de MicroHarness integrado** (`/api/updates/microharness/*`), sin tener que esperar a un nuevo instalador de OmniLLm.
 
-```bash
-# Modo aplicación de escritorio independiente
-python launch_micro_harness.py
+### ¿Dónde va cada parte ahora?
 
-# Modo CLI interactivo en terminal (prompts en ~/.micro_harness/prompts/)
-python -m micro_harness --base-url http://127.0.0.1:8080/v1 --workspace /tu/proyecto
+| Parte | Repositorio | Ruta / Detalle |
+| --- | --- | --- |
+| Orquestador LLM (Basalt, Strata, llama.cpp, vLLM, Ollama), presets, sonda de modelos, telemetría GPU/RAM, Hugging Face Hub, conectores OpenCode/DeepSeek | **`cobraneeo/OmniLLm`** | `backend/` y `frontend/src/pages/{Dashboard,Launcher,Models,Hub,Settings}Page.tsx` |
+| Cargador runtime / overlays y puente UI + auto-updater embebido | **`cobraneeo/OmniLLm`** | `backend/harness_loader.py`, `backend/main.py` (`/micro-harness/`, `/api/updates/microharness/*`), `frontend/src/App.tsx` |
+| Motor agéntico, herramientas, CDP `browser`, `skills`, permisos 3 modos, MCP, secretos, `LocalOnlyMiddleware`, `UpdateManager` | **`cobraneeo/MicroHarness`** | `micro_harness/*.py` (integrado vía `external/MicroHarness`) |
+| Interfaz del agente (`AgentPage`, `BrowserPanel`, `MarkdownView`) standalone y embebida (`?embedded=1`) | **`cobraneeo/MicroHarness`** | `frontend/` en `cobraneeo/MicroHarness` |
+| App de escritorio independiente / CLI (`python -m micro_harness`) y paquete `MicroHarness-runtime-*.tar.gz` | **`cobraneeo/MicroHarness`** | `launch_micro_harness.py`, `packaging/` (instaladores propios en [releases de MicroHarness](https://github.com/cobraneeo/MicroHarness/releases)) |
 
-# Modo servidor web independiente
-python -m micro_harness --serve --port 8787
-```
-
-Compilar instalador Windows independiente de MicroHarness:
-
-```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\MicroHarness.spec
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" packaging\MicroHarness.iss
-```
-
-Los prompts (`system.md`, `tool_guidelines.md`, `compaction.md`) y servidores MCP (`mcp_servers.json`) se guardan en texto plano para que puedas inspeccionarlos, personalizarlos o versionarlos a tu gusto.
+📘 Consulta la documentación técnica completa en [docs/ARQUITECTURA_MICROHARNESS.md](docs/ARQUITECTURA_MICROHARNESS.md).
 
 ---
 
 ## Instalación y ejecución desde código fuente
 
+> Clona con submódulos (`git clone --recursive https://github.com/cobraneeo/OmniLLm.git`) o ejecuta `git submodule update --init --recursive` tras clonar. `OmniLLm.sh` y `OmniLLm.bat` inicializan el submódulo automáticamente si falta.
+
 ### Windows
 
 ```powershell
+git submodule update --init --recursive
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd frontend && npm install && npm run build && cd ..
+cd external\MicroHarness\frontend && npm ci && npm run build && cd ..\..\..
+cd frontend && npm ci && npm run build && cd ..
 .\OmniLLm.bat
 ```
 
 ### macOS (Apple Silicon / Intel)
 
 ```bash
+git submodule update --init --recursive
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements-macos.txt
-(cd frontend && npm install && npm run build)
+(cd external/MicroHarness/frontend && npm ci && npm run build)
+(cd frontend && npm ci && npm run build)
 chmod +x OmniLLm.sh
 ./OmniLLm.sh
 ```
@@ -80,9 +79,11 @@ sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit
 Luego instala dependencias y ejecuta:
 
 ```bash
+git submodule update --init --recursive
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements-linux.txt
-(cd frontend && npm install && npm run build)
+(cd external/MicroHarness/frontend && npm ci && npm run build)
+(cd frontend && npm ci && npm run build)
 chmod +x OmniLLm.sh
 ./OmniLLm.sh
 ```
@@ -93,11 +94,13 @@ chmod +x OmniLLm.sh
 
 ## Generar instaladores nativos
 
+Todos los empaquetadores compilan e incluyen automáticamente ambos frontends y el paquete integrado `MicroHarness`:
+
 - **Windows (`.exe` con PyInstaller + Inno Setup 6):**
   ```powershell
   .\packaging\build_installer.ps1
   ```
-  Salida: `release/OmniLLm-Setup-1.0.0.exe`
+  Salida: `release/OmniLLm-Setup-<version>.exe`
 
 - **macOS (`.app` + `.dmg`):**
   ```bash
@@ -105,7 +108,7 @@ chmod +x OmniLLm.sh
   chmod +x packaging/macos/build_dmg.sh
   ./packaging/macos/build_dmg.sh
   ```
-  Salida: `release/OmniLLm-1.0.0-macos-<arch>.dmg`
+  Salida: `release/OmniLLm-<version>-macos-<arch>.dmg`
 
 - **Linux (`.tar.gz`, `.deb`, `.AppImage`):**
   ```bash
@@ -114,6 +117,8 @@ chmod +x OmniLLm.sh
   ./packaging/linux/build_linux.sh
   ```
   Salida en `release/` (`.tar.gz` portable con `install-linux.sh`, `.deb` si existe `dpkg-deb`, y `.AppImage` si existe `appimagetool`).
+
+> Para generar el instalador independiente de **MicroHarness** por separado, usa los scripts de [cobraneeo/MicroHarness](https://github.com/cobraneeo/MicroHarness).
 
 También se incluye el workflow de GitHub Actions `.github/workflows/build-installers.yml` para compilar automáticamente los instaladores de Windows, macOS y Linux en la nube.
 
