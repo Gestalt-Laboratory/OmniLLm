@@ -31,6 +31,7 @@ import {
   LocalModel,
   ModelPreset,
   ServerState,
+  StrataPreset,
 } from '../types'
 
 interface LauncherPageProps {
@@ -91,6 +92,8 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
   const [installErr, setInstallErr] = useState('')
+  const [strataPresets, setStrataPresets] = useState<StrataPreset[]>([])
+  const [strataPresetsErr, setStrataPresetsErr] = useState('')
 
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
@@ -197,14 +200,42 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     })
   }
 
-  const selectLocalModel = (modelPath: string) => {
-    const found = compatibleModels.find((m) => m.path === modelPath)
-    if (!found) {
-      setConfig((prev) => ({ ...prev, model_path: modelPath }))
+  useEffect(() => {
+    if (config.engine !== 'strata') return
+    setStrataPresetsErr('')
+    api
+      .getStrataPresets()
+      .then(setStrataPresets)
+      .catch((e: unknown) => setStrataPresetsErr(e instanceof Error ? e.message : String(e)))
+  }, [config.engine, activeEngine?.installed])
+
+  const selectStrataPreset = (name: string) => {
+    const preset = strataPresets.find((p) => p.name === name)
+    if (!preset) {
+      setConfig((prev) => ({ ...prev, strata_preset: '' }))
       return
     }
     setConfig((prev) => ({
       ...prev,
+      strata_preset: preset.name,
+      model_path: '',
+      model_name: `${preset.name} (${preset.model || preset.family})`,
+      port: preset.port || prev.port,
+      max_context: preset.context || prev.max_context,
+    }))
+  }
+
+  const usingStrataPreset = config.engine === 'strata' && !!config.strata_preset
+
+  const selectLocalModel = (modelPath: string) => {
+    const found = compatibleModels.find((m) => m.path === modelPath)
+    if (!found) {
+      setConfig((prev) => ({ ...prev, model_path: modelPath, strata_preset: '' }))
+      return
+    }
+    setConfig((prev) => ({
+      ...prev,
+      strata_preset: '',
       model_path: found.path,
       model_name: found.name,
       mmproj_path: found.mmproj_path || prev.mmproj_path,
@@ -383,6 +414,41 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           </button>
         </div>
 
+        {config.engine === 'strata' && (
+          <div className="field" style={{ marginBottom: 14 }}>
+            <label>Preset guardado en Strata (modelos oficiales: elige por nombre, no por ruta)</label>
+            <select
+              className="select"
+              value={config.strata_preset || ''}
+              onChange={(e) => selectStrataPreset(e.target.value)}
+            >
+              <option value="">-- Sin preset: usar un archivo de modelo --</option>
+              {strataPresets.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name} · {p.model || p.family}
+                  {p.context ? ` · ${Math.round(p.context / 1024)}K` : ''}
+                  {p.access ? ` · acceso ${p.access}` : ''}
+                  {p.has_api_key ? ' · con clave' : ''}
+                </option>
+              ))}
+            </select>
+            {strataPresetsErr && (
+              <span style={{ fontSize: 12, color: 'var(--rose)' }}>{strataPresetsErr}</span>
+            )}
+            {!strataPresetsErr && strataPresets.length === 0 && (
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                No hay presets: créalos con <code>strata launch</code> o <code>--save-preset NOMBRE</code>.
+              </span>
+            )}
+            {usingStrataPreset && (
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Se arranca con los ajustes del preset. De esta página solo se usan el puerto y los
+                argumentos extra; el resto de parámetros no cambia el preset.
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="form-grid" style={{ gridTemplateColumns: '1.4fr 1fr auto' }}>
           <div className="field">
             <label>Modelo compatible verificado con {activeEngine?.name ?? config.engine}</label>
@@ -421,7 +487,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                     : 'Ruta completa al modelo...'
               }
               value={config.model_path}
-              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value }))}
+              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value, strata_preset: '' }))}
             />
           </div>
 
@@ -1136,7 +1202,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             <button
               className="btn btn-primary"
               type="button"
-              disabled={busy || !config.model_path}
+              disabled={busy || (!config.model_path && !usingStrataPreset)}
               onClick={handleLaunch}
             >
               <Play size={15} />

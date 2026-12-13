@@ -222,6 +222,9 @@ class BaseEngineAdapter(ABC):
     """Abstract adapter implemented by each inference engine."""
 
     capability: EngineCapability
+    # True when the launch command starts the server in the background and exits with code 0
+    # (`strata launch --no-tui`): the server is then followed by its health URL, not by the process.
+    detaches_server: bool = False
 
     @abstractmethod
     def detect(self, settings: AppSettings) -> EngineStatus:
@@ -253,6 +256,10 @@ class BaseEngineAdapter(ABC):
         if model.format not in self.capability.supported_formats:
             return False, f"Formato .{model.format} no soportado por {self.capability.name}"
         return True, ""
+
+    def resolve_api_key(self, config: LaunchConfig, settings: AppSettings) -> str:
+        """API key the engine will require when OmniLLm did not set one (e.g. a saved Strata preset)."""
+        return ""
 
     def stop_extra(self, config: LaunchConfig | None, settings: AppSettings) -> None:
         """Optional secondary stop hook (e.g., `strata launch --stop`)."""

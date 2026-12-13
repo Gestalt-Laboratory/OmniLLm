@@ -107,12 +107,29 @@ class EngineCompatibleModelsResponse(BaseModel):
     probed_count: int = 0
 
 
+class StrataPreset(BaseModel):
+    """A launch preset saved in Strata (`strata launch --list-presets --output json`)."""
+
+    name: str
+    family: str = ""
+    model: str = ""
+    model_path: str = ""
+    context: Optional[int] = None
+    port: int = 8080
+    access: str = ""
+    vision: str = ""
+    has_api_key: bool = False
+    last_used: str = ""
+
+
 class LaunchConfig(BaseModel):
     """Full parameter configuration before loading a model on an engine."""
 
     engine: EngineId = "basalt"
     model_path: str = ""
     model_name: str = ""
+    # Strata only: start a preset saved in Strata (`strata launch --preset NAME`) instead of model_path.
+    strata_preset: str = ""
     host: str = "127.0.0.1"
     allow_external: bool = False
     port: int = 8080
