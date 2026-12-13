@@ -86,8 +86,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          OMNILLM_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.1}" SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
+          OMNILLM_VERSION="${TAG_VER:-1.0.3}" SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
+          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-macos-arm64
@@ -124,8 +124,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          OMNILLM_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/linux/build_linux.sh
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.1}" SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
+          OMNILLM_VERSION="${TAG_VER:-1.0.3}" SKIP_FRONTEND=1 bash packaging/linux/build_linux.sh
+          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-linux-x86_64

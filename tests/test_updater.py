@@ -6,7 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
+from backend.version import APP_VERSION as OMNILLM_VERSION
 from micro_harness.__main__ import build_standalone_app
+from micro_harness.version import APP_VERSION as MICROHARNESS_VERSION
 from micro_harness.updater import (
     UpdateManager,
     is_newer_version,
@@ -83,10 +85,10 @@ def test_omnillm_updates_endpoints_and_security(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(updater, "_fetch_latest_release", fake_fetch)
 
     with TestClient(app, base_url="http://127.0.0.1:7860") as client:
-        assert client.get("/api/app/mode").json()["version"] == "1.0.2"
+        assert client.get("/api/app/mode").json()["version"] == OMNILLM_VERSION
 
         st0 = client.get("/api/updates/status").json()
-        assert st0["current_version"] == "1.0.2"
+        assert st0["current_version"] == OMNILLM_VERSION
         assert st0["auto_check_updates"] is True
 
         st1 = client.post("/api/updates/check").json()
@@ -124,7 +126,7 @@ def test_microharness_standalone_updates_endpoints(tmp_path: Path, monkeypatch):
     with TestClient(app, base_url="http://127.0.0.1:8787") as client:
         mode = client.get("/api/app/mode").json()
         assert mode["mode"] == "microharness"
-        assert mode["version"] == "1.0.1"
+        assert mode["version"] == MICROHARNESS_VERSION
 
         res = client.post("/api/updates/check").json()
         assert res["update_available"] is True
