@@ -125,3 +125,9 @@ También se incluye el workflow de GitHub Actions `.github/workflows/build-insta
 - **Sección de Herramientas Open Source:** [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
 - **Artículo técnico en el blog:** [OmniLLm en blog.cbrian.es](https://blog.cbrian.es/omnillm-orquestador-multimotor-llm-local-open-source.html)
 - **Implantación privada y consultoría RGPD:** [cbrian.es/#contacto](https://cbrian.es/#contacto)
+
+---
+
+## Licencia
+
+**OmniLLm** y **MicroHarness** se distribuyen bajo la licencia **Apache License 2.0**. Consulta los archivos [LICENSE](LICENSE) y [NOTICE](NOTICE) para más detalles.
