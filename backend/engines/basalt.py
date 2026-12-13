@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -19,7 +22,47 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.model_scanner import is_cloud_offloaded
+
+_BASALT_SUBCMD_CACHE: dict[tuple[str, float, int], Optional[str]] = {}
+_BASALT_CACHE_LOCK = threading.Lock()
+
+
+def _detect_basalt_probe_subcommand(exe_path: Path) -> Optional[str]:
+    try:
+        resolved = exe_path.resolve()
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+    with _BASALT_CACHE_LOCK:
+        if key in _BASALT_SUBCMD_CACHE:
+            return _BASALT_SUBCMD_CACHE[key]
+
+    detected: Optional[str] = None
+    try:
+        res = subprocess.run(
+            [str(exe_path), "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").lower()
+        for subcmd in ("validate", "check", "inspect", "info"):
+            if re.search(rf"(?:^|\s){subcmd}(?:\s|$)", raw, re.MULTILINE):
+                detected = subcmd
+                break
+        if detected is None and "--plan" in raw:
+            detected = "--plan"
+    except Exception:
+        detected = None
+
+    with _BASALT_CACHE_LOCK:
+        _BASALT_SUBCMD_CACHE[key] = detected
+    return detected
 
 
 class BasaltAdapter(BaseEngineAdapter):
@@ -195,3 +238,55 @@ class BasaltAdapter(BaseEngineAdapter):
         except Exception:
             pass
         return out
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Validate `.basalt` package readability and run CLI validation if supported."""
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por Basalt"
+
+        model_path = Path(model.path)
+        if not model_path.exists() or not model_path.is_file():
+            return False, "El archivo .basalt no existe."
+        if is_cloud_offloaded(model_path):
+            return False, "Archivo en iCloud Drive no descargado localmente."
+        try:
+            if model_path.stat().st_size <= 0:
+                return False, "El archivo .basalt está vacío."
+            with open(model_path, "rb") as f:
+                f.read(16)
+        except OSError as exc:
+            return False, f"No se pudo leer el archivo .basalt: {exc}"
+
+        raw_exe = settings.engine_paths.get("basalt", "").strip()
+        exe_path = Path(raw_exe) if raw_exe else None
+        if exe_path and exe_path.exists() and exe_path.is_file():
+            subcmd = _detect_basalt_probe_subcommand(exe_path)
+            if subcmd:
+                argv = (
+                    [str(exe_path), "serve", "--model", str(model_path), "--plan"]
+                    if subcmd == "--plan"
+                    else [str(exe_path), subcmd, str(model_path)]
+                )
+                try:
+                    res = subprocess.run(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=15,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if res.returncode != 0:
+                        raw = (res.stderr or b"") + b"\n" + (res.stdout or b"")
+                        lines = [ln.strip() for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()]
+                        return False, lines[-1] if lines else f"Basalt rechazó el archivo (código {res.returncode})."
+                except subprocess.TimeoutExpired:
+                    return False, "Tiempo de espera agotado al validar el paquete .basalt."
+                except OSError:
+                    pass
+
+        return True, ""

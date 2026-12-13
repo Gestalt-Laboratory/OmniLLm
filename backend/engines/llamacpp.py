@@ -2,9 +2,16 @@
 from __future__ import annotations
 
 import os
+import queue
+import re
+import signal
+import socket
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -18,7 +25,126 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+
+_LLAMA_LOG_PREFIX_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+[EIWD]\s+(?:[a-zA-Z_]+:\s*)?")
+_LLAMA_LOAD_FAIL_MARKERS = (
+    "error loading model",
+    "failed to load model",
+    "clip cannot be used",
+    "unknown model architecture",
+    "unknown pre-tokenizer",
+    "invalid",
+    "missing tensor",
+    "not a valid gguf",
+)
+_LLAMA_SERVER_SUCCESS_MARKERS = (
+    "server is listening",
+    "http server listening",
+    "main: model loaded",
+    "load_model: loaded",
+)
+_LLAMA_SERVER_FAIL_MARKERS = (
+    "error loading model",
+    "failed to load model",
+    "exiting due to model loading error",
+)
+
+
+def _extract_llama_error(output: str) -> str:
+    """Extract a concise, human-readable model load error from llama.cpp output."""
+    text = (output or "").strip()
+    if not text:
+        return "Error al cargar el modelo con llama.cpp."
+
+    low = text.lower()
+    idx = low.rfind("error loading model:")
+    if idx != -1:
+        tail = text[idx + len("error loading model:") :].splitlines()[0].strip()
+        if tail:
+            return tail[:220]
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        cleaned = _LLAMA_LOG_PREFIX_RE.sub("", ln).strip()
+        clow = cleaned.lower()
+        if any(
+            k in clow
+            for k in (
+                "failed to load model",
+                "unknown",
+                "invalid",
+                "missing",
+                "unsupported",
+                "clip cannot be used",
+            )
+        ):
+            return cleaned[:220]
+
+    return _LLAMA_LOG_PREFIX_RE.sub("", lines[-1]).strip()[:220]
+
+
+def _find_fit_params_binary(exe_path: Path) -> Optional[Path]:
+    """Locate sibling `llama-fit-params` next to `llama-server`."""
+    fit_name = "llama-fit-params.exe" if sys.platform == "win32" else "llama-fit-params"
+    dirs: list[Path] = [exe_path.parent]
+    try:
+        resolved_parent = exe_path.resolve().parent
+        if resolved_parent != exe_path.parent:
+            dirs.append(resolved_parent)
+    except OSError:
+        pass
+    for d in dirs:
+        candidate = d / fit_name
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
+
+
+def _pick_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _terminate_probe_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name != "nt" and hasattr(os, "getpgid") and hasattr(os, "killpg"):
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.5)
+        return
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    elif hasattr(os, "getpgid") and hasattr(os, "killpg"):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+        proc.wait(timeout=1.5)
+    except Exception:
+        pass
 
 
 class LlamaCppAdapter(BaseEngineAdapter):
@@ -184,3 +310,167 @@ class LlamaCppAdapter(BaseEngineAdapter):
         except Exception:
             pass
         return out
+
+    def has_fast_probe(self, settings: AppSettings) -> bool:
+        raw = settings.engine_paths.get("llamacpp", "").strip()
+        if not raw:
+            return False
+        return _find_fit_params_binary(Path(raw)) is not None
+
+    def _probe_with_llama_server(
+        self,
+        exe_path: Path,
+        model_path: str,
+        runtime_dir: Path,
+        timeout: float = 20.0,
+    ) -> tuple[bool, str]:
+        port = _pick_ephemeral_port()
+        argv = [
+            str(exe_path),
+            "-m",
+            model_path,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-ngl",
+            "0",
+            "-c",
+            "64",
+            "-np",
+            "1",
+            "--no-warmup",
+        ]
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(exe_path.parent) if exe_path.parent.exists() else str(runtime_dir),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        except Exception as exc:
+            return False, f"No se pudo ejecutar llama-server para verificar el modelo: {exc}"
+
+        line_q: queue.Queue[Optional[str]] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                if proc.stdout is not None:
+                    for ln in iter(proc.stdout.readline, ""):
+                        line_q.put(ln)
+            finally:
+                line_q.put(None)
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+
+        collected: list[str] = []
+        deadline = time.monotonic() + timeout
+        eof = False
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, "Tiempo de espera agotado al probar la carga con llama-server."
+                try:
+                    item = line_q.get(timeout=min(0.25, remaining))
+                except queue.Empty:
+                    if proc.poll() is not None and eof:
+                        break
+                    continue
+
+                if item is None:
+                    eof = True
+                    if proc.poll() is not None:
+                        break
+                    continue
+
+                collected.append(item.rstrip())
+                low = item.lower()
+                if any(marker in low for marker in _LLAMA_SERVER_SUCCESS_MARKERS):
+                    return True, ""
+                if any(marker in low for marker in _LLAMA_SERVER_FAIL_MARKERS):
+                    # Briefly drain immediate subsequent error lines for clearer diagnostics.
+                    drain_end = time.monotonic() + 0.15
+                    while time.monotonic() < drain_end:
+                        try:
+                            extra = line_q.get(timeout=0.05)
+                            if extra is None:
+                                break
+                            collected.append(extra.rstrip())
+                        except queue.Empty:
+                            break
+                    return False, _extract_llama_error("\n".join(collected))
+
+            rc = proc.wait(timeout=1.0)
+            if rc == 0 and any(
+                marker in "\n".join(collected).lower() for marker in _LLAMA_SERVER_SUCCESS_MARKERS
+            ):
+                return True, ""
+            if rc != 0:
+                return False, _extract_llama_error("\n".join(collected)) or f"llama-server falló al cargar (código {rc})"
+            return False, _extract_llama_error("\n".join(collected))
+        finally:
+            _terminate_probe_process(proc)
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Verify that llama.cpp can actually load the GGUF model."""
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por llama.cpp"
+
+        default_bin = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+        exe = settings.engine_paths.get("llamacpp", "").strip() or default_bin
+        exe_path = Path(exe)
+        if not exe_path.exists() or not exe_path.is_file():
+            return False, "llama-server no está instalado o no se encontró el ejecutable."
+
+        fit_bin = _find_fit_params_binary(exe_path)
+        if fit_bin is not None:
+            for cmd in (
+                [str(fit_bin), "-m", model.path, "--device", "none", "-c", "512"],
+                [str(fit_bin), "-m", model.path, "-c", "512", "-ngl", "0"],
+            ):
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=20,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except subprocess.TimeoutExpired:
+                    return False, "Tiempo de espera agotado al verificar el modelo con llama-fit-params."
+                except OSError:
+                    break
+
+                if res.returncode == 0:
+                    return True, ""
+
+                raw = (res.stderr or b"") + b"\n" + (res.stdout or b"")
+                text = raw.decode("utf-8", errors="replace")
+                low = text.lower()
+                if "--device" in cmd and ("unknown argument" in low or "invalid argument" in low) and "--device" in low:
+                    continue
+                if any(marker in low for marker in _LLAMA_LOAD_FAIL_MARKERS):
+                    return False, _extract_llama_error(text)
+                break
+
+        return self._probe_with_llama_server(exe_path, model.path, runtime_dir, timeout=20.0)

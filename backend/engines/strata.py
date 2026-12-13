@@ -1,11 +1,12 @@
 """Strata inference engine adapter."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -19,7 +20,7 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
 
 
 class StrataAdapter(BaseEngineAdapter):
@@ -199,3 +200,82 @@ class StrataAdapter(BaseEngineAdapter):
             )
         except Exception:
             pass
+
+    def _run_plan_check(
+        self,
+        argv: list[str],
+        cwd: Optional[Path] = None,
+        timeout: float = 25.0,
+    ) -> tuple[Optional[int], str]:
+        """Execute `strata launch ... --plan` and return `(returncode, cleaned_error)`."""
+        cwd_arg = str(cwd) if cwd and cwd.exists() else None
+        try:
+            res = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                cwd=cwd_arg,
+                timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return None, "Tiempo de espera agotado al validar el modelo con Strata (--plan)."
+        except Exception as exc:
+            return None, f"No se pudo ejecutar Strata (--plan): {exc}"
+
+        if res.returncode == 0:
+            return 0, ""
+
+        raw = (res.stderr or b"") + (res.stdout or b"")
+        text = raw.decode("utf-8", errors="replace").strip()
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return res.returncode, f"Strata rechazó el arranque (código {res.returncode})."
+
+        for line in reversed(lines):
+            if line.startswith("{"):
+                try:
+                    payload = json.loads(line)
+                    err = payload.get("error") if isinstance(payload, dict) else None
+                    if isinstance(err, dict) and err.get("message"):
+                        return res.returncode, str(err["message"]).strip()
+                except ValueError:
+                    pass
+
+        message = lines[-1]
+        if message.lower().startswith("strata:"):
+            message = message[len("strata:") :].strip()
+        return res.returncode, message
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Validate model compatibility using `strata launch --plan`."""
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por Strata"
+
+        default_bin = "strata.cmd" if sys.platform == "win32" else "strata"
+        exe = settings.engine_paths.get("strata", "").strip() or default_bin
+        exe_path = Path(exe)
+        if sys.platform == "win32" and exe_path.suffix.lower() in (".cmd", ".bat"):
+            exe_prefix = ["cmd", "/c", str(exe_path)]
+        else:
+            exe_prefix = [str(exe_path)]
+
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        argv = [
+            *exe_prefix,
+            "launch",
+            "--model-path",
+            model.path,
+            "--yes",
+            "--no-tui",
+            "--plan",
+        ]
+        rc, message = self._run_plan_check(argv, cwd=runtime_dir, timeout=25.0)
+        if rc == 0:
+            return True, ""
+        return False, message or "Strata rechazó el modelo al verificar compatibilidad."

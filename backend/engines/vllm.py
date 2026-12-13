@@ -1,12 +1,14 @@
 """vLLM inference engine adapter (native Windows/Linux/macOS or Windows WSL2)."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -20,7 +22,13 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.model_scanner import (
+    AUXILIARY_GGUF_ARCHS,
+    AUXILIARY_GGUF_TYPES,
+    inspect_gguf_header,
+    is_cloud_offloaded,
+)
 
 
 def windows_to_wsl_path(path_str: str) -> str:
@@ -202,3 +210,156 @@ class VllmAdapter(BaseEngineAdapter):
         except Exception:
             pass
         return out
+
+    def _find_vllm_python(self, raw_path: str) -> Optional[Path]:
+        if not raw_path:
+            return None
+        p = Path(raw_path)
+        for d in (p.parent,):
+            for name in ("python3", "python", "python.exe"):
+                cand = d / name
+                if cand.exists() and cand.is_file():
+                    return cand
+        return None
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Verify safetensors/GGUF compatibility with vLLM without loading weights."""
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por vLLM"
+
+        if model.format == "gguf":
+            model_path = Path(model.path)
+            if Path(f"{model.path}.experts").exists():
+                return False, "Modelo empaquetado de Strata (.experts); no compatible con vLLM."
+            header = inspect_gguf_header(model_path)
+            if header.cloud_offloaded:
+                return False, header.error or "Archivo en iCloud Drive no descargado localmente."
+            if not header.valid_magic:
+                return False, header.error or "El archivo no tiene cabecera GGUF válida."
+            if header.tensor_count == 0:
+                return False, "El archivo GGUF no contiene tensores."
+            if not header.architecture or header.architecture in AUXILIARY_GGUF_ARCHS:
+                return False, f"Arquitectura GGUF no compatible o auxiliar ({header.architecture or 'desconocida'})."
+            if header.general_type and header.general_type != "model":
+                if header.general_type in AUXILIARY_GGUF_TYPES:
+                    return False, f"Archivo GGUF auxiliar ({header.general_type}), no es un modelo principal."
+                return False, f"Tipo GGUF no soportado por vLLM ({header.general_type})."
+            if not header.has_tokenizer:
+                return False, "El GGUF no incluye tokenizador (posible archivo auxiliar/MTP/mmproj)."
+            if header.block_count is not None and header.block_count <= 1:
+                return False, "El GGUF no contiene bloques de modelo completos (posible archivo auxiliar/MTP)."
+            return True, ""
+
+        # Safetensors directory validation
+        model_dir = Path(model.path)
+        if not model_dir.exists() or not model_dir.is_dir():
+            return False, "La carpeta del modelo safetensors no existe."
+
+        cfg_file = model_dir / "config.json"
+        if not cfg_file.exists():
+            return False, "Falta config.json en la carpeta del modelo."
+        if is_cloud_offloaded(cfg_file):
+            return False, "config.json está en iCloud Drive sin descargar localmente."
+
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            return False, f"config.json inválido: {exc}"
+
+        if not isinstance(cfg, dict) or (not cfg.get("model_type") and not cfg.get("architectures")):
+            return False, "config.json no declara model_type ni architectures."
+
+        raw_path = settings.engine_paths.get("vllm", "").strip()
+        if not raw_path and sys.platform != "win32":
+            raw_path = shutil.which("vllm") or ""
+        bin_name = Path(raw_path).name.lower() if raw_path else "vllm"
+
+        quant_cfg = cfg.get("quantization_config") or cfg.get("quantization")
+        if (
+            isinstance(quant_cfg, dict)
+            and str(quant_cfg.get("mode", "")).lower() == "affine"
+            and not quant_cfg.get("quant_method")
+            and "mlx" not in bin_name
+        ):
+            return False, "Modelo cuantizado para MLX (affine), no compatible con vLLM estándar."
+
+        index_file = model_dir / "model.safetensors.index.json"
+        if index_file.exists():
+            if is_cloud_offloaded(index_file):
+                return False, "model.safetensors.index.json está en iCloud Drive sin descargar localmente."
+            try:
+                index_data = json.loads(index_file.read_text(encoding="utf-8"))
+                weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+                if isinstance(weight_map, dict) and weight_map:
+                    shard_names = {str(v) for v in weight_map.values() if isinstance(v, str)}
+                    missing = [s for s in sorted(shard_names) if not (model_dir / s).exists()]
+                    if missing:
+                        return False, f"Faltan archivos shard referenciados en index.json ({missing[0]})."
+                    for s in shard_names:
+                        if is_cloud_offloaded(model_dir / s):
+                            return False, f"El archivo {s} está en iCloud Drive sin descargar localmente."
+            except (OSError, UnicodeError, ValueError) as exc:
+                return False, f"model.safetensors.index.json inválido: {exc}"
+
+        st_files = list(model_dir.glob("*.safetensors"))
+        if not st_files:
+            return False, "No se encontraron archivos .safetensors en la carpeta."
+        for stf in st_files:
+            if is_cloud_offloaded(stf):
+                return False, f"El archivo {stf.name} está en iCloud Drive sin descargar localmente."
+
+        # Optional lightweight metadata-only check via vllm.config.ModelConfig
+        is_windows = sys.platform == "win32"
+        native_ok = bool(raw_path and Path(raw_path).exists())
+        py_bin = self._find_vllm_python(raw_path) if native_ok else None
+        probe_cmd: Optional[list[str]] = None
+        probe_target = str(model_dir)
+        py_snippet = (
+            "import json, sys\n"
+            "try:\n"
+            "    from vllm.config import ModelConfig\n"
+            "except Exception:\n"
+            "    sys.exit(0)\n"
+            "try:\n"
+            "    ModelConfig(model=sys.argv[1], tokenizer=sys.argv[1], trust_remote_code=False)\n"
+            "except Exception as exc:\n"
+            "    msg = str(exc)\n"
+            "    low = msg.lower()\n"
+            "    if any(k in low for k in ('cuda', 'driver', 'nvidia', 'no gpu', 'device', 'torch.cuda')):\n"
+            "        sys.exit(0)\n"
+            "    print(msg)\n"
+            "    sys.exit(2)\n"
+        )
+        if py_bin is not None:
+            probe_cmd = [str(py_bin), "-c", py_snippet, probe_target]
+        elif is_windows and settings.vllm_use_wsl and shutil.which("wsl"):
+            wsl_target = windows_to_wsl_path(probe_target)
+            wsl_py = (settings.vllm_wsl_python or "python3").strip()
+            if wsl_py.endswith("python") or wsl_py.endswith("python3"):
+                probe_cmd = ["wsl"]
+                if settings.vllm_wsl_distro:
+                    probe_cmd.extend(["-d", settings.vllm_wsl_distro])
+                probe_cmd.extend(["--", wsl_py, "-c", py_snippet, wsl_target])
+
+        if probe_cmd is not None:
+            try:
+                res = subprocess.run(
+                    probe_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 2:
+                    raw_err = (res.stdout or b"") + b"\n" + (res.stderr or b"")
+                    lines = [ln.strip() for ln in raw_err.decode("utf-8", "replace").splitlines() if ln.strip()]
+                    return False, lines[-1][:220] if lines else "vLLM rechazó la configuración del modelo."
+            except Exception:
+                pass
+
+        return True, ""

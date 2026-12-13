@@ -81,6 +81,32 @@ class LocalModel(BaseModel):
     compatible_engines: list[EngineId] = Field(default_factory=list)
 
 
+class ModelCompatibilityResult(BaseModel):
+    """Result of probing whether a local model loads on a given engine."""
+
+    model_id: str
+    model_path: str
+    model_name: str = ""
+    format: ModelFormat
+    engine: EngineId
+    compatible: bool
+    status: Literal["compatible", "incompatible", "engine_not_installed", "cloud_offloaded", "error"]
+    reason: str = ""
+    checked_at: float = 0.0
+    cached: bool = False
+
+
+class EngineCompatibleModelsResponse(BaseModel):
+    """Filtered compatible models and rejection reasons for a target engine."""
+
+    engine: EngineId
+    engine_installed: bool
+    engine_notes: str = ""
+    compatible_models: list[LocalModel] = Field(default_factory=list)
+    rejected_models: list[ModelCompatibilityResult] = Field(default_factory=list)
+    probed_count: int = 0
+
+
 class LaunchConfig(BaseModel):
     """Full parameter configuration before loading a model on an engine."""
 

@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import psutil
 
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
 
 
 @dataclass
@@ -239,6 +239,20 @@ class BaseEngineAdapter(ABC):
     async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
         """Query engine metrics/health endpoint and return normalized telemetry dict."""
         return {}
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Verify whether *model* can actually load on this engine.
+
+        Returns `(True, "")` when compatible, or `(False, reason)` otherwise.
+        """
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por {self.capability.name}"
+        return True, ""
 
     def stop_extra(self, config: LaunchConfig | None, settings: AppSettings) -> None:
         """Optional secondary stop hook (e.g., `strata launch --stop`)."""
