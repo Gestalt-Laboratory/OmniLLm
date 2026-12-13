@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,12 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig
+from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.model_scanner import (
+    AUXILIARY_GGUF_ARCHS,
+    AUXILIARY_GGUF_TYPES,
+    inspect_gguf_header,
+)
 
 
 class OllamaAdapter(BaseEngineAdapter):
@@ -130,3 +136,61 @@ class OllamaAdapter(BaseEngineAdapter):
         except Exception:
             pass
         return out
+
+    def probe_model(
+        self,
+        model: LocalModel,
+        settings: AppSettings,
+        runtime_dir: Path,
+    ) -> tuple[bool, str]:
+        """Validate Ollama tag via `ollama show` or GGUF structure without copying blobs."""
+        if model.format not in self.capability.supported_formats:
+            return False, f"Formato .{model.format} no soportado por Ollama"
+
+        default_bin = "ollama.exe" if sys.platform == "win32" else "ollama"
+        exe = settings.engine_paths.get("ollama", "").strip() or default_bin
+        exe_path = Path(exe)
+
+        if model.format == "ollama":
+            try:
+                res = subprocess.run(
+                    [str(exe_path), "show", model.path],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"Tiempo de espera agotado al consultar `ollama show {model.path}`."
+            except OSError as exc:
+                return False, f"No se pudo ejecutar Ollama: {exc}"
+
+            if res.returncode == 0:
+                return True, ""
+            raw = (res.stderr or b"") + b"\n" + (res.stdout or b"")
+            lines = [ln.strip() for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()]
+            return False, lines[-1] if lines else f"Ollama no reconoce el modelo {model.path}"
+
+        # GGUF validation without `ollama create` (which copies multi-GB blobs).
+        model_path = Path(model.path)
+        if Path(f"{model.path}.experts").exists():
+            return False, "Modelo empaquetado de Strata (.experts); no compatible con Ollama."
+
+        header = inspect_gguf_header(model_path)
+        if header.cloud_offloaded:
+            return False, header.error or "Archivo en iCloud Drive no descargado localmente."
+        if not header.valid_magic:
+            return False, header.error or "El archivo no tiene cabecera GGUF válida."
+        if header.tensor_count == 0:
+            return False, "El archivo GGUF no contiene tensores."
+        if not header.architecture or header.architecture in AUXILIARY_GGUF_ARCHS:
+            return False, f"Arquitectura GGUF no compatible o auxiliar ({header.architecture or 'desconocida'})."
+        if header.general_type and header.general_type != "model":
+            if header.general_type in AUXILIARY_GGUF_TYPES:
+                return False, f"Archivo GGUF auxiliar ({header.general_type}), no es un modelo principal."
+            return False, f"Tipo GGUF no soportado por Ollama ({header.general_type})."
+        if not header.has_tokenizer:
+            return False, "El GGUF no incluye tokenizador (posible archivo auxiliar/MTP/mmproj)."
+        if header.block_count is not None and header.block_count <= 1:
+            return False, "El GGUF no contiene bloques de modelo completos (posible archivo auxiliar/MTP)."
+        return True, ""

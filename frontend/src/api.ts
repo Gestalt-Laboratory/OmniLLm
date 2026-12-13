@@ -10,6 +10,7 @@ import {
   ClientConfigResult,
   ClientsStatus,
   DownloadTask,
+  EngineCompatibleModelsResponse,
   EngineId,
   EngineInstallCatalogItem,
   EngineInstallJob,
@@ -120,6 +121,10 @@ export const api = {
   clearLogs: () => request<{ status: string }>('/api/logs/clear', { method: 'POST' }),
 
   getLocalModels: () => request<LocalModel[]>('/api/models/local'),
+  getCompatibleModels: (engine: EngineId, refresh = false) => {
+    const params = new URLSearchParams({ engine, refresh: String(refresh) })
+    return request<EngineCompatibleModelsResponse>(`/api/models/compatible?${params.toString()}`)
+  },
   rescanModels: () => request<LocalModel[]>('/api/models/rescan', { method: 'POST' }),
   getFolders: () => request<ModelFolder[]>('/api/folders'),
   addFolder: (path: string, label = '') =>

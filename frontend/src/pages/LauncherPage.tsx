@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookmarkPlus,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   FolderOpen,
   Layers,
   Play,
+  RefreshCw,
   Sliders,
   Square,
   Terminal,
@@ -16,6 +17,7 @@ import {
 import { api, formatBytes } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
 import {
+  EngineCompatibleModelsResponse,
   EngineId,
   EngineInstallCatalogItem,
   EngineInstallJob,
@@ -54,7 +56,11 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   onPresetsChanged,
   onEnginesChanged,
 }) => {
-  const [showAllModels, setShowAllModels] = useState(false)
+  const [compatData, setCompatData] = useState<EngineCompatibleModelsResponse | null>(null)
+  const [probingModels, setProbingModels] = useState(false)
+  const [probeError, setProbeError] = useState('')
+  const [probeNonce, setProbeNonce] = useState(0)
+  const forceRefreshRef = useRef(false)
   const [preview, setPreview] = useState<EnginePreviewResponse | null>(null)
   const [presetName, setPresetName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -103,10 +109,46 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   )
   const cap = activeEngine?.capability
 
-  const filteredModels = useMemo(() => {
-    if (showAllModels) return localModels
-    return localModels.filter((m) => m.compatible_engines.includes(config.engine))
-  }, [localModels, showAllModels, config.engine])
+  useEffect(() => {
+    let cancelled = false
+    const isManualRefresh = forceRefreshRef.current
+    forceRefreshRef.current = false
+
+    setCompatData(null)
+    setProbingModels(true)
+    setProbeError('')
+
+    api
+      .getCompatibleModels(config.engine, isManualRefresh)
+      .then((res) => {
+        if (cancelled) return
+        setCompatData(res)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setProbeError(err instanceof Error ? err.message : 'No se pudieron verificar los modelos compatibles')
+      })
+      .finally(() => {
+        if (!cancelled) setProbingModels(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [config.engine, localModels, engines, probeNonce])
+
+  const compatibleModels = useMemo(
+    () => (compatData?.engine === config.engine ? compatData.compatible_models : []),
+    [compatData, config.engine],
+  )
+
+  const relevantRejected = useMemo(() => {
+    if (!compatData || compatData.engine !== config.engine) return []
+    const supported = activeEngine?.supported_formats ?? []
+    return compatData.rejected_models.filter(
+      (r) => r.status !== 'engine_not_installed' && supported.includes(r.format),
+    )
+  }, [compatData, config.engine, activeEngine])
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -120,17 +162,21 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
 
   const selectEngine = (eid: EngineId) => {
     const eng = engines.find((e) => e.id === eid)
-    setConfig((prev) => ({
-      ...prev,
-      engine: eid,
-      port: eng?.default_port ?? prev.port,
-      kv_cache_type: 'auto',
-      kv_cache_type_v: '',
-    }))
+    setConfig((prev) => {
+      const wasScannedModel = localModels.some((m) => m.path === prev.model_path)
+      return {
+        ...prev,
+        engine: eid,
+        port: eng?.default_port ?? prev.port,
+        kv_cache_type: 'auto',
+        kv_cache_type_v: '',
+        ...(wasScannedModel ? { model_path: '', model_name: '', mmproj_path: '' } : {}),
+      }
+    })
   }
 
   const selectLocalModel = (modelPath: string) => {
-    const found = localModels.find((m) => m.path === modelPath)
+    const found = compatibleModels.find((m) => m.path === modelPath)
     if (!found) {
       setConfig((prev) => ({ ...prev, model_path: modelPath }))
       return
@@ -294,28 +340,41 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         <div className="card-header">
           <h3 className="card-title">
             <Layers size={16} color="var(--violet)" />
-            2. Seleccionar Modelo ({filteredModels.length} disponibles)
+            2. Seleccionar Modelo ({probingModels ? 'verificando...' : `${compatibleModels.length} compatibles`})
           </h3>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={showAllModels}
-              onChange={(e) => setShowAllModels(e.target.checked)}
-            />
-            Mostrar todos los formatos
-          </label>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={probingModels}
+            onClick={() => {
+              forceRefreshRef.current = true
+              setProbeNonce((n) => n + 1)
+            }}
+          >
+            <RefreshCw size={13} />
+            {probingModels ? 'Verificando...' : 'Re-verificar'}
+          </button>
         </div>
 
         <div className="form-grid" style={{ gridTemplateColumns: '1.4fr 1fr auto' }}>
           <div className="field">
-            <label>Modelo detectado en tus carpetas</label>
+            <label>Modelo compatible verificado con {activeEngine?.name ?? config.engine}</label>
             <select
               className="select"
-              value={localModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
+              disabled={probingModels}
+              value={!probingModels && compatibleModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
               onChange={(e) => selectLocalModel(e.target.value)}
             >
-              <option value="">-- Elige un modelo escaneado o escribe ruta/repo --</option>
-              {filteredModels.map((m) => (
+              <option value="">
+                {probingModels
+                  ? `Verificando modelos compatibles con ${activeEngine?.name ?? config.engine}...`
+                  : compatData && !compatData.engine_installed
+                    ? `-- ${activeEngine?.name ?? config.engine} no está instalado --`
+                    : compatibleModels.length === 0
+                      ? `-- No hay modelos compatibles verificados para ${activeEngine?.name ?? config.engine} --`
+                      : '-- Elige un modelo compatible verificado o escribe ruta/repo --'}
+              </option>
+              {compatibleModels.map((m) => (
                 <option key={m.id} value={m.path}>
                   [{m.folder}] {m.name} ({m.quantization || m.format.toUpperCase()} · {formatBytes(m.size_bytes)})
                 </option>
@@ -347,6 +406,33 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             </button>
           </div>
         </div>
+
+        {probeError && (
+          <div className="alert-banner" style={{ marginTop: 10 }}>
+            {probeError}
+          </div>
+        )}
+
+        {!probeError && !probingModels && compatData && !compatData.engine_installed && compatData.engine_notes && (
+          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-muted)' }}>
+            {compatData.engine_notes}
+          </div>
+        )}
+
+        {!probeError && !probingModels && relevantRejected.length > 0 && (
+          <details style={{ marginTop: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
+            <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+              {relevantRejected.length} archivo(s) de formato compatible descartado(s) al probar la carga
+            </summary>
+            <ul style={{ margin: '8px 0 0 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {relevantRejected.map((r) => (
+                <li key={`${r.engine}-${r.model_path}`} className="mono" style={{ fontSize: 11.5 }}>
+                  <strong>{r.model_name || r.model_path}</strong> — {r.reason}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
 
       {/* 3. Full Parameter Configuration */}

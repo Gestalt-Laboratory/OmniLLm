@@ -66,6 +66,28 @@ export interface LocalModel {
   compatible_engines: EngineId[]
 }
 
+export interface ModelCompatibilityResult {
+  model_id: string
+  model_path: string
+  model_name: string
+  format: ModelFormat
+  engine: EngineId
+  compatible: boolean
+  status: 'compatible' | 'incompatible' | 'engine_not_installed' | 'cloud_offloaded' | 'error'
+  reason: string
+  checked_at: number
+  cached: boolean
+}
+
+export interface EngineCompatibleModelsResponse {
+  engine: EngineId
+  engine_installed: boolean
+  engine_notes: string
+  compatible_models: LocalModel[]
+  rejected_models: ModelCompatibilityResult[]
+  probed_count: number
+}
+
 export interface LaunchConfig {
   engine: EngineId
   model_path: string

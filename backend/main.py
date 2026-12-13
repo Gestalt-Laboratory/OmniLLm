@@ -25,6 +25,7 @@ from backend.models import (
     AppSettings,
     ChatStreamRequest,
     DownloadRequest,
+    EngineCompatibleModelsResponse,
     EngineId,
     EnginePreviewResponse,
     FolderAddRequest,
@@ -40,6 +41,7 @@ from backend.services.client_connectors import (
 )
 from backend.services.engine_installer import EngineInstallerService, get_install_catalog
 from backend.services.hf_service import HFService
+from backend.services.model_probe import ModelProbeService
 from backend.services.model_scanner import scan_local_models
 from backend.services.native_dialogs import pick_file, pick_folder
 from backend.services.process_manager import ProcessManager
@@ -81,6 +83,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     hf_svc = HFService(on_download_complete=on_dl_complete)
     installer = EngineInstallerService(store=store)
+    model_probe = ModelProbeService(cache_path=store.data_dir / "probe_cache.json")
 
     def agent_endpoint_provider() -> EndpointInfo:
         st = proc_mgr.get_state()
@@ -148,6 +151,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.telemetry = telemetry
     app.state.hf_svc = hf_svc
     app.state.installer = installer
+    app.state.model_probe = model_probe
     app.state.agent_harness = agent_harness
     app.state.updater = updater
     app.state.client_paths = {}
@@ -203,7 +207,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         for k, v in detected.items():
             if v and not settings.engine_paths.get(k):
                 settings.engine_paths[k] = v
-        return store.save_settings(settings)
+        updated = store.save_settings(settings)
+        model_probe.invalidate()
+        return updated
 
     @app.get("/api/engines/install/catalog")
     async def engine_install_catalog() -> list[dict[str, Any]]:
@@ -267,8 +273,24 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         models = await asyncio.to_thread(scan_local_models, settings, True)
         return [m.model_dump(mode="json") for m in models]
 
+    @app.get("/api/models/compatible", response_model=EngineCompatibleModelsResponse)
+    async def list_compatible_models(
+        engine: EngineId = Query(...),
+        refresh: bool = Query(default=False),
+    ) -> EngineCompatibleModelsResponse:
+        settings = store.get_settings()
+        return await asyncio.to_thread(
+            model_probe.get_compatible_models,
+            engine,
+            settings,
+            store.runtime_dir,
+            None,
+            refresh,
+        )
+
     @app.post("/api/models/rescan")
     async def rescan_models() -> list[dict[str, Any]]:
+        model_probe.invalidate()
         settings = store.get_settings()
         models = await asyncio.to_thread(scan_local_models, settings, True)
         return [m.model_dump(mode="json") for m in models]
@@ -281,11 +303,15 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     async def add_folder(req: FolderAddRequest) -> AppSettings:
         if not req.path.strip():
             raise HTTPException(status_code=400, detail="Ruta vacía")
-        return store.add_folder(req.path.strip(), req.label.strip())
+        updated = store.add_folder(req.path.strip(), req.label.strip())
+        model_probe.invalidate()
+        return updated
 
     @app.delete("/api/folders")
     async def delete_folder(req: FolderDeleteRequest) -> AppSettings:
-        return store.remove_folder(req.path)
+        updated = store.remove_folder(req.path)
+        model_probe.invalidate()
+        return updated
 
     @app.post("/api/dialogs/pick-folder")
     async def dialog_pick_folder() -> dict[str, Optional[str]]:
@@ -650,7 +676,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.put("/api/settings")
     async def update_settings(new_settings: AppSettings) -> AppSettings:
-        return store.save_settings(new_settings)
+        updated = store.save_settings(new_settings)
+        model_probe.invalidate()
+        return updated
 
     # ── WebSockets ────────────────────────────────────────────────────────
     @app.websocket("/ws/telemetry")
