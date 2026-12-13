@@ -186,8 +186,11 @@ class BasaltAdapter(BaseEngineAdapter):
         cfg_path.write_text(cfg_text, encoding="utf-8")
 
         argv = [str(exe_path), "serve", "--config", str(cfg_path)]
+        env: dict[str, str] = {}
         if config.api_key:
             argv.extend(["--api-key", config.api_key])
+            env = dict(os.environ)
+            env["BASALT_API_KEY"] = config.api_key
         argv.extend(split_extra_args(config.extra_args))
 
         warnings: list[str] = []
@@ -208,6 +211,7 @@ class BasaltAdapter(BaseEngineAdapter):
         return LaunchSpec(
             argv=argv,
             cwd=cwd,
+            env=env,
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,

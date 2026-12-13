@@ -338,6 +338,8 @@ export interface EngineInstallCatalogItem {
   method: string
   command_preview: string
   notes: string
+  version?: string
+  sha256?: string
 }
 
 export interface EngineInstallJob {
@@ -402,6 +404,24 @@ export interface AgentConfig {
   model_override: string
   api_key_override: string
   extra_system_note: string
+  allowed_paths?: string[]
+  tool_approvals?: Record<string, 'ask' | 'allow'>
+  trusted_workspaces?: string[]
+}
+
+export interface WorkspaceTrustInfo {
+  workspace: string
+  has_instructions: boolean
+  instruction_files: string[]
+  trusted: boolean
+  requires_confirmation: boolean
+}
+
+export interface ToolApprovalRequest {
+  approval_id: string
+  session_id: string
+  tool: string
+  arguments: Record<string, unknown>
 }
 
 export interface AgentStatus {
@@ -434,6 +454,7 @@ export interface MCPServerConfig {
   command: string
   args: string[]
   env: Record<string, string>
+  inherit_env?: boolean
   url: string
   headers: Record<string, string>
   timeout_s: number

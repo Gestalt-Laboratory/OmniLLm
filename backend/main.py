@@ -210,9 +210,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         for k, v in detected.items():
             if v and not settings.engine_paths.get(k):
                 settings.engine_paths[k] = v
-        updated = store.save_settings(settings)
+        store.save_settings(settings)
         model_probe.invalidate()
-        return updated
+        return store.get_settings_masked()
 
     @app.get("/api/engines/install/catalog")
     async def engine_install_catalog() -> list[dict[str, Any]]:
@@ -243,7 +243,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:
         settings = store.get_settings()
         adapter = get_adapter(config.engine)
-        spec = adapter.build_launch_spec(config, settings, store.runtime_dir)
+        try:
+            spec = adapter.build_launch_spec(config, settings, store.runtime_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return EnginePreviewResponse(
             command=spec.preview_cmd,
             argv=spec.argv,
@@ -259,18 +262,21 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
         settings = store.get_settings()
-        state = await asyncio.to_thread(proc_mgr.start_engine, config, settings)
-        return state.model_dump(mode="json")
+        try:
+            await asyncio.to_thread(proc_mgr.start_engine, config, settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return proc_mgr.get_state(mask_secrets=True).model_dump(mode="json")
 
     @app.post("/api/engines/stop")
     async def stop_engine() -> dict[str, Any]:
         settings = store.get_settings()
-        state = await asyncio.to_thread(proc_mgr.stop_engine, settings)
-        return state.model_dump(mode="json")
+        await asyncio.to_thread(proc_mgr.stop_engine, settings)
+        return proc_mgr.get_state(mask_secrets=True).model_dump(mode="json")
 
     @app.get("/api/engines/status")
     async def engine_status() -> dict[str, Any]:
-        return proc_mgr.get_state().model_dump(mode="json")
+        return proc_mgr.get_state(mask_secrets=True).model_dump(mode="json")
 
     @app.get("/api/logs")
     async def get_logs() -> dict[str, Any]:
@@ -318,15 +324,15 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     async def add_folder(req: FolderAddRequest) -> AppSettings:
         if not req.path.strip():
             raise HTTPException(status_code=400, detail="Ruta vacía")
-        updated = store.add_folder(req.path.strip(), req.label.strip())
+        store.add_folder(req.path.strip(), req.label.strip())
         model_probe.invalidate()
-        return updated
+        return store.get_settings_masked()
 
     @app.delete("/api/folders")
     async def delete_folder(req: FolderDeleteRequest) -> AppSettings:
-        updated = store.remove_folder(req.path)
+        store.remove_folder(req.path)
         model_probe.invalidate()
-        return updated
+        return store.get_settings_masked()
 
     @app.post("/api/dialogs/pick-folder")
     async def dialog_pick_folder() -> dict[str, Optional[str]]:
@@ -687,13 +693,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     # ── Settings ──────────────────────────────────────────────────────────
     @app.get("/api/settings")
     async def get_settings() -> AppSettings:
-        return store.get_settings()
+        return store.get_settings_masked()
 
     @app.put("/api/settings")
     async def update_settings(new_settings: AppSettings) -> AppSettings:
-        updated = store.save_settings(new_settings)
+        store.save_settings(new_settings)
         model_probe.invalidate()
-        return updated
+        return store.get_settings_masked()
 
     # ── WebSockets ────────────────────────────────────────────────────────
     @app.websocket("/ws/telemetry")

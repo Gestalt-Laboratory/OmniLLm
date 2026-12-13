@@ -47,7 +47,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 }) => {
   const isWindows = platformSystem === 'windows'
   const engineLabels = getEngineLabels(platformSystem)
-  const [draft, setDraft] = useState<AppSettings>(settings)
+  const [draft, setDraft] = useState<AppSettings>({ ...settings, hf_token: '' })
+  const [hfTokenMask, setHfTokenMask] = useState(settings.hf_token || '')
   const [savedMsg, setSavedMsg] = useState('')
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
@@ -61,6 +62,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     initialPath: string
     engineKey?: string
   }>({ open: false, mode: 'file', title: '', initialPath: '' })
+
+  useEffect(() => {
+    setDraft({ ...settings, hf_token: '' })
+    setHfTokenMask(settings.hf_token || '')
+  }, [settings])
 
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
@@ -88,6 +94,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }, [hasRunningInstall, onAutodetect])
 
   const handleInstall = async (eid: EngineId) => {
+    const cat = installCatalog.find((c) => c.engine === eid)
+    if (cat) {
+      const ver = cat.version ? ` (${cat.version})` : ''
+      const ok = window.confirm(
+        `¿Instalar ${cat.name}${ver}?\n\nAcción exacta:\n${cat.command_preview}`,
+      )
+      if (!ok) return
+    }
     setInstallErr('')
     try {
       await api.installEngine(eid)
@@ -294,13 +308,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
             <div className="field">
               <label>Token de Hugging Face (opcional, para repos privados o gated)</label>
-              <input
-                type="password"
-                className="input mono"
-                placeholder="hf_..."
-                value={draft.hf_token}
-                onChange={(e) => setDraft((p) => ({ ...p, hf_token: e.target.value }))}
-              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  type="password"
+                  className="input mono"
+                  placeholder={hfTokenMask ? `Guardado: ${hfTokenMask} (vacío = mantener)` : 'hf_...'}
+                  value={draft.hf_token}
+                  onChange={(e) => setDraft((p) => ({ ...p, hf_token: e.target.value }))}
+                />
+                {hfTokenMask && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setDraft((p) => ({ ...p, hf_token: '__CLEAR__' }))
+                      setHfTokenMask('')
+                    }}
+                  >
+                    Borrar
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

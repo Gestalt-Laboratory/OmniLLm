@@ -30,6 +30,7 @@ import {
   SystemInfo,
   TelemetrySnapshot,
   UpdateState,
+  WorkspaceTrustInfo,
 } from './types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -264,6 +265,23 @@ export const api = {
     request<AgentSession>(`/api/agent/sessions/${id}/compact`, { method: 'POST' }),
   agentAbortSession: (id: string) =>
     request<{ aborted: boolean }>(`/api/agent/sessions/${id}/abort`, { method: 'POST' }),
+  agentGetWorkspaceTrust: (workspace?: string) =>
+    request<WorkspaceTrustInfo>(
+      `/api/agent/workspace/trust${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''}`,
+    ),
+  agentSetWorkspaceTrust: (workspace: string, trusted: boolean) =>
+    request<WorkspaceTrustInfo>('/api/agent/workspace/trust', {
+      method: 'POST',
+      body: JSON.stringify({ workspace, trusted }),
+    }),
+  agentRespondApproval: (
+    approvalId: string,
+    decision: 'deny' | 'allow_once' | 'allow_session' | 'allow_always',
+  ) =>
+    request<{ ok: boolean }>(`/api/agent/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
 
   getUpdateStatus: () => request<UpdateState>('/api/updates/status'),
   checkUpdates: () => request<UpdateState>('/api/updates/check', { method: 'POST' }),

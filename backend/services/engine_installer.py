@@ -1,6 +1,8 @@
 """One-click installer jobs and platform catalogs for inference engines."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import platform
 import shutil
@@ -20,6 +22,74 @@ from pydantic import BaseModel, Field
 from backend.config_store import ConfigStore, detect_default_engine_paths, platform_key
 from backend.models import EngineId
 
+# Pinned release tags and verified SHA-256 checksums (never `latest` or `| sh`)
+PINNED_STRATA_VERSION = "v0.2.30"
+PINNED_STRATA_SCRIPTS: dict[str, tuple[str, str]] = {
+    "windows": (
+        f"https://github.com/Niko1221/Strata/releases/download/{PINNED_STRATA_VERSION}/install.ps1",
+        "231b6323ecd99b42ac645056a9c5d162b2e1610ad6d4a8956b24de996c86dde9",
+    ),
+    "unix": (
+        f"https://github.com/Niko1221/Strata/releases/download/{PINNED_STRATA_VERSION}/install.sh",
+        "d67f9fb21904dad2f19909452e67b79ba7f0fc93454b9447c3a02b91fc0002e4",
+    ),
+}
+
+PINNED_OLLAMA_VERSION = "v0.40.22"
+PINNED_OLLAMA_LINUX_SCRIPT = (
+    f"https://github.com/ollama/ollama/releases/download/{PINNED_OLLAMA_VERSION}/install.sh",
+    "17659c2456c9e65a3b11056b76da51774911cb822f47bf44f7f3ecc0c40528a8",
+)
+
+PINNED_LLAMACPP_VERSION = "b13171"
+PINNED_LLAMACPP_SHA256: dict[str, str] = {
+    "llama-b13171-bin-ubuntu-vulkan-arm64.tar.gz": "ca976ee4314b0555021d4592864b46f0529731bb13defbcd88d3b035d03c139f",
+    "llama-b13171-bin-ubuntu-vulkan-x64.tar.gz": "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0",
+    "llama-b13171-bin-ubuntu-x64.tar.gz": "9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b",
+    "llama-b13171-bin-win-cpu-arm64.zip": "ce9979d10ef19cda45ffcec16fe32ccb390ab25b3316ddf2ccf4246cbbd12c98",
+    "llama-b13171-bin-win-cpu-x64.zip": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+    "llama-b13171-bin-win-cuda-12.4-x64.zip": "eeb76673d161f9711eccc069628d922ed2e21447f9204908a8b51c48bf07207b",
+    "llama-b13171-bin-win-cuda-13.5-arm64.zip": "2a32965252bfd22afe5caebead355a2deebc70c95a600944c1f4e0689f295ca9",
+    "llama-b13171-bin-win-cuda-13.5-x64.zip": "a3dda258640781774c571ad944708a854f8058970c5a64494c8e9af7d13b106a",
+    "llama-b13171-bin-win-vulkan-arm64.zip": "4c2ad3b5f810514ab27c8ff7de22aa9d43df7abda6717867481056d79605c225",
+    "llama-b13171-bin-win-vulkan-x64.zip": "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd",
+}
+
+PINNED_BASALT_VERSION = "v0.7.3"
+PINNED_BASALT_SHA256: dict[str, str] = {
+    "basalt-v0.7.3-linux-arm64.tar.gz": "1a325d51989301e7b1d88ceb0cd96084d939b0511259c461e49722657210b20a",
+    "basalt-v0.7.3-linux-x64.tar.gz": "800395a6520157e02096d9397548e8da0f492077e13b4c8fbc409659132852a3",
+    "basalt-v0.7.3-windows-arm64.zip": "41f47ed9a24d52bc97226d28ab87836b063488d0d574c680ef182e3ee421e87b",
+    "basalt-v0.7.3-windows-x64.zip": "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb",
+}
+
+PINNED_VLLM_VERSION = "0.8.5"
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    """Verify SHA-256 of *path*; deletes *path* and raises ValueError on mismatch."""
+    expected = (expected_sha256 or "").strip().lower()
+    if expected.startswith("sha256:"):
+        expected = expected[len("sha256:") :]
+    if not expected:
+        path.unlink(missing_ok=True)
+        raise ValueError(f"Falta el hash SHA-256 esperado para verificar {path.name}.")
+    actual = compute_sha256(path)
+    if not hmac.compare_digest(actual, expected):
+        path.unlink(missing_ok=True)
+        raise ValueError(
+            f"Verificación SHA-256 fallida para {path.name}: esperado {expected}, obtenido {actual}."
+        )
+    return actual
+
 
 class EngineInstallCatalogItem(BaseModel):
     engine: EngineId
@@ -28,6 +98,8 @@ class EngineInstallCatalogItem(BaseModel):
     method: str
     command_preview: str
     notes: str = ""
+    version: str = ""
+    sha256: str = ""
 
 
 class EngineInstallJob(BaseModel):
@@ -54,13 +126,15 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
 
     if p == "windows":
         has_wsl = shutil.which("wsl") is not None
+        strata_url, strata_sha = PINNED_STRATA_SCRIPTS["windows"]
         return [
             EngineInstallCatalogItem(
                 engine="basalt",
                 name="Basalt",
                 supported=not is_arm or True,
                 method="github_release",
-                command_preview="Descarga release oficial de jesdga95/basalt -> data/engines/basalt",
+                version=PINNED_BASALT_VERSION,
+                command_preview=f"Descargar jesdga95/basalt {PINNED_BASALT_VERSION}, verificar SHA-256 y extraer en data/engines/basalt",
                 notes="Requiere GPU NVIDIA Blackwell (CUDA 13).",
             ),
             EngineInstallCatalogItem(
@@ -68,15 +142,18 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
                 name="Strata",
                 supported=True,
                 method="script",
-                command_preview="irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex",
-                notes="Instalación oficial sin permisos de administrador.",
+                version=PINNED_STRATA_VERSION,
+                sha256=strata_sha,
+                command_preview=f"Descargar {strata_url}, verificar SHA-256 ({strata_sha[:12]}…) y ejecutar powershell -File install.ps1",
+                notes="Instalación oficial verificada sin permisos de administrador.",
             ),
             EngineInstallCatalogItem(
                 engine="llamacpp",
                 name="llama.cpp",
                 supported=True,
                 method="github_release",
-                command_preview="Descarga release oficial ggml-org/llama.cpp -> data/engines/llamacpp",
+                version=PINNED_LLAMACPP_VERSION,
+                command_preview=f"Descargar ggml-org/llama.cpp {PINNED_LLAMACPP_VERSION}, verificar SHA-256 y extraer en data/engines/llamacpp",
                 notes="Incluye llama-server.exe (CUDA si hay NVIDIA o Vulkan/CPU).",
             ),
             EngineInstallCatalogItem(
@@ -84,7 +161,8 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
                 name="vLLM",
                 supported=has_wsl,
                 method="wsl_pip" if has_wsl else "unsupported",
-                command_preview="wsl -- bash -lc 'python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install vllm'",
+                version=PINNED_VLLM_VERSION,
+                command_preview=f"wsl -- bash -lc 'python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install vllm=={PINNED_VLLM_VERSION}'",
                 notes="Se instala dentro de tu distro WSL2 por defecto." if has_wsl else "Instala primero WSL2 (`wsl --install`) para usar vLLM en Windows.",
             ),
             EngineInstallCatalogItem(
@@ -92,12 +170,14 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
                 name="Ollama",
                 supported=True,
                 method="winget",
-                command_preview="winget install --id Ollama.Ollama --accept-package-agreements --accept-source-agreements",
-                notes="Instalador oficial mediante winget.",
+                version=PINNED_OLLAMA_VERSION,
+                command_preview=f"winget install --id Ollama.Ollama --version {PINNED_OLLAMA_VERSION.lstrip('v')} --accept-package-agreements --accept-source-agreements",
+                notes="Instalador oficial firmado mediante winget.",
             ),
         ]
 
     if p == "darwin":
+        strata_url, strata_sha = PINNED_STRATA_SCRIPTS["unix"]
         return [
             EngineInstallCatalogItem(
                 engine="basalt",
@@ -112,8 +192,10 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
                 name="Strata",
                 supported=True,
                 method="script",
-                command_preview="curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
-                notes="Instalación oficial de Strata Terminal.",
+                version=PINNED_STRATA_VERSION,
+                sha256=strata_sha,
+                command_preview=f"Descargar {strata_url}, verificar SHA-256 ({strata_sha[:12]}…) y ejecutar sh install.sh",
+                notes="Instalación oficial verificada de Strata Terminal.",
             ),
             EngineInstallCatalogItem(
                 engine="llamacpp",
@@ -142,13 +224,16 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
         ]
 
     # Linux
+    strata_url, strata_sha = PINNED_STRATA_SCRIPTS["unix"]
+    ollama_url, ollama_sha = PINNED_OLLAMA_LINUX_SCRIPT
     return [
         EngineInstallCatalogItem(
             engine="basalt",
             name="Basalt",
             supported=True,
             method="github_release",
-            command_preview="Descarga release oficial de jesdga95/basalt -> data/engines/basalt",
+            version=PINNED_BASALT_VERSION,
+            command_preview=f"Descargar jesdga95/basalt {PINNED_BASALT_VERSION}, verificar SHA-256 y extraer en data/engines/basalt",
             notes="Requiere GPU NVIDIA Blackwell + glibc 2.38+.",
         ),
         EngineInstallCatalogItem(
@@ -156,15 +241,18 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
             name="Strata",
             supported=True,
             method="script",
-            command_preview="curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
-            notes="Instalación oficial sin root.",
+            version=PINNED_STRATA_VERSION,
+            sha256=strata_sha,
+            command_preview=f"Descargar {strata_url}, verificar SHA-256 ({strata_sha[:12]}…) y ejecutar sh install.sh",
+            notes="Instalación oficial verificada sin root.",
         ),
         EngineInstallCatalogItem(
             engine="llamacpp",
             name="llama.cpp",
             supported=True,
             method="github_release",
-            command_preview="Descarga release oficial ggml-org/llama.cpp -> data/engines/llamacpp",
+            version=PINNED_LLAMACPP_VERSION,
+            command_preview=f"Descargar ggml-org/llama.cpp {PINNED_LLAMACPP_VERSION}, verificar SHA-256 y extraer en data/engines/llamacpp",
             notes="Descarga el binario Linux precompilado y lo registra automáticamente.",
         ),
         EngineInstallCatalogItem(
@@ -172,7 +260,8 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
             name="vLLM",
             supported=True,
             method="pip_venv",
-            command_preview="python3 -m venv data/engines/vllm-venv && pip install vllm",
+            version=PINNED_VLLM_VERSION,
+            command_preview=f"python3 -m venv data/engines/vllm-venv && pip install vllm=={PINNED_VLLM_VERSION}",
             notes="Entorno virtual aislado en el directorio de datos de OmniLLm.",
         ),
         EngineInstallCatalogItem(
@@ -180,8 +269,10 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
             name="Ollama",
             supported=True,
             method="script",
-            command_preview="curl -fsSL https://ollama.com/install.sh | sh",
-            notes="Script oficial de instalación de Ollama para Linux.",
+            version=PINNED_OLLAMA_VERSION,
+            sha256=ollama_sha,
+            command_preview=f"Descargar {ollama_url}, verificar SHA-256 ({ollama_sha[:12]}…) y ejecutar sh install.sh",
+            notes="Instalador oficial fijado y verificado de Ollama para Linux.",
         ),
     ]
 
@@ -258,17 +349,55 @@ class EngineInstallerService:
                 self._append_log(job_id, line)
         return proc.wait()
 
+    def _download_verified_file(
+        self,
+        job_id: str,
+        url: str,
+        dest: Path,
+        expected_sha256: str,
+    ) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(dest.suffix + ".part")
+        headers = {"Accept": "application/octet-stream", "User-Agent": "OmniLLm-Installer"}
+        self._append_log(job_id, f"[installer] Descargando {dest.name} desde {url}...")
+
+        with httpx.Client(follow_redirects=True, timeout=None) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length") or 0)
+                downloaded = 0
+                last_pct = -10
+                with part.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = int((downloaded * 100) / total)
+                            if pct >= last_pct + 20:
+                                last_pct = pct
+                                self._append_log(
+                                    job_id,
+                                    f"[installer] Progreso descarga: {pct}% ({downloaded // (1024 * 1024)} MiB)",
+                                )
+
+        actual = verify_file_sha256(part, expected_sha256)
+        self._append_log(job_id, f"[installer] SHA-256 verificado ({dest.name}): {actual}")
+        part.replace(dest)
+        return dest
+
     def _download_github_release_engine(
         self,
         job_id: str,
         repo: str,
+        tag: str,
+        expected_hashes: dict[str, str],
         engine_dir: Path,
         binary_names: tuple[str, ...],
         plat: str,
         prefer_cuda: bool = False,
     ) -> str:
-        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-        self._append_log(job_id, f"[installer] Consultando último release en {api_url}...")
+        api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+        self._append_log(job_id, f"[installer] Consultando release fijado {tag} en {api_url}...")
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "OmniLLm-Installer"}
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
             r = client.get(api_url, headers=headers)
@@ -276,14 +405,16 @@ class EngineInstallerService:
             rel = r.json()
 
         assets = rel.get("assets") or []
-        tag = rel.get("tag_name") or "latest"
         self._append_log(job_id, f"[installer] Release encontrado: {tag} ({len(assets)} archivos)")
 
         arch = platform.machine().lower()
         is_arm = arch in ("arm64", "aarch64")
 
         def score_asset(asset: dict[str, Any]) -> int:
-            name = str(asset.get("name") or "").lower()
+            raw_name = str(asset.get("name") or "")
+            if raw_name not in expected_hashes:
+                return -1000
+            name = raw_name.lower()
             if not (name.endswith(".zip") or name.endswith(".tar.gz") or name.endswith(".tgz")):
                 return -1000
             if plat == "windows":
@@ -295,7 +426,6 @@ class EngineInstallerService:
                     return -300
                 score = 50
                 if prefer_cuda and ("cudart" in name or "cuda" in name or "cu12" in name or "cu13" in name):
-                    # cudart-only zips don't include llama-server; prefer main cuda zip
                     score += 5 if "cudart" in name else 40
                 elif "vulkan" in name:
                     score += 20
@@ -324,33 +454,14 @@ class EngineInstallerService:
         chosen = ranked[0] if ranked and score_asset(ranked[0]) > 0 else None
         if chosen is None:
             raise RuntimeError(
-                f"No se encontró un paquete precompilado compatible con {plat}/{arch} en {repo} ({tag})."
+                f"No se encontró un paquete precompilado verificado para {plat}/{arch} en {repo} ({tag})."
             )
 
         dl_url = str(chosen["browser_download_url"])
         asset_name = str(chosen["name"])
         engine_dir.mkdir(parents=True, exist_ok=True)
         archive_path = engine_dir / asset_name
-        self._append_log(job_id, f"[installer] Descargando {asset_name}...")
-
-        with httpx.Client(follow_redirects=True, timeout=None) as client:
-            with client.stream("GET", dl_url, headers=headers) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("content-length") or 0)
-                downloaded = 0
-                last_pct = -10
-                with archive_path.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if total > 0:
-                            pct = int((downloaded * 100) / total)
-                            if pct >= last_pct + 20:
-                                last_pct = pct
-                                self._append_log(
-                                    job_id,
-                                    f"[installer] Progreso descarga: {pct}% ({downloaded // (1024 * 1024)} MiB)",
-                                )
+        self._download_verified_file(job_id, dl_url, archive_path, expected_hashes[asset_name])
 
         self._append_log(job_id, f"[installer] Extrayendo {asset_name} en {engine_dir}...")
         if asset_name.lower().endswith(".zip"):
@@ -379,31 +490,32 @@ class EngineInstallerService:
     def _run_job(self, job_id: str, item: EngineInstallCatalogItem, plat: str) -> None:
         engines_root = self._store.data_dir / "engines"
         engines_root.mkdir(parents=True, exist_ok=True)
+        downloads_dir = engines_root / "_downloads"
         found_bin = ""
 
         try:
             if item.engine == "strata":
                 if plat == "windows":
+                    url, expected_sha = PINNED_STRATA_SCRIPTS["windows"]
+                    script_path = self._download_verified_file(
+                        job_id,
+                        url,
+                        downloads_dir / f"strata-{PINNED_STRATA_VERSION}-install.ps1",
+                        expected_sha,
+                    )
                     rc = self._run_subprocess(
                         job_id,
-                        [
-                            "powershell",
-                            "-NoProfile",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-Command",
-                            "irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex",
-                        ],
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
                     )
                 else:
-                    rc = self._run_subprocess(
+                    url, expected_sha = PINNED_STRATA_SCRIPTS["unix"]
+                    script_path = self._download_verified_file(
                         job_id,
-                        [
-                            "sh",
-                            "-c",
-                            "curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
-                        ],
+                        url,
+                        downloads_dir / f"strata-{PINNED_STRATA_VERSION}-install.sh",
+                        expected_sha,
                     )
+                    rc = self._run_subprocess(job_id, ["sh", str(script_path)])
                 if rc != 0:
                     raise RuntimeError(f"El instalador de Strata terminó con código {rc}")
 
@@ -416,6 +528,8 @@ class EngineInstallerService:
                             "install",
                             "--id",
                             "Ollama.Ollama",
+                            "--version",
+                            PINNED_OLLAMA_VERSION.lstrip("v"),
                             "--accept-package-agreements",
                             "--accept-source-agreements",
                             "--silent",
@@ -424,10 +538,14 @@ class EngineInstallerService:
                 elif plat == "darwin":
                     rc = self._run_subprocess(job_id, ["brew", "install", "ollama"])
                 else:
-                    rc = self._run_subprocess(
+                    url, expected_sha = PINNED_OLLAMA_LINUX_SCRIPT
+                    script_path = self._download_verified_file(
                         job_id,
-                        ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"],
+                        url,
+                        downloads_dir / f"ollama-{PINNED_OLLAMA_VERSION}-install.sh",
+                        expected_sha,
                     )
+                    rc = self._run_subprocess(job_id, ["sh", str(script_path)])
                 if rc != 0:
                     raise RuntimeError(f"La instalación de Ollama falló con código {rc}")
 
@@ -441,6 +559,8 @@ class EngineInstallerService:
                     found_bin = self._download_github_release_engine(
                         job_id,
                         "ggml-org/llama.cpp",
+                        PINNED_LLAMACPP_VERSION,
+                        PINNED_LLAMACPP_SHA256,
                         engines_root / "llamacpp",
                         bins,
                         plat,
@@ -452,6 +572,8 @@ class EngineInstallerService:
                 found_bin = self._download_github_release_engine(
                     job_id,
                     "jesdga95/basalt",
+                    PINNED_BASALT_VERSION,
+                    PINNED_BASALT_SHA256,
                     engines_root / "basalt",
                     bins,
                     plat,
@@ -467,7 +589,7 @@ class EngineInstallerService:
                             "--",
                             "bash",
                             "-lc",
-                            "python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install --upgrade pip vllm",
+                            f"python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install --upgrade pip vllm=={PINNED_VLLM_VERSION}",
                         ],
                     )
                     if rc != 0:
@@ -483,7 +605,10 @@ class EngineInstallerService:
                     if rc != 0:
                         raise RuntimeError(f"No se pudo crear el entorno virtual para vLLM (código {rc})")
                     pip_bin = venv_dir / "bin" / "pip"
-                    rc = self._run_subprocess(job_id, [str(pip_bin), "install", "--upgrade", "pip", "vllm"])
+                    rc = self._run_subprocess(
+                        job_id,
+                        [str(pip_bin), "install", "--upgrade", "pip", f"vllm=={PINNED_VLLM_VERSION}"],
+                    )
                     if rc != 0:
                         raise RuntimeError(f"pip install vllm falló con código {rc}")
                     vllm_bin = venv_dir / "bin" / "vllm"

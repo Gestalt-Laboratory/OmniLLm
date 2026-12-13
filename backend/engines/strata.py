@@ -33,12 +33,46 @@ def _is_hy4_flash(config: LaunchConfig) -> bool:
     return "hy4" in target
 
 
+_CMD_UNSAFE_RE = re.compile(r'[&|<>^%!"\r\n]')
+
+
+def _resolve_strata_prefix(exe_path: Path) -> tuple[list[str], bool]:
+    """Return `(argv_prefix, uses_cmd_shell)` avoiding `cmd /c` whenever possible."""
+    if sys.platform != "win32" or exe_path.suffix.lower() not in (".cmd", ".bat"):
+        return [str(exe_path)], False
+
+    exe_sibling = exe_path.with_suffix(".exe")
+    if exe_sibling.is_file():
+        return [str(exe_sibling)], False
+
+    if exe_path.parent.name.lower() == "bin":
+        root = exe_path.parent.parent
+        entry_py = root / "strata.py"
+        if entry_py.is_file():
+            for py_cand in (root / "python" / "python.exe", root / "python" / "bin" / "python.exe"):
+                if py_cand.is_file():
+                    return [str(py_cand), str(entry_py)], False
+
+    return ["cmd", "/c", str(exe_path)], True
+
+
+def _validate_cmd_safe_argv(argv: list[str]) -> None:
+    """Reject Windows `cmd.exe` shell metacharacters in arguments passed via `cmd /c`."""
+    check_args = argv[2:] if len(argv) >= 2 and argv[0].lower() == "cmd" and argv[1].lower() == "/c" else argv
+    for arg in check_args:
+        if _CMD_UNSAFE_RE.search(arg):
+            raise ValueError(
+                f"Argumento no permitido al ejecutar Strata mediante cmd.exe (contiene metacaracteres de shell): {arg!r}"
+            )
+
+
 def _strata_argv(settings: AppSettings, *args: str) -> list[str]:
     exe = settings.engine_paths.get("strata", "").strip() or ("strata.cmd" if sys.platform == "win32" else "strata")
-    p = Path(exe)
-    if sys.platform == "win32" and p.suffix.lower() in (".cmd", ".bat"):
-        return ["cmd", "/c", str(p), *args]
-    return [str(p), *args]
+    prefix, uses_cmd = _resolve_strata_prefix(Path(exe))
+    argv = [*prefix, *args]
+    if uses_cmd:
+        _validate_cmd_safe_argv(argv)
+    return argv
 
 
 def _run_strata(settings: AppSettings, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
@@ -116,11 +150,16 @@ class StrataAdapter(BaseEngineAdapter):
         version = ""
         notes = ""
         if installed and p is not None:
-            if sys.platform == "win32" and p.suffix.lower() in (".cmd", ".bat"):
-                version = run_version_probe(["cmd", "/c", str(p), "--version"])
-            else:
-                version = run_version_probe([str(p), "--version"])
-            version = _clean_version(version)
+            prefix, uses_cmd = _resolve_strata_prefix(p)
+            probe_argv = [*prefix, "--version"]
+            if uses_cmd:
+                try:
+                    _validate_cmd_safe_argv(probe_argv)
+                except ValueError as exc:
+                    notes = str(exc)
+                    probe_argv = []
+            if probe_argv:
+                version = _clean_version(run_version_probe(probe_argv))
         else:
             if sys.platform == "win32":
                 notes = "Configura la ruta a strata.cmd o strata.exe en Ajustes"
@@ -148,14 +187,12 @@ class StrataAdapter(BaseEngineAdapter):
         default_bin = "strata.cmd" if sys.platform == "win32" else "strata"
         exe = settings.engine_paths.get("strata", "").strip() or default_bin
         exe_path = Path(exe)
-        if sys.platform == "win32" and exe_path.suffix.lower() in (".cmd", ".bat"):
-            argv = ["cmd", "/c", str(exe_path), "launch"]
-        else:
-            argv = [str(exe_path), "launch"]
+        prefix, uses_cmd = _resolve_strata_prefix(exe_path)
+        argv = [*prefix, "launch"]
 
         preset = config.strata_preset.strip()
         if preset:
-            return self._preset_launch_spec(argv, preset, config, runtime_dir)
+            return self._preset_launch_spec(argv, preset, config, runtime_dir, uses_cmd=uses_cmd)
 
         model_target = config.model_path
         if model_target:
@@ -207,12 +244,18 @@ class StrataAdapter(BaseEngineAdapter):
         if config.reasoning_effort in ("off", "low", "high", "xhigh"):
             argv.extend(["--effort", config.reasoning_effort])
 
+        env: dict[str, str] = {}
         if config.api_key:
-            argv.extend(["--api-key", config.api_key])
+            env = dict(os.environ)
+            env["STRATA_API_KEY"] = config.api_key
+            argv.extend(["--api-key-env", "STRATA_API_KEY"])
         else:
             argv.append("--no-api-key")
 
         argv.extend(split_extra_args(config.extra_args))
+
+        if uses_cmd:
+            _validate_cmd_safe_argv(argv)
 
         warnings: list[str] = []
         if external and not config.api_key:
@@ -225,6 +268,7 @@ class StrataAdapter(BaseEngineAdapter):
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
+            env=env,
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
@@ -235,7 +279,13 @@ class StrataAdapter(BaseEngineAdapter):
         )
 
     def _preset_launch_spec(
-        self, argv: list[str], preset: str, config: LaunchConfig, runtime_dir: Path
+        self,
+        argv: list[str],
+        preset: str,
+        config: LaunchConfig,
+        runtime_dir: Path,
+        *,
+        uses_cmd: bool = False,
     ) -> LaunchSpec:
         """Start a preset saved in Strata with its own settings.
 
@@ -249,7 +299,9 @@ class StrataAdapter(BaseEngineAdapter):
         argv = [*argv, "--preset", preset] if preset else list(argv)
         argv.extend(["--port", str(int(config.port)), "--yes", "--no-tui", "--restart"])
         argv.extend(split_extra_args(config.extra_args))
-        base_url = f"http://127.0.0.1:{config.port}"
+        if uses_cmd:
+            _validate_cmd_safe_argv(argv)
+        base_url = f"http://127.0.0.1:{int(config.port)}"
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
@@ -300,11 +352,13 @@ class StrataAdapter(BaseEngineAdapter):
         p = Path(exe)
         if not p.exists():
             return
-        cmd = (
-            ["cmd", "/c", str(p), "launch", "--stop"]
-            if (sys.platform == "win32" and p.suffix.lower() in (".cmd", ".bat"))
-            else [str(p), "launch", "--stop"]
-        )
+        prefix, uses_cmd = _resolve_strata_prefix(p)
+        cmd = [*prefix, "launch", "--stop"]
+        if uses_cmd:
+            try:
+                _validate_cmd_safe_argv(cmd)
+            except ValueError:
+                return
         try:
             subprocess.run(
                 cmd,
@@ -373,11 +427,7 @@ class StrataAdapter(BaseEngineAdapter):
 
         default_bin = "strata.cmd" if sys.platform == "win32" else "strata"
         exe = settings.engine_paths.get("strata", "").strip() or default_bin
-        exe_path = Path(exe)
-        if sys.platform == "win32" and exe_path.suffix.lower() in (".cmd", ".bat"):
-            exe_prefix = ["cmd", "/c", str(exe_path)]
-        else:
-            exe_prefix = [str(exe_path)]
+        exe_prefix, uses_cmd = _resolve_strata_prefix(Path(exe))
 
         runtime_dir.mkdir(parents=True, exist_ok=True)
         argv = [
@@ -389,6 +439,11 @@ class StrataAdapter(BaseEngineAdapter):
             "--no-tui",
             "--plan",
         ]
+        if uses_cmd:
+            try:
+                _validate_cmd_safe_argv(argv)
+            except ValueError as exc:
+                return False, str(exc)
         rc, message = self._run_plan_check(argv, cwd=runtime_dir, timeout=25.0)
         if rc == 0:
             return True, ""

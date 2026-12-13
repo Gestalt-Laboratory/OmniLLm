@@ -17,6 +17,7 @@ import psutil
 
 from backend.engines import get_adapter
 from backend.models import AppSettings, LaunchConfig, ServerState
+from micro_harness.secrets import mask_secret, redact_secrets_in_text
 
 
 class ProcessManager:
@@ -32,6 +33,7 @@ class ProcessManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._health_task: Optional[asyncio.Task[None]] = None
         self._current_settings: Optional[AppSettings] = None
+        self._active_secrets: set[str] = set()
         # The launcher exited cleanly and left the server running in the background.
         self._detached = False
         self._detached_misses = 0
@@ -41,9 +43,12 @@ class ProcessManager:
         if self._health_task is None:
             self._health_task = loop.create_task(self._health_poll_loop())
 
-    def get_state(self) -> ServerState:
+    def get_state(self, *, mask_secrets: bool = False) -> ServerState:
         with self._lock:
-            return self._state.model_copy(deep=True)
+            st = self._state.model_copy(deep=True)
+        if mask_secrets and st.config and st.config.api_key:
+            st.config.api_key = mask_secret(st.config.api_key)
+        return st
 
     def get_logs(self) -> list[str]:
         with self._lock:
@@ -63,7 +68,10 @@ class ProcessManager:
 
     def _emit_log(self, line: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        formatted = f"[{ts}] {line.rstrip()}"
+        with self._lock:
+            secrets_snapshot = set(self._active_secrets)
+        safe_line = redact_secrets_in_text(line.rstrip(), secrets_snapshot)
+        formatted = f"[{ts}] {safe_line}"
         with self._lock:
             self._logs.append(formatted)
         if self._loop is not None:
@@ -90,6 +98,10 @@ class ProcessManager:
         if key:
             # Chat, agents and connectors read the key from the running config.
             config = config.model_copy(update={"api_key": key})
+
+        with self._lock:
+            self._active_secrets = {s for s in (config.api_key, settings.hf_token) if s and s.strip()}
+
         spec = adapter.build_launch_spec(config, settings, self.runtime_dir)
         self._current_settings = settings
 
