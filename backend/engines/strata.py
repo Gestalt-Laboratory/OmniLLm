@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,17 @@ from backend.engines.base import (
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+
+
+def _is_hy4_flash(config: LaunchConfig) -> bool:
+    """Strata only accepts the expert placement flags for Hy4-Flash models."""
+    target = f"{config.model_path} {config.model_name}".lower()
+    return "hy4" in target
+
+
+def _clean_version(version: str) -> str:
+    """`strata 0.2.28 (build 0.1.75.0; python 3.12 at /long/path...)` -> `strata 0.2.28 (build 0.1.75.0)`."""
+    return re.sub(r";[^)]*\)?$", ")", version) if ";" in version else version
 
 
 class StrataAdapter(BaseEngineAdapter):
@@ -52,6 +64,7 @@ class StrataAdapter(BaseEngineAdapter):
                 version = run_version_probe(["cmd", "/c", str(p), "--version"])
             else:
                 version = run_version_probe([str(p), "--version"])
+            version = _clean_version(version)
         else:
             if sys.platform == "win32":
                 notes = "Configura la ruta a strata.cmd o strata.exe en Ajustes"
@@ -117,7 +130,9 @@ class StrataAdapter(BaseEngineAdapter):
         elif config.vision == "dynamic":
             argv.extend(["--vision", "gpu"])
 
-        argv.append("--resident-experts" if config.resident_experts else "--no-resident-experts")
+        # Strata rejects these flags for every model but Hy4-Flash ("currently hy4-flash launch options").
+        if _is_hy4_flash(config):
+            argv.append("--resident-experts" if config.resident_experts else "--no-resident-experts")
 
         if config.gpu:
             argv.extend(["--gpu", config.gpu])

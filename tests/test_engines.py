@@ -64,9 +64,25 @@ def test_strata_build_launch_spec(tmp_path: Path):
     spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
     assert "--context" in spec.argv and "131072" in spec.argv
     assert "--kv" in spec.argv and "k8v4" in spec.argv
-    assert "--no-resident-experts" in spec.argv
+    assert "--resident-experts" not in spec.argv and "--no-resident-experts" not in spec.argv
     assert "--vram-budget-gib" in spec.argv and "10.5" in spec.argv
     assert "--ram-budget-gib" in spec.argv and "24.0" in spec.argv
+
+
+def test_strata_resident_experts_only_for_hy4_flash(tmp_path: Path):
+    adapter = get_adapter("strata")
+    hy4 = LaunchConfig(engine="strata", model_path="D:/strata/models/hy4-flash/model.gguf", resident_experts=False)
+    assert "--no-resident-experts" in adapter.build_launch_spec(hy4, _settings(tmp_path), tmp_path).argv
+    qwen = LaunchConfig(engine="strata", model_path="D:/strata/models/qwen4/model.gguf", resident_experts=True)
+    assert "--resident-experts" not in adapter.build_launch_spec(qwen, _settings(tmp_path), tmp_path).argv
+
+
+def test_strata_version_drops_python_path():
+    from backend.engines.strata import _clean_version
+
+    raw = "strata 0.2.28 (build 0.1.75.0; python 3.12.15 at /home/u/.local/share/strata/components/control/0.1.75.0/python/"
+    assert _clean_version(raw) == "strata 0.2.28 (build 0.1.75.0)"
+    assert _clean_version("strata 0.2.28") == "strata 0.2.28"
 
 
 def test_llamacpp_build_launch_spec(tmp_path: Path):
