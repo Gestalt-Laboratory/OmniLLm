@@ -7,7 +7,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 
 if (-not $SkipFrontend) {
-    Write-Host "[1/3] Building React frontend..." -ForegroundColor Cyan
+    Write-Host "[1/3] Building MicroHarness & OmniLLm React frontends..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "external\MicroHarness\frontend")
+    cmd /c "npm run build"
+    if ($LASTEXITCODE -ne 0) { throw "MicroHarness frontend build failed" }
+    Pop-Location
     Push-Location (Join-Path $Root "frontend")
     cmd /c "npm run build"
     if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }

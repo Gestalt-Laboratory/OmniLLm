@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Bot,
@@ -15,7 +15,6 @@ import {
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
 import { UpdateBanner } from './components/UpdateBanner'
-import { AgentPage } from './pages/AgentPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
@@ -61,6 +60,9 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
   const [appVersion, setAppVersion] = useState('')
+  const [mhVersion, setMhVersion] = useState('')
+  const [mhSource, setMhSource] = useState('')
+  const mhFrameRef = useRef<HTMLIFrameElement>(null)
   const [tab, setTab] = useState<TabId>('monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
@@ -127,6 +129,8 @@ export function App() {
       .then((res) => {
         setAppMode(res.mode)
         setAppVersion(res.version || '')
+        setMhVersion(res.micro_harness_version || '')
+        setMhSource(res.micro_harness_source || '')
       })
       .catch(() => setAppMode('omnillm'))
   }, [])
@@ -137,6 +141,14 @@ export function App() {
     }
   }, [appMode, refreshAll])
 
+  // Notify embedded MicroHarness iframe when the engine status changes
+  useEffect(() => {
+    if (tab !== 'chat') return
+    mhFrameRef.current?.contentWindow?.postMessage(
+      { type: 'omnillm:server-status', status: serverState.status },
+      window.location.origin,
+    )
+  }, [tab, serverState.status])
   // Poll server status lightly every 2s so status pill always reflects health
   useEffect(() => {
     if (appMode !== 'omnillm') return
@@ -259,33 +271,6 @@ export function App() {
 
   const gpu0 = latest.gpus[0]
 
-  if (appMode === 'microharness') {
-    return (
-      <div className="app-shell" style={{ gridTemplateColumns: '1fr' }}>
-        <div className="main-area">
-          <header className="topbar">
-            <div className="topbar-left" style={{ gap: 10 }}>
-              <img src="/logo-icon.png" alt="MicroHarness" style={{ width: 28, height: 28, borderRadius: 6 }} />
-              <strong>MicroHarness</strong>
-              <span className="pill info" style={{ fontSize: 11.5 }}>
-                Tu harness ligero y completamente transparente
-              </span>
-            </div>
-            <div className="topbar-right">
-              <span className="chip mono">
-                Standalone{appVersion ? ` · v${appVersion}` : ''}
-              </span>
-            </div>
-          </header>
-          <UpdateBanner />
-          <main className="content-scroll">
-            <AgentPage serverState={serverState} standalone />
-          </main>
-        </div>
-      </div>
-    )
-  }
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -336,6 +321,15 @@ export function App() {
             <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 11.5 }}>
               <span>Versión</span>
               <span className="mono">v{appVersion}</span>
+            </div>
+          )}
+          {mhVersion && (
+            <div
+              style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 11.5 }}
+              title={mhSource ? `Origen: ${mhSource}` : undefined}
+            >
+              <span>MicroHarness</span>
+              <span className="mono">v{mhVersion}</span>
             </div>
           )}
           {gpu0 && (
@@ -431,6 +425,7 @@ export function App() {
         </header>
 
         <UpdateBanner />
+        <UpdateBanner endpointPrefix="/api/updates/microharness" />
 
         <main className="content-scroll">
           {tab === 'monitor' && (
@@ -487,7 +482,26 @@ export function App() {
             />
           )}
 
-          {tab === 'chat' && <AgentPage serverState={serverState} />}
+          {tab === 'chat' && (
+            <iframe
+              ref={mhFrameRef}
+              src="/micro-harness/?embedded=1"
+              title="MicroHarness"
+              style={{
+                width: '100%',
+                height: 'calc(100vh - 96px)',
+                border: 'none',
+                borderRadius: 10,
+                background: 'transparent',
+              }}
+              onLoad={() =>
+                mhFrameRef.current?.contentWindow?.postMessage(
+                  { type: 'omnillm:server-status', status: serverState.status },
+                  window.location.origin,
+                )
+              }
+            />
+          )}
 
           {tab === 'settings' && (
             <SettingsPage

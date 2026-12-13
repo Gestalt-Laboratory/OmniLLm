@@ -11,6 +11,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
@@ -22,16 +24,18 @@ jobs:
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
-      - name: Build frontend and PyInstaller bundle
+      - name: Build frontends and PyInstaller bundle
         run: |
-          cd frontend
+          cd external\MicroHarness\frontend
+          npm ci
+          npm run build
+          cd ..\..\..\frontend
           npm ci
           npm run build
           cd ..
           .\.venv\Scripts\python.exe -m pytest tests -v
           .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\OmniLLm.spec
-          .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\MicroHarness.spec
-      - name: Build Inno Setup installers
+      - name: Build Inno Setup installer
         run: |
           $iscc = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -50,10 +54,8 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
             $ver = $matches[1]
             & $iscc "/DMyAppVersion=$ver" packaging\OmniLLm.iss
-            & $iscc "/DMyAppVersion=$ver" packaging\MicroHarness.iss
           } else {
             & $iscc packaging\OmniLLm.iss
-            & $iscc packaging\MicroHarness.iss
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -64,6 +66,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
@@ -75,19 +79,16 @@ jobs:
           python3 -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -r requirements-macos.txt -r requirements-build.txt
-      - name: Build frontend, run tests and package DMG
+      - name: Build frontends, run tests and package DMG
         run: |
-          cd frontend
-          npm ci
-          npm run build
-          cd ..
+          (cd external/MicroHarness/frontend && npm ci && npm run build)
+          (cd frontend && npm ci && npm run build)
           ./.venv/bin/python -m pytest tests -v
           TAG_VER=""
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          OMNILLM_VERSION="${TAG_VER:-1.0.3}" SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
+          OMNILLM_VERSION="${TAG_VER:-1.0.4}" SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-macos-arm64
@@ -97,6 +98,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
@@ -113,19 +116,16 @@ jobs:
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -r requirements.txt -r requirements-build.txt
           ./.venv/bin/python -m pip install PyGObject || true
-      - name: Build frontend, run tests and package Linux bundles
+      - name: Build frontends, run tests and package Linux bundles
         run: |
-          cd frontend
-          npm ci
-          npm run build
-          cd ..
+          (cd external/MicroHarness/frontend && npm ci && npm run build)
+          (cd frontend && npm ci && npm run build)
           ./.venv/bin/python -m pytest tests -v
           TAG_VER=""
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          OMNILLM_VERSION="${TAG_VER:-1.0.3}" SKIP_FRONTEND=1 bash packaging/linux/build_linux.sh
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
+          OMNILLM_VERSION="${TAG_VER:-1.0.4}" SKIP_FRONTEND=1 bash packaging/linux/build_linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-linux-x86_64

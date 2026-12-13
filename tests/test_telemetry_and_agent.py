@@ -124,7 +124,7 @@ async def test_micro_harness_core_tools_and_prompts(tmp_path: Path):
     assert "MI_GUIA_PERSONALIZADA" in rendered_untrusted
     assert "Usa pytest siempre." not in rendered_untrusted
     assert any("AGENTS.md" in w for w in warnings)
-    assert len(tools) == 4
+    assert len(tools) == 9
 
     harness.trust_workspace(str(ws), trusted=True)
     rendered, tools, _ = await harness.preview_system_prompt(str(ws))
@@ -286,4 +286,4 @@ def test_app_exposes_agent_and_installer_routes(tmp_path: Path):
 
         r_tools = client.get("/api/agent/tools")
         assert r_tools.status_code == 200
-        assert r_tools.json()["total"] == 4
+        assert r_tools.json()["total"] == 9

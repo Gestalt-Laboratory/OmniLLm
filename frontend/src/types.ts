@@ -389,6 +389,8 @@ export interface AppModeInfo {
   mode: 'omnillm' | 'microharness'
   name: string
   version: string
+  micro_harness_version?: string
+  micro_harness_source?: string
 }
 
 export interface AgentConfig {

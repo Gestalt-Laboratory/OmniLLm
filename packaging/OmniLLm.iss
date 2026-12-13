@@ -1,6 +1,6 @@
 #define MyAppName "OmniLLm"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.3"
+  #define MyAppVersion "1.0.4"
 #endif
 #define MyAppPublisher "OmniLLm"
 #define MyAppExeName "OmniLLm.exe"

@@ -15,7 +15,7 @@ from typing import Any, Iterable, Literal, Optional
 import httpx
 import psutil
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -23,6 +23,7 @@ from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_defa
 from backend.engines import ADAPTERS, get_adapter
 from backend.engines.base import get_lan_ipv4_addresses
 from backend.engines.strata import list_presets as list_strata_presets
+from backend.harness_loader import install_runtime_bundle, resolve_harness_runtime
 from backend.models import (
     AppSettings,
     ChatStreamRequest,
@@ -52,7 +53,8 @@ from backend.version import APP_NAME, APP_VERSION, GITHUB_REPO
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
-from micro_harness.updater import UpdateManager, create_updates_router
+from micro_harness.updater import UpdateManager, create_updates_router, select_runtime_bundle_asset
+from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -129,15 +131,30 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         can_auto_install_fn=_can_auto_install_update,
     )
 
+    harness_info = resolve_harness_runtime(store.data_dir)
+    mh_updater = UpdateManager(
+        app_name="MicroHarness",
+        current_version=MH_APP_VERSION,
+        github_repo=MH_GITHUB_REPO,
+        data_dir=store.data_dir,
+        is_frozen_fn=lambda: True,
+        can_auto_install_fn=_can_auto_install_update,
+        prefs_filename="microharness_update_prefs.json",
+        asset_selector=select_runtime_bundle_asset,
+        custom_installer=lambda tar_path, ver: install_runtime_bundle(tar_path, ver, store.data_dir),
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
         proc_mgr.bind_loop(loop)
         telemetry.start()
         updater.startup_check_and_maybe_update()
+        mh_updater.startup_check_and_maybe_update()
         try:
             yield
         finally:
+            await mh_updater.stop()
             await updater.stop()
             await telemetry.stop()
             proc_mgr.stop_engine(store.get_settings())
@@ -156,15 +173,24 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.model_probe = model_probe
     app.state.agent_harness = agent_harness
     app.state.updater = updater
+    app.state.mh_updater = mh_updater
+    app.state.harness_info = harness_info
     app.state.client_paths = {}
 
     app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
+    app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────
     @app.get("/api/app/mode")
     async def app_mode() -> dict[str, str]:
-        return {"mode": "omnillm", "name": APP_NAME, "version": APP_VERSION}
+        return {
+            "mode": "omnillm",
+            "name": APP_NAME,
+            "version": APP_VERSION,
+            "micro_harness_version": MH_APP_VERSION,
+            "micro_harness_source": harness_info.source,
+        }
 
     @app.get("/api/system/info")
     async def system_info() -> dict[str, Any]:
@@ -732,6 +758,30 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         finally:
             proc_mgr.unsubscribe_logs(q)
 
+    # ── Embedded MicroHarness UI ──────────────────────────────────────────
+    @app.get("/micro-harness")
+    async def redirect_micro_harness():
+        return RedirectResponse(url="/micro-harness/", status_code=307)
+
+    @app.get("/micro-harness/{full_path:path}")
+    async def serve_micro_harness_ui(full_path: str):
+        ui_root = resolve_harness_runtime(store.data_dir).ui_dir.resolve()
+        if not ui_root.exists():
+            raise HTTPException(status_code=503, detail="UI de MicroHarness no compilada")
+        rel = full_path.lstrip("/\\")
+        if rel:
+            candidate = (ui_root / rel).resolve()
+            if not candidate.is_relative_to(ui_root):
+                raise HTTPException(status_code=404, detail="Not found")
+            if candidate.is_file():
+                return FileResponse(str(candidate))
+            if "." in Path(rel).name:
+                raise HTTPException(status_code=404, detail="Not found")
+        index_html = ui_root / "index.html"
+        if not index_html.is_file():
+            raise HTTPException(status_code=503, detail="UI de MicroHarness no disponible")
+        return FileResponse(str(index_html))
+
     # ── Frontend Static SPA Hosting ───────────────────────────────────────
     if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         assets_dir = FRONTEND_DIST / "assets"
@@ -749,7 +799,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
-            if full_path.startswith("api/") or full_path.startswith("ws/"):
+            if full_path.startswith("api/") or full_path.startswith("ws/") or full_path.startswith("micro-harness/"):
                 raise HTTPException(status_code=404, detail="Not found")
             # uvicorn decodes %2e/%2f and pathlib drops the base for absolute paths ("//etc/passwd"):
             # serve only files that resolve inside the frontend build.

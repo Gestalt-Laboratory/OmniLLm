@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+if [[ ! -f "$ROOT_DIR/external/MicroHarness/micro_harness/__init__.py" ]] && [[ -d "$ROOT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+  echo "[OmniLLm] Inicializando submódulo MicroHarness..."
+  git submodule update --init --recursive
+fi
+
 if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
   PY_BIN="$ROOT_DIR/.venv/bin/python"
 elif command -v python3 >/dev/null 2>&1; then

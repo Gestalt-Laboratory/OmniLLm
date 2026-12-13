@@ -5,13 +5,23 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
-APP_VERSION = os.environ.get("OMNILLM_VERSION", "1.0.3")
+MH_ROOT = ROOT / "external" / "MicroHarness"
+APP_VERSION = os.environ.get("OMNILLM_VERSION", "1.0.4")
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 datas = [
     (str(ROOT / "frontend" / "dist"), "frontend/dist"),
 ]
+if (MH_ROOT / "frontend" / "dist").is_dir():
+    datas.append((str(MH_ROOT / "frontend" / "dist"), "micro_harness_bundled/frontend/dist"))
+mh_pkg = MH_ROOT / "micro_harness"
+if mh_pkg.is_dir():
+    for py_file in sorted(mh_pkg.rglob("*")):
+        if "__pycache__" in py_file.parts or py_file.suffix == ".pyc" or not py_file.is_file():
+            continue
+        rel_parent = py_file.relative_to(MH_ROOT).parent.as_posix()
+        datas.append((str(py_file), f"micro_harness_bundled/{rel_parent}"))
 binaries = []
 hiddenimports = [
     "uvicorn",
@@ -35,8 +45,8 @@ hiddenimports = [
     "psutil",
     "httpx",
     "huggingface_hub",
+    *collect_submodules("websockets"),
     *collect_submodules("backend"),
-    *collect_submodules("micro_harness"),
 ]
 
 packages_to_collect = ["webview", "hf_xet"]
@@ -61,7 +71,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "PySide6", "PyQt5", "PyQt6"],
+    excludes=["tkinter", "PySide6", "PyQt5", "PyQt6", "micro_harness"],
     noarchive=False,
 )
 

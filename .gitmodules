@@ -1,0 +1,3 @@
+[submodule "external/MicroHarness"]
+	path = external/MicroHarness
+	url = https://github.com/cobraneeo/MicroHarness.git
