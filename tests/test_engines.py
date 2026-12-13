@@ -1,3 +1,4 @@
+import pytest
 import sys
 from pathlib import Path
 
@@ -75,6 +76,24 @@ def test_strata_resident_experts_only_for_hy4_flash(tmp_path: Path):
     assert "--no-resident-experts" in adapter.build_launch_spec(hy4, _settings(tmp_path), tmp_path).argv
     qwen = LaunchConfig(engine="strata", model_path="D:/strata/models/qwen4/model.gguf", resident_experts=True)
     assert "--resident-experts" not in adapter.build_launch_spec(qwen, _settings(tmp_path), tmp_path).argv
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", ["--access", "local"]),
+        ("", ["--access", "local"]),
+        ("0.0.0.0", ["--access", "lan"]),
+        ("192.168.0.130", ["--access", "address", "--listen", "192.168.0.130"]),
+    ],
+)
+def test_strata_access_from_host(tmp_path: Path, host: str, expected: list[str]):
+    cfg = LaunchConfig(engine="strata", model_path="D:/m/model.gguf", host=host)
+    argv = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path).argv
+    i = argv.index("--access")
+    assert argv[i : i + len(expected)] == expected
+    if host in ("127.0.0.1", ""):
+        assert "--listen" not in argv
 
 
 def test_strata_version_drops_python_path():

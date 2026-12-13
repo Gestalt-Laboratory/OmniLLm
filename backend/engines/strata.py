@@ -27,12 +27,28 @@ def _is_hy4_flash(config: LaunchConfig) -> bool:
     return "hy4" in target
 
 
+def _access_args(host: str) -> list[str]:
+    """Map the bind host to Strata's access options.
+
+    `--listen` only takes one address of a network card ("127.0.0.1 is no longer an address of this
+    computer"), so loopback is `--access local` and all interfaces `--access lan`.
+    """
+    h = (host or "").strip().lower()
+    if h in ("", "127.0.0.1", "localhost", "::1"):
+        return ["--access", "local"]
+    if h in ("0.0.0.0", "::"):
+        return ["--access", "lan"]
+    return ["--access", "address", "--listen", host.strip()]
+
+
 def _clean_version(version: str) -> str:
     """`strata 0.2.28 (build 0.1.75.0; python 3.12 at /long/path...)` -> `strata 0.2.28 (build 0.1.75.0)`."""
     return re.sub(r";[^)]*\)?$", ")", version) if ";" in version else version
 
 
 class StrataAdapter(BaseEngineAdapter):
+    # `strata launch --no-tui` serves in the background, prints the address and returns.
+    detaches_server = True
     capability = EngineCapability(
         id="strata",
         name="Strata",
@@ -103,8 +119,7 @@ class StrataAdapter(BaseEngineAdapter):
             str(int(config.max_context)),
             "--parallel",
             str(max(1, int(config.parallel))),
-            "--listen",
-            config.host or "127.0.0.1",
+            *_access_args(config.host),
             "--port",
             str(int(config.port)),
             "--yes",

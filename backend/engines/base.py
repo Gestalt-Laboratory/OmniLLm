@@ -155,6 +155,9 @@ class BaseEngineAdapter(ABC):
     """Abstract adapter implemented by each inference engine."""
 
     capability: EngineCapability
+    # True when the launch command starts the server in the background and exits with code 0
+    # (`strata launch --no-tui`): the server is then followed by its health URL, not by the process.
+    detaches_server: bool = False
 
     @abstractmethod
     def detect(self, settings: AppSettings) -> EngineStatus:
