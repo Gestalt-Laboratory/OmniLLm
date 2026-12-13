@@ -2,10 +2,14 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   BookmarkPlus,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FolderOpen,
+  Globe,
+  KeyRound,
   Layers,
+  Lock,
   Play,
   Sliders,
   Square,
@@ -34,6 +38,7 @@ interface LauncherPageProps {
   config: LaunchConfig
   setConfig: React.Dispatch<React.SetStateAction<LaunchConfig>>
   serverState: ServerState
+  lanIps?: string[]
   onStart: (cfg: LaunchConfig) => Promise<void>
   onStop: () => Promise<void>
   onPresetsChanged: () => Promise<void>
@@ -42,6 +47,22 @@ interface LauncherPageProps {
 
 const CONTEXT_QUICK = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
 
+function isExternalHostValue(host: string): boolean {
+  const v = (host || '').trim().toLowerCase()
+  return Boolean(v && v !== '127.0.0.1' && v !== 'localhost' && v !== '::1')
+}
+
+function generateRandomApiKey(): string {
+  const bytes = new Uint8Array(12)
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `omnillm-${hex}`
+}
+
 export const LauncherPage: React.FC<LauncherPageProps> = ({
   engines,
   localModels,
@@ -49,6 +70,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   config,
   setConfig,
   serverState,
+  lanIps = [],
   onStart,
   onStop,
   onPresetsChanged,
@@ -194,7 +216,12 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 value=""
                 onChange={(e) => {
                   const p = presets.find((x) => x.id === e.target.value)
-                  if (p) setConfig({ ...p.config })
+                  if (p) {
+                    setConfig({
+                      ...p.config,
+                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
+                    })
+                  }
                 }}
               >
                 <option value="">Cargar preset guardado...</option>
@@ -839,34 +866,148 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
               )}
             </div>
 
-            <div className="form-grid">
-              <div className="field">
-                <label>Host</label>
-                <input
-                  className="input mono"
-                  value={config.host}
-                  onChange={(e) => setConfig((p) => ({ ...p, host: e.target.value }))}
-                />
-              </div>
-              <div className="field">
-                <label>Puerto</label>
-                <input
-                  type="number"
-                  className="input mono"
-                  value={config.port}
-                  onChange={(e) => setConfig((p) => ({ ...p, port: Number(e.target.value) || 8080 }))}
-                />
-              </div>
-              <div className="field">
-                <label>API Key (opcional)</label>
-                <input
-                  className="input mono"
-                  value={config.api_key}
-                  onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
-                  placeholder="Sin clave en 127.0.0.1"
-                />
-              </div>
-            </div>
+            {(() => {
+              const externalEnabled = Boolean(config.allow_external || isExternalHostValue(config.host))
+              const previewExternalUrls =
+                preview?.external_urls && preview.external_urls.length > 0
+                  ? preview.external_urls
+                  : externalEnabled
+                    ? isExternalHostValue(config.host) && config.host !== '0.0.0.0' && config.host !== '::'
+                      ? [`http://${config.host}:${config.port}`]
+                      : lanIps.map((ip) => `http://${ip}:${config.port}`)
+                    : []
+
+              return (
+                <div
+                  style={{
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 10,
+                    padding: 12,
+                    background: 'rgba(255,255,255,0.02)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>Acceso de red al servidor</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                        Elige si el modelo responde únicamente en este equipo o también desde otros dispositivos de tu red.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${!externalEnabled ? 'btn-primary' : ''}`}
+                        onClick={() => setConfig((p) => ({ ...p, allow_external: false, host: '127.0.0.1' }))}
+                      >
+                        <Lock size={13} /> Solo este equipo
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${externalEnabled ? 'btn-primary' : ''}`}
+                        onClick={() =>
+                          setConfig((p) => ({
+                            ...p,
+                            allow_external: true,
+                            host: isExternalHostValue(p.host) ? p.host : '0.0.0.0',
+                          }))
+                        }
+                      >
+                        <Globe size={13} /> Permitir acceso externo (LAN)
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>Host de escucha</label>
+                      <input
+                        className="input mono"
+                        value={config.host}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          setConfig((p) => ({ ...p, host: v, allow_external: isExternalHostValue(v) }))
+                        }}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Puerto</label>
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={config.port}
+                        onChange={(e) => setConfig((p) => ({ ...p, port: Number(e.target.value) || 8080 }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>API Key {externalEnabled ? '(recomendada)' : '(opcional)'}</label>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          className="input mono"
+                          value={config.api_key}
+                          onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
+                          placeholder={externalEnabled ? 'Recomendada para red local...' : 'Sin clave en 127.0.0.1'}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Generar una API Key aleatoria"
+                          onClick={() => setConfig((p) => ({ ...p, api_key: generateRandomApiKey() }))}
+                        >
+                          <KeyRound size={13} /> Generar
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {externalEnabled && (
+                    <div
+                      style={{
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        background: 'rgba(34, 211, 238, 0.08)',
+                        border: '1px solid rgba(34, 211, 238, 0.28)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Globe size={13} color="var(--cyan)" />
+                        <span>Accesible desde fuera del equipo:</span>
+                        {previewExternalUrls.length > 0 ? (
+                          previewExternalUrls.map((u) => (
+                            <button
+                              key={u}
+                              type="button"
+                              className="pill info mono"
+                              style={{ cursor: 'pointer' }}
+                              title="Copiar URL externa OpenAI (/v1)"
+                              onClick={() => navigator.clipboard?.writeText(`${u}/v1`)}
+                            >
+                              {u}/v1 <Copy size={11} />
+                            </button>
+                          ))
+                        ) : (
+                          <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                            Escuchando en todas las interfaces ({config.host || '0.0.0.0'}:{config.port})
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}>
+                        {!config.api_key && config.engine !== 'ollama'
+                          ? 'Aviso: sin API Key cualquiera en tu red podrá usar el servidor. '
+                          : ''}
+                        Si otro equipo no logra conectar, permite el puerto {config.port} en el firewall del sistema.
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
 
             <div className="field">
               <label>Argumentos CLI extra</label>
@@ -941,7 +1082,12 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 <button
                   type="button"
                   style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
-                  onClick={() => setConfig({ ...p.config })}
+                  onClick={() =>
+                    setConfig({
+                      ...p.config,
+                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
+                    })
+                  }
                 >
                   [{p.engine}] {p.name}
                 </button>

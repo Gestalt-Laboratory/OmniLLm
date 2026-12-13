@@ -71,6 +71,7 @@ export interface LaunchConfig {
   model_path: string
   model_name: string
   host: string
+  allow_external?: boolean
   port: number
   api_key: string
   max_context: number
@@ -217,6 +218,9 @@ export interface ServerState {
   pid: number | null
   api_url: string
   health_url: string
+  bind_host?: string
+  external_access?: boolean
+  external_urls?: string[]
   preview_cmd: string
   started_at: number | null
   error: string
@@ -232,6 +236,7 @@ export interface SystemInfo {
   ram_total_bytes: number
   ram_available_bytes: number
   gpus: GpuTelemetry[]
+  lan_ips?: string[]
 }
 
 export interface EnginePreviewResponse {
@@ -239,6 +244,9 @@ export interface EnginePreviewResponse {
   argv: string[]
   api_url: string
   health_url: string
+  bind_host?: string
+  external_access?: boolean
+  external_urls?: string[]
   generated_files: Record<string, unknown>
   warnings: string[]
 }

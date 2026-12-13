@@ -12,8 +12,10 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    build_external_urls,
     format_cmd_preview,
     parse_basalt_metrics_json,
+    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -124,13 +126,15 @@ class BasaltAdapter(BaseEngineAdapter):
         if config.ram_budget_gib is not None and config.ram_budget_gib > 0:
             engine_block["resident-budget-gib"] = float(config.ram_budget_gib)
 
+        bind_host, external = resolve_bind_host(config)
+        port = int(config.port)
         basalt_cfg = {
             "version": 2,
             "models": [model_entry],
             "engine": engine_block,
             "server": {
-                "host": config.host or "127.0.0.1",
-                "port": int(config.port),
+                "host": bind_host,
+                "port": port,
             },
         }
 
@@ -151,15 +155,22 @@ class BasaltAdapter(BaseEngineAdapter):
                 "ple-io=ram bloquea toda la tabla n-gram en RAM (~15+ GiB adicionales sobre los expertos). "
                 "Usa 'direct' si tienes poca RAM libre."
             )
+        if external and not config.api_key:
+            warnings.append(
+                "El servidor es accesible desde la red local sin API Key. Configura una API Key si compartes la red."
+            )
 
-        host_url = "127.0.0.1" if config.host in ("0.0.0.0", "::", "") else config.host
-        base_url = f"http://{host_url}:{config.port}"
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=cwd,
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
             generated_files={str(cfg_path): basalt_cfg},
             warnings=warnings,
         )

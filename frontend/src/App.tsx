@@ -6,6 +6,8 @@ import {
   Copy,
   Cpu,
   FolderKanban,
+  Globe,
+  Lock,
   Plug,
   Rocket,
   Settings as SettingsIcon,
@@ -367,6 +369,26 @@ export function App() {
                 >
                   {serverState.api_url}/v1 <Copy size={11} />
                 </button>
+                {serverState.external_access ? (
+                  serverState.external_urls && serverState.external_urls.length > 0 ? (
+                    <button
+                      className="pill ok mono"
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => navigator.clipboard?.writeText(`${serverState.external_urls![0]}/v1`)}
+                      title="Servidor accesible en red local — clic para copiar URL LAN"
+                    >
+                      <Globe size={11} /> LAN · {serverState.external_urls[0]}/v1 <Copy size={11} />
+                    </button>
+                  ) : (
+                    <span className="pill ok" title="Escuchando conexiones externas en la red local">
+                      <Globe size={11} /> LAN ({serverState.bind_host || '0.0.0.0'})
+                    </span>
+                  )
+                ) : (
+                  <span className="pill" title="Solo accesible desde este equipo (127.0.0.1)">
+                    <Lock size={11} /> Solo local
+                  </span>
+                )}
                 <button
                   className="btn btn-sm"
                   disabled={clientBusy !== null}
@@ -440,6 +462,7 @@ export function App() {
               config={config}
               setConfig={setConfig}
               serverState={serverState}
+              lanIps={systemInfo?.lan_ips ?? []}
               onStart={handleStart}
               onStop={handleStop}
               onPresetsChanged={async () => setPresets(await api.getPresets())}

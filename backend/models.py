@@ -88,6 +88,7 @@ class LaunchConfig(BaseModel):
     model_path: str = ""
     model_name: str = ""
     host: str = "127.0.0.1"
+    allow_external: bool = False
     port: int = 8080
     api_key: str = ""
 
@@ -273,6 +274,9 @@ class ServerState(BaseModel):
     pid: Optional[int] = None
     api_url: str = ""
     health_url: str = ""
+    bind_host: str = "127.0.0.1"
+    external_access: bool = False
+    external_urls: list[str] = Field(default_factory=list)
     preview_cmd: str = ""
     started_at: Optional[float] = None
     error: str = ""
@@ -318,5 +322,8 @@ class EnginePreviewResponse(BaseModel):
     argv: list[str]
     api_url: str
     health_url: str
+    bind_host: str = "127.0.0.1"
+    external_access: bool = False
+    external_urls: list[str] = Field(default_factory=list)
     generated_files: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
