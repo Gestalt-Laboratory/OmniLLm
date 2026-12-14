@@ -16,6 +16,7 @@
 - **Instalación de motores en 1 clic:** Si falta Strata, Ollama, llama.cpp, Basalt o vLLM, pulsa **Instalar** desde el Lanzador o Ajustes para ejecutar el instalador oficial o descargar el release con logs en vivo.
 - **Harness Agéntico `MicroHarness` (fuente única compartida desde [cobraneeo/MicroHarness](https://github.com/cobraneeo/MicroHarness)):** integrado de forma transparente mediante submódulo en `external/MicroHarness`, con **9 herramientas nativas** (`read`, `list_dir`, `glob`, `grep`, `write`, `edit`, `bash`, `skill`, `browser` por CDP nativo), **permisos en 3 modos** (`strict`, `balanced`, `allow_all`), **skills transparentes** (`SKILL.md`), servidores **MCP** (`stdio` aislado y `http`), chat Markdown multimodal, keyring del SO para secretos, *Workspace Trust* y **detección e instalación automática de actualizaciones de MicroHarness desde el propio OmniLLm**.
 - **Conexión en 1 clic:** Configura automáticamente **OpenCode** y **DeepSeek Harness** apuntando al servidor activo.
+- **Router de modelos:** un único endpoint (API de OpenAI y de Anthropic) para todos tus agentes, incluido **Claude Code**: encamina cada petición al motor local o a una de ~225 APIs del catálogo, traduce entre formatos, aísla las peticiones confidenciales (NDA) en backends privados y puede añadir el contexto y los requisitos de un proyecto de **Context Kernel**. Guía: [docs/ROUTER.md](docs/ROUTER.md).
 
 ---
 

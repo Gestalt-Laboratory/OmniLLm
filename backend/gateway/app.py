@@ -361,7 +361,7 @@ def create_gateway_app(
                         target.upstream_model,
                         stream=stream,
                         # Anthropic server tools (web search…) can't run on another backend.
-                        options={"drop_server_web_search": True},
+                        options={"drop_server_web_search": True, "reasoning_content_echo": target.reasoning_content_echo},
                     )
                 except ToolHistoryError as exc:
                     record(client, target, model, confidential, 400, t0, inbound, ctx_note)

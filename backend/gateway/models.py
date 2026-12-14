@@ -62,6 +62,9 @@ class GatewayBackend(BaseModel):
     provider: str = ""
     #: Context window of its models, in tokens; sizes the Context Kernel package (unknown: 32k).
     context_window: Optional[int] = Field(default=None, ge=1024)
+    #: Thinking-mode APIs (DeepSeek, Kimi…) answer 400 when a previous assistant turn
+    #: lacks `reasoning_content`; the router then adds a placeholder (catalog flag).
+    reasoning_content_echo: bool = False
     enabled: bool = True
 
     @field_validator("id")
@@ -183,6 +186,7 @@ class RouteTarget(BaseModel):
     upstream_model: str
     public_model: str
     context_window: Optional[int] = None
+    reasoning_content_echo: bool = False
 
 
 class RouteError(Exception):

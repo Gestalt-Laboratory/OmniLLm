@@ -353,6 +353,10 @@ export interface GatewayBackend {
   models: string[]
   extra_headers: Record<string, string>
   provider: string
+  /** Context window of its models (sizes the Context Kernel package); null = unknown (32k). */
+  context_window: number | null
+  /** Thinking-mode APIs that need `reasoning_content` echoed back (DeepSeek, Kimi…). */
+  reasoning_content_echo: boolean
   enabled: boolean
 }
 
@@ -378,6 +382,7 @@ export interface GatewayCatalogEntry {
   privacy: GatewayPrivacy
   extra_headers: Record<string, string>
   default_context_length: number | null
+  context_window: number | null
   passthrough_models: boolean
   requires_reasoning_content_echo: boolean
   models: GatewayCatalogModel[]

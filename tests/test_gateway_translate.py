@@ -266,3 +266,38 @@ def test_tool_names_anthropic_rejects_are_restored_for_the_client(gw) -> None:
     import re
 
     assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", sent["tools"][0]["name"])
+
+
+# ── catalog flags reach the backend ──────────────────────────────────────
+def test_catalog_gives_context_window_and_reasoning_echo(tmp_path: Path) -> None:
+    with TestClient(create_app(data_dir=tmp_path), base_url="http://127.0.0.1:7860") as c:
+        cat = {e["provider"]: e for e in c.get("/api/gateway/catalog").json()}
+    assert cat["deepseek"]["requires_reasoning_content_echo"] is True and cat["deepseek"]["context_window"] >= 128_000
+    assert cat["openai"]["context_window"] and cat["lmstudio"]["context_window"] is None
+
+
+def test_reasoning_echo_is_sent_to_thinking_mode_backends(tmp_path: Path) -> None:
+    store = GatewayStore(tmp_path, SecretStore("omnillm-test", tmp_path / ".secrets.json", use_os_keyring=False))
+    store.upsert_backend(GatewayBackend(id="ds", base_url="https://api.deepseek.com", privacy="publico", models=["deepseek-reasoner"], reasoning_content_echo=True))
+    store.upsert_backend(GatewayBackend(id="otro", base_url="https://api.example.com/v1", privacy="publico", models=["m"]))
+    _, key = store.create_client("cc")
+    up = Upstream()
+    c = TestClient(create_gateway_app(store, lambda: None, transport=httpx.MockTransport(up)), base_url="http://127.0.0.1:7870")
+    history = [
+        {"role": "user", "content": "lee a"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"p": "a"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]},
+    ]
+    tools = [{"name": "Read", "input_schema": {"type": "object", "properties": {"p": {"type": "string"}}}}]
+    for model, expect in (("ds/deepseek-reasoner", True), ("otro/m", False)):
+        c.post("/v1/messages", json={"model": model, "max_tokens": 50, "tools": tools, "messages": history}, headers={"x-api-key": key})
+        assistant = next(m for m in json.loads(up.calls[-1].content)["messages"] if m["role"] == "assistant")
+        assert ("reasoning_content" in assistant) is expect
+        assert str(up.calls[-1].url).startswith("https://api.deepseek.com/chat/completions" if expect else "https://api.example.com/v1/")
+
+
+def test_backend_context_window_sizes_the_context_package(tmp_path: Path) -> None:
+    from backend.gateway.routing import resolve_route
+
+    b = GatewayBackend(id="ds", base_url="https://api.deepseek.com", privacy="privado", models=["x"], context_window=1_000_000)
+    assert resolve_route("ds/x", confidential=False, backends=[b], engine=None).context_window == 1_000_000

@@ -25,6 +25,8 @@ const EMPTY_BACKEND: GatewayBackend = {
   models: [],
   extra_headers: {},
   provider: '',
+  context_window: null,
+  reasoning_content_echo: false,
   enabled: true,
 }
 
@@ -300,6 +302,8 @@ export const RouterPage: React.FC = () => {
       privacy: tpl.privacy,
       extra_headers: tpl.extra_headers,
       provider: tpl.provider,
+      context_window: tpl.context_window,
+      reasoning_content_echo: tpl.requires_reasoning_content_echo,
     })
     setDraftModels(tpl.models.map((m) => m.id).join(', '))
     setKeyPlaceholder(tpl.requires_api_key ? 'Clave de API del proveedor' : '(opcional)')
@@ -463,7 +467,7 @@ export const RouterPage: React.FC = () => {
             </h3>
             <p className="section-subtitle">
               El motor local está siempre disponible como <span className="mono">local</span> (privado). Añade APIs
-              compatibles con OpenAI: marca <strong>Privado</strong> solo los servidores bajo tu control (este equipo, tu
+              compatibles con OpenAI o con Anthropic: marca <strong>Privado</strong> solo los servidores bajo tu control (este equipo, tu
               LAN, tu empresa) y <strong>Público</strong> las APIs de terceros.
             </p>
           </div>
@@ -626,6 +630,17 @@ export const RouterPage: React.FC = () => {
             />
           </div>
           <div className="field">
+            <label>Ventana de contexto de sus modelos (tokens; vacío = 32k)</label>
+            <input
+              className="input mono"
+              type="number"
+              min={1024}
+              placeholder="32768"
+              value={draft.context_window ?? ''}
+              onChange={(e) => setDraft((d) => ({ ...d, context_window: e.target.value ? Number(e.target.value) : null }))}
+            />
+          </div>
+          <div className="field">
             <label>Formato de la API</label>
             <select
               className="input"
@@ -649,6 +664,18 @@ export const RouterPage: React.FC = () => {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+          <label
+            className="toggle-row"
+            style={{ gap: 10 }}
+            title="Modos de razonamiento (DeepSeek, Kimi…) que exigen reenviar reasoning_content en los turnos con herramientas"
+          >
+            <span>Reenviar reasoning_content</span>
+            <input
+              type="checkbox"
+              checked={draft.reasoning_content_echo}
+              onChange={(e) => setDraft((d) => ({ ...d, reasoning_content_echo: e.target.checked }))}
+            />
+          </label>
           <label className="toggle-row" style={{ gap: 10 }}>
             <span>Activo</span>
             <input

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from micro_harness.providers import get_provider_catalog
 
@@ -44,6 +44,7 @@ def _local_servers() -> list[dict[str, Any]]:
                 "category": "local",
                 "extra_headers": dict(p.extra_headers),
                 "default_context_length": None,
+                "context_window": None,
                 "passthrough_models": True,
                 "requires_reasoning_content_echo": False,
                 "models": [],
@@ -52,7 +53,15 @@ def _local_servers() -> list[dict[str, Any]]:
     return out
 
 
+def _context_window(entry: dict[str, Any]) -> Optional[int]:
+    """The provider's default window, else the smallest declared by its models (safe for any of them)."""
+    if isinstance(entry.get("default_context_length"), int):
+        return entry["default_context_length"]
+    sizes = [m["contextLength"] for m in entry.get("models") or [] if isinstance(m.get("contextLength"), int)]
+    return min(sizes) if sizes else None
+
+
 def provider_catalog() -> list[dict[str, Any]]:
-    remote = [dict(p) for p in _omniroute()]
+    remote = [{**p, "context_window": _context_window(p)} for p in _omniroute()]
     seen = {p["provider"] for p in remote}
     return [p for p in _local_servers() if p["provider"] not in seen] + remote
