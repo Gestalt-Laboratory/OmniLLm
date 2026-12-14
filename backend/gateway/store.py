@@ -1,0 +1,171 @@
+"""Persistence of the gateway: ``gateway.json`` plus the secret store.
+
+Backend API keys live in the OS credential store (or the 0o600 fallback file);
+client keys are never stored, only their SHA-256.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from backend.gateway.models import GatewayBackend, GatewayClient, GatewayConfig, GatewayState
+from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
+
+KEY_PREFIX = "omk_"
+
+
+def hash_key(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+class GatewayStore:
+    def __init__(self, data_dir: Path, secrets_store: SecretStore) -> None:
+        self.path = Path(data_dir) / "gateway.json"
+        self._secrets = secrets_store
+        self._lock = threading.RLock()
+        self._state = self._load()
+
+    # ── persistence ──────────────────────────────────────────────────────
+    @staticmethod
+    def _secret_key(backend_id: str) -> str:
+        return f"gateway_backend_{backend_id}"
+
+    def _load(self) -> GatewayState:
+        if not self.path.exists():
+            return GatewayState()
+        try:
+            state = GatewayState.model_validate(json.loads(self.path.read_text(encoding="utf-8")))
+        except Exception:
+            # A damaged file must not take the app down: start empty, keep the file for inspection.
+            return GatewayState()
+        for b in state.backends:
+            b.api_key = self._secrets.get_secret(self._secret_key(b.id))
+        return state
+
+    def _save(self) -> None:
+        on_disk = self._state.model_copy(deep=True)
+        for b in on_disk.backends:
+            b.api_key = ""
+        write_private_text(self.path, on_disk.model_dump_json(indent=2) + "\n")
+
+    # ── config ───────────────────────────────────────────────────────────
+    def get_config(self) -> GatewayConfig:
+        with self._lock:
+            return self._state.config.model_copy()
+
+    def set_config(self, config: GatewayConfig) -> GatewayConfig:
+        with self._lock:
+            self._state.config = config.model_copy()
+            self._save()
+            return self.get_config()
+
+    # ── backends ─────────────────────────────────────────────────────────
+    def list_backends(self, *, mask: bool = False) -> list[GatewayBackend]:
+        with self._lock:
+            out = [b.model_copy(deep=True) for b in self._state.backends]
+        if mask:
+            for b in out:
+                b.api_key = mask_secret(b.api_key)
+        return out
+
+    def get_backend(self, backend_id: str) -> Optional[GatewayBackend]:
+        with self._lock:
+            for b in self._state.backends:
+                if b.id == backend_id:
+                    return b.model_copy(deep=True)
+        return None
+
+    def upsert_backend(self, backend: GatewayBackend) -> GatewayBackend:
+        """Create or replace a backend. A masked or empty key keeps the stored one."""
+        with self._lock:
+            existing = self.get_backend(backend.id)
+            incoming = backend.model_copy(deep=True)
+            if is_masked_or_empty(incoming.api_key):
+                incoming.api_key = existing.api_key if existing else ""
+            if incoming.api_key:
+                self._secrets.set_secret(self._secret_key(incoming.id), incoming.api_key)
+            else:
+                self._secrets.delete_secret(self._secret_key(incoming.id))
+            self._state.backends = [b for b in self._state.backends if b.id != incoming.id] + [incoming]
+            self._save()
+            return incoming
+
+    def delete_backend(self, backend_id: str) -> bool:
+        with self._lock:
+            before = len(self._state.backends)
+            self._state.backends = [b for b in self._state.backends if b.id != backend_id]
+            if len(self._state.backends) == before:
+                return False
+            self._secrets.delete_secret(self._secret_key(backend_id))
+            self._save()
+            return True
+
+    # ── clients ──────────────────────────────────────────────────────────
+    def list_clients(self) -> list[GatewayClient]:
+        with self._lock:
+            return [c.model_copy() for c in self._state.clients]
+
+    def create_client(self, client_id: str, name: str = "", nda: bool = False) -> tuple[GatewayClient, str]:
+        """Create a client and return it with its key, which is never retrievable again."""
+        key = KEY_PREFIX + secrets.token_urlsafe(32)
+        client = GatewayClient(
+            id=client_id,
+            name=name,
+            nda=nda,
+            key_hash=hash_key(key),
+            key_hint=f"{KEY_PREFIX}…{key[-4:]}",
+            created_at=time.time(),
+        )
+        with self._lock:
+            if any(c.id == client.id for c in self._state.clients):
+                raise ValueError(f"Ya existe un cliente con id '{client.id}'.")
+            self._state.clients.append(client)
+            self._save()
+        return client.model_copy(), key
+
+    def rotate_client(self, client_id: str, name: str = "", nda_default: bool = False) -> tuple[GatewayClient, str]:
+        """Give ``client_id`` a new key, keeping its NDA flag (a connector rewrites its config)."""
+        with self._lock:
+            existing = next((c for c in self._state.clients if c.id == client_id), None)
+            nda = existing.nda if existing else nda_default
+            if existing:
+                self._state.clients = [c for c in self._state.clients if c.id != client_id]
+            return self.create_client(client_id, name or (existing.name if existing else ""), nda)
+
+    def update_client(self, client_id: str, *, name: Optional[str] = None, nda: Optional[bool] = None) -> Optional[GatewayClient]:
+        with self._lock:
+            for c in self._state.clients:
+                if c.id == client_id:
+                    if name is not None:
+                        c.name = name
+                    if nda is not None:
+                        c.nda = nda
+                    self._save()
+                    return c.model_copy()
+        return None
+
+    def delete_client(self, client_id: str) -> bool:
+        with self._lock:
+            before = len(self._state.clients)
+            self._state.clients = [c for c in self._state.clients if c.id != client_id]
+            if len(self._state.clients) == before:
+                return False
+            self._save()
+            return True
+
+    def authenticate(self, key: str) -> Optional[GatewayClient]:
+        """The client owning ``key``, compared in constant time."""
+        if not key:
+            return None
+        digest = hash_key(key)
+        with self._lock:
+            for c in self._state.clients:
+                if c.key_hash and hmac.compare_digest(c.key_hash, digest):
+                    return c.model_copy()
+        return None

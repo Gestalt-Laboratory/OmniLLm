@@ -166,7 +166,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </h3>
             <p className="section-subtitle">
               {serverState.status === 'running'
-                ? `Escribe automáticamente la configuración del servidor activo (${serverState.api_url}/v1 · ${serverState.model_name}) conservando tus ajustes previos.`
+                ? `Escribe automáticamente la configuración del servidor activo (${serverState.api_url}/v1 · ${serverState.model_name}) conservando tus ajustes previos. Con el Router activo, el cliente apunta al router con su propia clave y el modelo «omnillm», que sigue al motor que lances.`
                 : 'Levanta primero un servidor en Lanzador para habilitar la configuración automática en 1 clic.'}
             </p>
           </div>
@@ -261,6 +261,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <CheckCircle2 size={16} />
                 <strong>{clientResult.title} configurado correctamente</strong>
                 <span className="pill mono">{clientResult.provider} / {clientResult.model_id}</span>
+                {clientResult.via === 'router' ? (
+                  <span className="pill info" style={{ fontSize: 11.5 }}>vía router · clave propia</span>
+                ) : (
+                  <span className="pill" style={{ fontSize: 11.5 }}>directo al motor</span>
+                )}
               </div>
               <button
                 type="button"
