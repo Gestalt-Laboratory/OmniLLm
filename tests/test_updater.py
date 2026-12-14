@@ -121,18 +121,25 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
     app = create_app(data_dir=data_dir)
     mh_updater: UpdateManager = app.state.mh_updater
 
-    # Build a synthetic v9.9.9 MicroHarness runtime bundle archive
+    # Build a synthetic compatible v1.0.99 MicroHarness runtime bundle archive
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         entries = {
-            "manifest.json": json.dumps({"app": "MicroHarness", "version": "9.9.9"}).encode("utf-8"),
-            "micro_harness/__init__.py": b'"""Overlay"""\n',
+            "manifest.json": json.dumps({"app": "MicroHarness", "version": "1.0.99"}).encode("utf-8"),
+            "micro_harness/__init__.py": b'AgentHarness = object\nEndpointInfo = object\n',
+            "micro_harness/local_only.py": b'LocalOnlyMiddleware = object\n',
+            "micro_harness/router.py": b'create_agent_router = lambda *a, **k: None\n',
+            "micro_harness/updater.py": (
+                b'UpdateManager = object\n'
+                b'create_updates_router = lambda *a, **k: None\n'
+                b'select_runtime_bundle_asset = lambda *a, **k: None\n'
+            ),
             "micro_harness/version.py": (
                 'APP_NAME = "MicroHarness"\n'
-                'APP_VERSION = "9.9.9"\n'
+                'APP_VERSION = "1.0.99"\n'
                 'GITHUB_REPO = "cobraneeo/MicroHarness"\n'
             ).encode("utf-8"),
-            "frontend/dist/index.html": b"<!doctype html><html><body>OVERLAY-9.9.9</body></html>",
+            "frontend/dist/index.html": b"<!doctype html><html><body>OVERLAY-1.0.99</body></html>",
         }
         for name, content in entries.items():
             info = tarfile.TarInfo(name=name)
@@ -140,7 +147,7 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
             tar.addfile(info, io.BytesIO(content))
     bundle_bytes = buf.getvalue()
     bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
-    sums_bytes = f"{bundle_sha}  MicroHarness-runtime-9.9.9.tar.gz\n".encode("utf-8")
+    sums_bytes = f"{bundle_sha}  MicroHarness-runtime-1.0.99.tar.gz\n".encode("utf-8")
 
     # Sign SHA256SUMS using pure-Python Ed25519 helpers from micro_harness.updater
     seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -164,28 +171,28 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
     sig_bytes = (base64.b64encode(bytes(r_enc) + s_int.to_bytes(32, "little")).decode("ascii") + "\n").encode("utf-8")
     monkeypatch.setattr(upd_mod, "RELEASE_SIGNING_PUBLIC_KEY_B64", pub_b64)
     monkeypatch.setattr(mh_updater, "release_public_key_b64", pub_b64)
-    base_url = "https://github.com/cobraneeo/MicroHarness/releases/download/v9.9.9"
+    base_url = "https://github.com/cobraneeo/MicroHarness/releases/download/v1.0.99"
     remote_files = {
-        f"{base_url}/MicroHarness-runtime-9.9.9.tar.gz": bundle_bytes,
+        f"{base_url}/MicroHarness-runtime-1.0.99.tar.gz": bundle_bytes,
         f"{base_url}/SHA256SUMS": sums_bytes,
         f"{base_url}/SHA256SUMS.sig": sig_bytes,
     }
 
     async def fake_fetch():
         return {
-            "tag_name": "v9.9.9",
-            "name": "MicroHarness v9.9.9",
-            "html_url": "https://github.com/cobraneeo/MicroHarness/releases/tag/v9.9.9",
+            "tag_name": "v1.0.99",
+            "name": "MicroHarness v1.0.99",
+            "html_url": "https://github.com/cobraneeo/MicroHarness/releases/tag/v1.0.99",
             "body": "- Mejoras en MicroHarness",
             "assets": [
                 {
-                    "name": "MicroHarness-Setup-9.9.9.exe",
-                    "browser_download_url": f"{base_url}/MicroHarness-Setup-9.9.9.exe",
+                    "name": "MicroHarness-Setup-1.0.99.exe",
+                    "browser_download_url": f"{base_url}/MicroHarness-Setup-1.0.99.exe",
                     "size": 100,
                 },
                 {
-                    "name": "MicroHarness-runtime-9.9.9.tar.gz",
-                    "browser_download_url": f"{base_url}/MicroHarness-runtime-9.9.9.tar.gz",
+                    "name": "MicroHarness-runtime-1.0.99.tar.gz",
+                    "browser_download_url": f"{base_url}/MicroHarness-runtime-1.0.99.tar.gz",
                     "size": len(bundle_bytes),
                 },
                 {
@@ -255,32 +262,33 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
 
         chk = client.post("/api/updates/microharness/check").json()
         assert chk["update_available"] is True
-        assert chk["latest_version"] == "9.9.9"
-        assert chk["asset_name"] == "MicroHarness-runtime-9.9.9.tar.gz"
+        assert chk["latest_version"] == "1.0.99"
+        assert chk["asset_name"] == "MicroHarness-runtime-1.0.99.tar.gz"
         assert chk["can_self_update"] is True
 
         # Tampered archive fails SHA-256 and never creates active.json
-        remote_files[f"{base_url}/MicroHarness-runtime-9.9.9.tar.gz"] = b"CORRUPT"
+        remote_files[f"{base_url}/MicroHarness-runtime-1.0.99.tar.gz"] = b"CORRUPT"
         bad_apply = client.post("/api/updates/microharness/apply").json()
         assert bad_apply["status"] == "error"
         assert "SHA-256" in bad_apply["error"]
         assert not (data_dir / "micro_harness_runtime" / "active.json").exists()
 
         # Valid archive installs overlay and updates UI served under /micro-harness/
-        remote_files[f"{base_url}/MicroHarness-runtime-9.9.9.tar.gz"] = bundle_bytes
+        remote_files[f"{base_url}/MicroHarness-runtime-1.0.99.tar.gz"] = bundle_bytes
         ok_apply = client.post("/api/updates/microharness/apply").json()
         assert ok_apply["status"] == "ready_to_restart"
-        assert "9.9.9" in ok_apply["message"]
+        assert "1.0.99" in ok_apply["message"]
 
         resolved = resolve_harness_runtime(data_dir)
         assert resolved.source == "overlay"
-        assert resolved.version == "9.9.9"
-        assert "OVERLAY-9.9.9" in client.get("/micro-harness/").text
+        assert resolved.version == "1.0.99"
+        assert "OVERLAY-1.0.99" in client.get("/micro-harness/").text
 
-        # Lower-version overlay is ignored when submodule/bundled is newer
+        # Lower/incompatible version overlay is rejected (#26) and equal version stays on submodule
         old_tar = tmp_path / "old.tar.gz"
         with tarfile.open(old_tar, "w:gz") as tar:
             for name, content in {
+                "manifest.json": b'{"version": "0.1.0"}',
                 "micro_harness/__init__.py": b"",
                 "micro_harness/version.py": b'APP_VERSION = "0.1.0"\n',
                 "frontend/dist/index.html": b"OLD",
@@ -288,7 +296,32 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
                 info = tarfile.TarInfo(name=name)
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
-        install_runtime_bundle(old_tar, "0.1.0", data_dir)
+        with pytest.raises(ValueError, match="incompatible"):
+            install_runtime_bundle(old_tar, "0.1.0", data_dir)
+
+        eq_tar = tmp_path / "eq.tar.gz"
+        with tarfile.open(eq_tar, "w:gz") as tar:
+            for name, content in {
+                "manifest.json": json.dumps({"version": MICROHARNESS_VERSION}).encode("utf-8"),
+                "micro_harness/__init__.py": b'AgentHarness = object\nEndpointInfo = object\n',
+                "micro_harness/local_only.py": b'LocalOnlyMiddleware = object\n',
+                "micro_harness/router.py": b'create_agent_router = lambda *a, **k: None\n',
+                "micro_harness/updater.py": (
+                    b'UpdateManager = object\n'
+                    b'create_updates_router = lambda *a, **k: None\n'
+                    b'select_runtime_bundle_asset = lambda *a, **k: None\n'
+                ),
+                "micro_harness/version.py": (
+                    f'APP_NAME = "MicroHarness"\n'
+                    f'APP_VERSION = "{MICROHARNESS_VERSION}"\n'
+                    f'GITHUB_REPO = "cobraneeo/MicroHarness"\n'
+                ).encode("utf-8"),
+                "frontend/dist/index.html": b"OLD",
+            }.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        install_runtime_bundle(eq_tar, MICROHARNESS_VERSION, data_dir)
         assert resolve_harness_runtime(data_dir).source == "submodule"
 
         # Path traversal inside runtime tar archive is rejected
@@ -298,4 +331,4 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
             info.size = 3
             tar.addfile(info, io.BytesIO(b"pwn"))
         with pytest.raises(ValueError, match="Ruta inválida"):
-            install_runtime_bundle(evil_tar, "9.9.9", data_dir)
+            install_runtime_bundle(evil_tar, "1.0.99", data_dir)
