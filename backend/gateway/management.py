@@ -10,10 +10,12 @@ from typing import Any, Callable, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.gateway.models import ActiveEngine, GatewayBackend, GatewayConfig
+from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
+from backend.gateway.models import ActiveEngine, CkEngine, ContextSettings, GatewayBackend, GatewayConfig
 from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
 from micro_harness.local_only import is_loopback_host
+from micro_harness.secrets import mask_secret
 from backend.gateway.catalog import provider_catalog
 
 
@@ -26,6 +28,22 @@ class ClientCreate(BaseModel):
 class ClientUpdate(BaseModel):
     name: Optional[str] = None
     nda: Optional[bool] = None
+    ck_project: Optional[str] = None
+    ck_engine: Optional[CkEngine] = None
+    ck_specs: Optional[bool] = None
+
+
+class ContextUpdate(BaseModel):
+    normal_url: str = ""
+    confidential_url: str = ""
+    #: None or masked = keep the stored token; "" = delete it.
+    normal_token: Optional[str] = None
+    confidential_token: Optional[str] = None
+
+
+class ContextTest(BaseModel):
+    engine: CkEngine = "normal"
+    project: str
 
 
 def create_gateway_router(
@@ -71,6 +89,49 @@ def create_gateway_router(
     async def recent() -> list[dict[str, Any]]:
         return list(server.app.state.recent)
 
+    # ── Context Kernel engines ───────────────────────────────────────────
+    def context_view() -> dict[str, Any]:
+        s = store.get_context_settings()
+        return {
+            "normal_url": s.normal_url,
+            "confidential_url": s.confidential_url,
+            "normal_token": mask_secret(store.context_token("normal")),
+            "confidential_token": mask_secret(store.context_token("confidencial")),
+            "client_name": CLIENT_NAME,
+        }
+
+    @router.get("/context")
+    async def get_context_settings() -> dict[str, Any]:
+        return context_view()
+
+    @router.put("/context")
+    async def put_context_settings(body: ContextUpdate) -> dict[str, Any]:
+        try:
+            settings = ContextSettings(normal_url=body.normal_url, confidential_url=body.confidential_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        store.set_context_settings(settings, {"normal": body.normal_token, "confidencial": body.confidential_token})
+        return context_view()
+
+    @router.post("/context/test")
+    async def test_context(body: ContextTest) -> dict[str, Any]:
+        """Ask the engine for a project's specs and a tiny package: is it reachable and does it know the project?"""
+        ck = server.app.state.ck_client(body.engine)
+        if ck is None:
+            raise HTTPException(409, "Ese motor de contexto no está configurado.")
+        try:
+            reqs = await ck.call_tool("read_requirements", {"project": body.project})
+            pkg = await ck.call_tool("get_context", {"query": "resumen del proyecto", "token_budget": 400, "projects": [body.project]})
+        except ContextEngineError as exc:
+            return {"ok": False, "confidential": exc.confidential, "error": str(exc)}
+        return {
+            "ok": True,
+            "requirements_status": reqs.get("status"),
+            "requirements": reqs.get("count", 0),
+            "notes": len(pkg.get("items") or []),
+            "confidential_notice": pkg.get("confidencial"),
+        }
+
     # ── catalog ──────────────────────────────────────────────────────────
     @router.get("/catalog")
     async def catalog() -> list[dict[str, Any]]:
@@ -110,7 +171,12 @@ def create_gateway_router(
 
     @router.patch("/clients/{client_id}")
     async def update_client(client_id: str, body: ClientUpdate) -> dict[str, Any]:
-        client = store.update_client(client_id, name=body.name, nda=body.nda)
+        try:
+            client = store.update_client(
+                client_id, name=body.name, nda=body.nda, ck_project=body.ck_project, ck_engine=body.ck_engine, ck_specs=body.ck_specs
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if client is None:
             raise HTTPException(404, "Cliente no encontrado.")
         return client.model_dump(exclude={"key_hash"})

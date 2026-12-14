@@ -126,7 +126,11 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         info = agent_endpoint_provider()
         if not info.ready or not info.base_url:
             return None
-        return ActiveEngine(base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine)
+        st = proc_mgr.get_state()
+        window = st.config.max_context if st.config else None
+        return ActiveEngine(
+            base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine, context_window=window
+        )
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
     gateway_server = GatewayServer(

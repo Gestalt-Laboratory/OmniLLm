@@ -21,7 +21,10 @@ import {
   GatewayCatalogEntry,
   GatewayClient,
   GatewayClientCreated,
+  GatewayCkEngine,
   GatewayConfig,
+  GatewayContextSettings,
+  GatewayContextTest,
   GatewayRecentEntry,
   GatewayStatus,
   FSBrowseResponse,
@@ -220,7 +223,19 @@ export const api = {
   getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
   createGatewayClient: (body: { id: string; name: string; nda: boolean }) =>
     request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),
-  updateGatewayClient: (id: string, body: { name?: string; nda?: boolean }) =>
+  getGatewayContext: () => request<GatewayContextSettings>('/api/gateway/context'),
+  saveGatewayContext: (body: {
+    normal_url: string
+    confidential_url: string
+    normal_token?: string
+    confidential_token?: string
+  }) => request<GatewayContextSettings>('/api/gateway/context', { method: 'PUT', body: JSON.stringify(body) }),
+  testGatewayContext: (engine: GatewayCkEngine, project: string) =>
+    request<GatewayContextTest>('/api/gateway/context/test', { method: 'POST', body: JSON.stringify({ engine, project }) }),
+  updateGatewayClient: (
+    id: string,
+    body: { name?: string; nda?: boolean; ck_project?: string; ck_engine?: GatewayCkEngine; ck_specs?: boolean },
+  ) =>
     request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteGatewayClient: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),

@@ -58,6 +58,7 @@ def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: s
         privacy="privado",
         upstream_model=upstream or engine.model,
         public_model=public_model,
+        context_window=engine.context_window,
     )
 
 
@@ -72,6 +73,7 @@ def _backend_target(backend: GatewayBackend, upstream: str, public_model: str) -
         privacy=backend.privacy,
         upstream_model=upstream,
         public_model=public_model,
+        context_window=backend.context_window,
     )
 
 

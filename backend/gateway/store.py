@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from backend.gateway.models import GatewayBackend, GatewayClient, GatewayConfig, GatewayState
+from backend.gateway.models import CkEngine, ContextSettings, GatewayBackend, GatewayClient, GatewayConfig, GatewayState
 from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
 
 KEY_PREFIX = "omk_"
@@ -64,6 +64,31 @@ class GatewayStore:
             self._state.config = config.model_copy()
             self._save()
             return self.get_config()
+
+    # ── Context Kernel engines ───────────────────────────────────────────
+    _CK_TOKEN_KEYS = {"normal": "gateway_ck_normal", "confidencial": "gateway_ck_confidencial"}
+
+    def get_context_settings(self) -> ContextSettings:
+        with self._lock:
+            return self._state.context.model_copy()
+
+    def context_token(self, engine: str) -> str:
+        return self._secrets.get_secret(self._CK_TOKEN_KEYS[engine])
+
+    def set_context_settings(self, settings: ContextSettings, tokens: dict[str, Optional[str]]) -> ContextSettings:
+        """Save the engine URLs; a token given as None or masked keeps the stored one, "" deletes it."""
+        with self._lock:
+            self._state.context = settings.model_copy()
+            for engine, key in self._CK_TOKEN_KEYS.items():
+                token = tokens.get(engine)
+                if token is None or (token and is_masked_or_empty(token)):
+                    continue
+                if token:
+                    self._secrets.set_secret(key, token)
+                else:
+                    self._secrets.delete_secret(key)
+            self._save()
+            return self.get_context_settings()
 
     # ── backends ─────────────────────────────────────────────────────────
     def list_backends(self, *, mask: bool = False) -> list[GatewayBackend]:
@@ -136,16 +161,42 @@ class GatewayStore:
             nda = existing.nda if existing else nda_default
             if existing:
                 self._state.clients = [c for c in self._state.clients if c.id != client_id]
-            return self.create_client(client_id, name or (existing.name if existing else ""), nda)
+            client, key = self.create_client(client_id, name or (existing.name if existing else ""), nda)
+            if existing and (existing.ck_project or existing.ck_engine != "normal" or not existing.ck_specs):
+                # Keep its Context Kernel project across key rotations.
+                client = self.update_client(
+                    client_id, ck_project=existing.ck_project, ck_engine=existing.ck_engine, ck_specs=existing.ck_specs
+                ) or client
+            return client, key
 
-    def update_client(self, client_id: str, *, name: Optional[str] = None, nda: Optional[bool] = None) -> Optional[GatewayClient]:
+    def update_client(
+        self,
+        client_id: str,
+        *,
+        name: Optional[str] = None,
+        nda: Optional[bool] = None,
+        ck_project: Optional[str] = None,
+        ck_engine: Optional[CkEngine] = None,
+        ck_specs: Optional[bool] = None,
+    ) -> Optional[GatewayClient]:
+        """Update a client. An NDA project (confidential engine) needs an ``nda`` client: ValueError."""
         with self._lock:
             for c in self._state.clients:
                 if c.id == client_id:
+                    updated = c.model_copy()
                     if name is not None:
-                        c.name = name
+                        updated.name = name
                     if nda is not None:
-                        c.nda = nda
+                        updated.nda = nda
+                    if ck_project is not None:
+                        updated.ck_project = ck_project.strip()
+                    if ck_engine is not None:
+                        updated.ck_engine = ck_engine
+                    if ck_specs is not None:
+                        updated.ck_specs = ck_specs
+                    if updated.ck_engine == "confidencial" and not updated.nda:
+                        raise ValueError("Un proyecto confidencial (NDA) solo puede asociarse a un cliente marcado NDA.")
+                    c.__dict__.update(updated.__dict__)
                     self._save()
                     return c.model_copy()
         return None

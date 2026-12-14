@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Copy, KeyRound, Lock, Network, Plus, RefreshCw, Save, Server, ShieldCheck, Trash2 } from 'lucide-react'
+import { BookOpen, Copy, KeyRound, Lock, Network, Plus, RefreshCw, Save, Server, ShieldCheck, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import {
   GatewayApiFormat,
+  GatewayCkEngine,
+  GatewayContextSettings,
+  GatewayContextTest,
   GatewayBackend,
   GatewayCatalogEntry,
   GatewayClient,
@@ -41,6 +44,202 @@ function PrivacyPill({ privacy }: { privacy: GatewayPrivacy | '' }) {
     <span className="pill warn" style={{ fontSize: 11.5 }}>
       Público
     </span>
+  )
+}
+
+/** The Context Kernel project a client gets its context from (edited in place). */
+function ClientContextCell({
+  client,
+  busy,
+  onSave,
+}: {
+  client: GatewayClient
+  busy: boolean
+  onSave: (body: { ck_project: string; ck_engine: GatewayCkEngine; ck_specs: boolean }) => void
+}) {
+  const [project, setProject] = useState(client.ck_project)
+  const [engine, setEngine] = useState<GatewayCkEngine>(client.ck_engine)
+  const [specs, setSpecs] = useState(client.ck_specs)
+  useEffect(() => {
+    setProject(client.ck_project)
+    setEngine(client.ck_engine)
+    setSpecs(client.ck_specs)
+  }, [client.ck_project, client.ck_engine, client.ck_specs])
+  const dirty = project !== client.ck_project || engine !== client.ck_engine || specs !== client.ck_specs
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+      <input
+        className="input mono"
+        style={{ width: 130, padding: '4px 8px', fontSize: 12 }}
+        placeholder="sin proyecto"
+        value={project}
+        onChange={(e) => setProject(e.target.value)}
+        title="Id del proyecto en el registro de Context Kernel"
+      />
+      <select
+        className="input"
+        style={{ width: 'auto', padding: '4px 6px', fontSize: 12 }}
+        value={engine}
+        onChange={(e) => setEngine(e.target.value as GatewayCkEngine)}
+        title="Motor: normal, o confidencial para un proyecto NDA (solo clientes NDA)"
+      >
+        <option value="normal">normal</option>
+        <option value="confidencial">NDA</option>
+      </select>
+      <label style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 12 }} title="Añadir requisitos y perfil técnico">
+        <input type="checkbox" checked={specs} onChange={(e) => setSpecs(e.target.checked)} /> specs
+      </label>
+      {dirty && (
+        <button
+          className="btn btn-sm"
+          type="button"
+          disabled={busy}
+          onClick={() => onSave({ ck_project: project.trim(), ck_engine: engine, ck_specs: specs })}
+        >
+          <Save size={12} />
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** Where the Context Kernel engines listen. */
+function ContextCard({ onError }: { onError: (msg: string) => void }) {
+  const [settings, setSettings] = useState<GatewayContextSettings | null>(null)
+  const [draft, setDraft] = useState({ normal_url: '', confidential_url: '', normal_token: '', confidential_token: '' })
+  const [testProject, setTestProject] = useState('')
+  const [testEngine, setTestEngine] = useState<GatewayCkEngine>('normal')
+  const [testResult, setTestResult] = useState<GatewayContextTest | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      const s = await api.getGatewayContext()
+      setSettings(s)
+      setDraft({
+        normal_url: s.normal_url,
+        confidential_url: s.confidential_url,
+        normal_token: s.normal_token,
+        confidential_token: s.confidential_token,
+      })
+    } catch (e) {
+      onError(errText(e))
+    }
+  }, [onError])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  const save = async () => {
+    setSaving(true)
+    try {
+      await api.saveGatewayContext(draft)
+      await load()
+    } catch (e) {
+      onError(errText(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const test = async () => {
+    setTestResult(null)
+    try {
+      setTestResult(await api.testGatewayContext(testEngine, testProject.trim()))
+    } catch (e) {
+      onError(errText(e))
+    }
+  }
+
+  return (
+    <div className="card">
+      <div className="card-header">
+        <div>
+          <h3 className="card-title">
+            <BookOpen size={16} color="var(--cyan)" />
+            Contexto del proyecto (Context Kernel)
+          </h3>
+          <p className="section-subtitle">
+            Para los clientes con un proyecto asignado, el router añade al mensaje del usuario, una vez por turno, el
+            contexto del proyecto (con los avisos de cada nota) y, si se pide, sus requisitos y su perfil técnico. Nunca
+            toca el mensaje de sistema. Arranca el motor con{' '}
+            <span className="mono">context-kernel --project multi --transport streamable-http --read-only</span> y{' '}
+            <span className="mono">CK_HTTP_TOKEN</span>. Los proyectos NDA van a un segundo motor confidencial (
+            <span className="mono">CK_CONFIDENTIAL=1</span>,{' '}
+            <span className="mono">CK_CONFIDENTIAL_CLIENTS={settings?.client_name || 'omnillm-router'}</span>) y
+            solo a clientes NDA con backends privados.
+          </p>
+        </div>
+      </div>
+      <div className="two-col">
+        <div className="field">
+          <label>Motor normal (URL MCP)</label>
+          <input
+            className="input mono"
+            placeholder="http://127.0.0.1:8766/mcp"
+            value={draft.normal_url}
+            onChange={(e) => setDraft((d) => ({ ...d, normal_url: e.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label>Token del motor normal (CK_HTTP_TOKEN)</label>
+          <input
+            className="input mono"
+            type="password"
+            autoComplete="off"
+            value={draft.normal_token}
+            onChange={(e) => setDraft((d) => ({ ...d, normal_token: e.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label>Motor confidencial para proyectos NDA (URL MCP, opcional)</label>
+          <input
+            className="input mono"
+            placeholder="http://127.0.0.1:8767/mcp"
+            value={draft.confidential_url}
+            onChange={(e) => setDraft((d) => ({ ...d, confidential_url: e.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label>Token del motor confidencial</label>
+          <input
+            className="input mono"
+            type="password"
+            autoComplete="off"
+            value={draft.confidential_token}
+            onChange={(e) => setDraft((d) => ({ ...d, confidential_token: e.target.value }))}
+          />
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 10 }}>
+        <button className="btn btn-primary" type="button" disabled={saving} onClick={save}>
+          <Save size={14} /> Guardar motores
+        </button>
+        <div className="field" style={{ minWidth: 160 }}>
+          <label>Probar con el proyecto</label>
+          <input className="input mono" placeholder="demo-pagos" value={testProject} onChange={(e) => setTestProject(e.target.value)} />
+        </div>
+        <select className="input" style={{ width: 'auto' }} value={testEngine} onChange={(e) => setTestEngine(e.target.value as GatewayCkEngine)}>
+          <option value="normal">motor normal</option>
+          <option value="confidencial">motor confidencial</option>
+        </select>
+        <button className="btn" type="button" disabled={!testProject.trim()} onClick={test}>
+          Probar
+        </button>
+        {testResult &&
+          (testResult.ok ? (
+            <span className="pill ok" style={{ fontSize: 12 }}>
+              Conectado · {testResult.notes} notas · requisitos: {testResult.requirements_status} ({testResult.requirements})
+              {testResult.confidential_notice ? ` · ${testResult.confidential_notice}` : ''}
+            </span>
+          ) : (
+            <span className={`pill ${testResult.confidential ? 'warn' : 'err'}`} style={{ fontSize: 12 }}>
+              {testResult.error}
+            </span>
+          ))}
+      </div>
+    </div>
   )
 }
 
@@ -482,6 +681,8 @@ export const RouterPage: React.FC = () => {
         </div>
       </div>
 
+      <ContextCard onError={setError} />
+
       {/* ── Clientes ───────────────────────────────────────────────── */}
       <div className="card">
         <div className="card-header">
@@ -531,13 +732,14 @@ export const RouterPage: React.FC = () => {
                 <th>Nombre</th>
                 <th>Clave</th>
                 <th>NDA</th>
+                <th>Proyecto (contexto)</th>
                 <th style={{ textAlign: 'right' }}>Acción</th>
               </tr>
             </thead>
             <tbody>
               {clients.length === 0 && (
                 <tr>
-                  <td colSpan={5} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={6} style={{ color: 'var(--text-muted)' }}>
                     Ningún cliente todavía: sin clave, el router rechaza todas las peticiones.
                   </td>
                 </tr>
@@ -557,6 +759,9 @@ export const RouterPage: React.FC = () => {
                       />
                       {c.nda && <ShieldCheck size={14} color="#6ee7b7" />}
                     </label>
+                  </td>
+                  <td>
+                    <ClientContextCell client={c} busy={busy} onSave={(b) => run(() => api.updateGatewayClient(c.id, b))} />
                   </td>
                   <td style={{ textAlign: 'right' }}>
                     <button
@@ -628,6 +833,7 @@ export const RouterPage: React.FC = () => {
                 <th>Modelo pedido</th>
                 <th>Backend</th>
                 <th>API</th>
+                <th>Contexto</th>
                 <th>NDA</th>
                 <th>Estado</th>
                 <th style={{ textAlign: 'right' }}>ms</th>
@@ -636,7 +842,7 @@ export const RouterPage: React.FC = () => {
             <tbody>
               {recent.length === 0 && (
                 <tr>
-                  <td colSpan={8} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={9} style={{ color: 'var(--text-muted)' }}>
                     Sin peticiones todavía.
                   </td>
                 </tr>
@@ -651,6 +857,7 @@ export const RouterPage: React.FC = () => {
                     {r.backend && <PrivacyPill privacy={r.privacy} />}
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>{r.api || '—'}</td>
+                  <td style={{ fontSize: 12 }}>{r.context || '—'}</td>
                   <td>{r.confidential ? <ShieldCheck size={14} color="#6ee7b7" /> : '—'}</td>
                   <td>
                     <span className={`pill ${r.status < 400 ? 'ok' : 'err'}`} style={{ fontSize: 11.5 }}>

@@ -383,12 +383,37 @@ export interface GatewayCatalogEntry {
   models: GatewayCatalogModel[]
 }
 
+export type GatewayCkEngine = 'normal' | 'confidencial'
+
 export interface GatewayClient {
   id: string
   name: string
   nda: boolean
   key_hint: string
   created_at: number
+  /** Context Kernel project whose context and specs the router adds to each user turn. */
+  ck_project: string
+  ck_engine: GatewayCkEngine
+  ck_specs: boolean
+}
+
+export interface GatewayContextSettings {
+  normal_url: string
+  confidential_url: string
+  /** Masked; send it back unchanged to keep it, empty to delete it. */
+  normal_token: string
+  confidential_token: string
+  client_name: string
+}
+
+export interface GatewayContextTest {
+  ok: boolean
+  error?: string
+  confidential?: boolean
+  requirements_status?: string
+  requirements?: number
+  notes?: number
+  confidential_notice?: string | null
 }
 
 export interface GatewayClientCreated extends GatewayClient {
@@ -407,6 +432,8 @@ export interface GatewayRecentEntry {
   ms: number
   /** Client API, or `cliente→backend` when the router translated it. */
   api?: string
+  /** Context Kernel stage: ok/cache with notes, error, rechazado… */
+  context?: string
 }
 
 export interface StrataPreset {

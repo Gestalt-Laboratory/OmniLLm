@@ -18,6 +18,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from backend.gateway.ck_client import ContextKernelClient
+from backend.gateway.context_stage import ContextStage, StageRefusal
 from backend.gateway.models import LOCAL_BACKEND_ID, ActiveEngine, ApiFormat, GatewayClient, RouteError, RouteTarget
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
@@ -181,6 +183,7 @@ def create_gateway_app(
     transport: Optional[httpx.AsyncBaseTransport] = None,
     on_local_progress: Optional[ProgressFn] = None,
     on_local_complete: Optional[CompleteFn] = None,
+    context_stage: Optional[ContextStage] = None,
 ) -> FastAPI:
     """Build the gateway app.
 
@@ -191,6 +194,24 @@ def create_gateway_app(
     app.add_middleware(GatewayGuardMiddleware, allowed_hosts=lambda: [store.get_config().host])
     recent: Deque[dict[str, Any]] = deque(maxlen=200)
     app.state.recent = recent
+
+    # One MCP client (and session) per configured engine, rebuilt when its URL or token changes.
+    ck_clients: dict[str, tuple[tuple[str, str], ContextKernelClient]] = {}
+
+    def ck_client(engine: str) -> Optional[ContextKernelClient]:
+        settings = store.get_context_settings()
+        url = settings.confidential_url if engine == "confidencial" else settings.normal_url
+        if not url:
+            return None
+        ident = (url, store.context_token(engine))
+        cached = ck_clients.get(engine)
+        if cached is None or cached[0] != ident:
+            ck_clients[engine] = (ident, ContextKernelClient(url, ident[1], transport=transport))
+        return ck_clients[engine][1]
+
+    stage = context_stage or ContextStage(ck_client)
+    app.state.context_stage = stage
+    app.state.ck_client = ck_client
 
     def fail(fmt: ApiFormat, status: int, code: str, message: str) -> JSONResponse:
         return anthropic_error(status, message) if fmt == "anthropic" else openai_error(status, code, message)
@@ -209,6 +230,7 @@ def create_gateway_app(
         status: int,
         t0: float,
         inbound: ApiFormat = "openai",
+        context: str = "",
     ) -> None:
         # Metadata only: prompts and answers are never logged.
         entry = {
@@ -221,6 +243,7 @@ def create_gateway_app(
             "status": status,
             "ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "api": inbound if not target or target.api_format == inbound else f"{inbound}→{target.api_format}",
+            "context": context,
         }
         recent.append(entry)
         logger.info("gateway %s", json.dumps(entry, ensure_ascii=False))
@@ -283,6 +306,19 @@ def create_gateway_app(
             record(client, None, model, confidential, exc.status, t0, inbound)
             return fail(inbound, exc.status, exc.code, exc.message)
 
+        # Context Kernel: the project's context and specs on the user's turn (contract v0.1).
+        ctx_note = ""
+        if client.ck_project and path in ("chat/completions", "messages"):
+            try:
+                staged = await stage.apply(body, inbound, client, target)
+            except StageRefusal as exc:
+                record(client, target, model, confidential, 403, t0, inbound, context="rechazado")
+                return fail(inbound, 403, "confidential_violation", str(exc))
+            body = staged.body
+            ctx_note = staged.status + (f" · {staged.notes} notas" if staged.status in ("ok", "cache") else "")
+            if staged.detail:
+                logger.warning("gateway context: %s", staged.detail)
+
         outbound: ApiFormat = target.api_format
         stream = bool(body.get("stream"))
         headers = {"Content-Type": "application/json", "Accept": request.headers.get("accept", "application/json")}
@@ -292,7 +328,7 @@ def create_gateway_app(
         tool_name_map: Optional[dict[str, str]] = None
         if outbound == "anthropic":
             if inbound == "openai" and path != "chat/completions":
-                record(client, target, model, confidential, 400, t0, inbound)
+                record(client, target, model, confidential, 400, t0, inbound, ctx_note)
                 return fail(inbound, 400, "unsupported_endpoint", f"El backend '{target.backend_name}' (Anthropic) no ofrece /v1/{path}.")
             url = anthropic_messages_url(target.base_url)
             if target.api_key:
@@ -328,7 +364,7 @@ def create_gateway_app(
                         options={"drop_server_web_search": True},
                     )
                 except ToolHistoryError as exc:
-                    record(client, target, model, confidential, 400, t0, inbound)
+                    record(client, target, model, confidential, 400, t0, inbound, ctx_note)
                     return fail(inbound, 400, "invalid_request", str(exc))
                 if stream:
                     upstream_body["stream_options"] = {"include_usage": True}
@@ -341,10 +377,12 @@ def create_gateway_app(
             upstream = await http.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
             await http.aclose()
-            record(client, target, model, confidential, 502, t0, inbound)
+            record(client, target, model, confidential, 502, t0, inbound, ctx_note)
             return fail(inbound, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(exc).__name__}.")
 
         resp_headers = {"X-OmniLLm-Backend": target.backend_id, "X-OmniLLm-Privacy": target.privacy}
+        if ctx_note:
+            resp_headers["X-OmniLLm-Contexto"] = ctx_note.replace("·", "-")
         translated = inbound != outbound
         ok = upstream.status_code < 400
         streaming = stream and ok
@@ -400,7 +438,7 @@ def create_gateway_app(
                 if meter is not None:
                     meter.finish()
                 # Recorded at the end, so `ms` is the whole answer and not just the headers.
-                record(client, target, model, confidential, upstream.status_code, t0, inbound)
+                record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note)
 
             media_type = "text/event-stream" if translated else upstream.headers.get("content-type", "text/event-stream")
             return StreamingResponse(
@@ -416,7 +454,7 @@ def create_gateway_app(
         finally:
             await upstream.aclose()
             await http.aclose()
-        record(client, target, model, confidential, upstream.status_code, t0, inbound)
+        record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note)
         if meter is not None:
             meter.json_answer(content)
             meter.finish()
