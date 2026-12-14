@@ -17,6 +17,12 @@ import {
   EnginePreviewResponse,
   EngineStatus,
   ExternalClientId,
+  GatewayBackend,
+  GatewayClient,
+  GatewayClientCreated,
+  GatewayConfig,
+  GatewayRecentEntry,
+  GatewayStatus,
   FSBrowseResponse,
   HFQuantOption,
   HFSearchResult,
@@ -42,7 +48,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`
     try {
       const data = await res.json()
-      msg = data.detail || data.error || msg
+      const detail = data.detail || data.error || msg
+      // FastAPI validation errors come as a list of {msg, loc}.
+      msg = Array.isArray(detail)
+        ? detail.map((d: { msg?: string }) => (d && d.msg) || String(d)).join(' · ')
+        : typeof detail === 'string'
+          ? detail
+          : JSON.stringify(detail)
     } catch {
       /* ignore */
     }
@@ -193,6 +205,24 @@ export const api = {
     }),
 
   getClientsStatus: () => request<ClientsStatus>('/api/clients/status'),
+
+  // Model router (gateway)
+  getGatewayStatus: () => request<GatewayStatus>('/api/gateway/status'),
+  setGatewayConfig: (cfg: GatewayConfig) =>
+    request<GatewayStatus>('/api/gateway/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  getGatewayBackends: () => request<GatewayBackend[]>('/api/gateway/backends'),
+  saveGatewayBackend: (b: GatewayBackend) =>
+    request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
+  deleteGatewayBackend: (id: string) =>
+    request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
+  createGatewayClient: (body: { id: string; name: string; nda: boolean }) =>
+    request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),
+  updateGatewayClient: (id: string, body: { name?: string; nda?: boolean }) =>
+    request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteGatewayClient: (id: string) =>
+    request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayRecent: () => request<GatewayRecentEntry[]>('/api/gateway/recent'),
   configureClient: (client: ExternalClientId) =>
     request<ClientConfigResult>(`/api/clients/configure/${client}`, { method: 'POST' }),
 

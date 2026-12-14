@@ -1,0 +1,151 @@
+"""Data models of the OmniLLm model router (gateway).
+
+The gateway is an OpenAI-compatible endpoint on its own port that agents
+(OpenCode, DeepSeek Harness, Claude Code through a compatible client, scripts...)
+use instead of the URL of a particular engine. Each request is routed to a
+*backend*: the engine OmniLLm is running on this machine, or an external
+OpenAI-compatible API.
+
+Every backend is either ``privado`` (a server under your control: this machine,
+your LAN, your company) or ``publico`` (a third-party API). Confidential (NDA)
+requests are only ever routed to ``privado`` backends: there is no fallback.
+"""
+from __future__ import annotations
+
+import re
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+Privacy = Literal["privado", "publico"]
+
+#: Id of the built-in backend that points at the engine OmniLLm is running.
+LOCAL_BACKEND_ID = "local"
+#: Model names that mean "whatever the local engine is serving".
+ACTIVE_MODEL_ALIASES = frozenset({"", "omnillm", "default", "activo", "active"})
+
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+
+def validate_id(value: str) -> str:
+    clean = (value or "").strip().lower()
+    if not _ID_RE.match(clean):
+        raise ValueError("El id solo admite minúsculas, dígitos, '-' y '_' (máx. 40) y no puede empezar por '-' o '_'.")
+    return clean
+
+
+class GatewayBackend(BaseModel):
+    """An external OpenAI-compatible API the gateway can route to.
+
+    ``api_key`` never leaves the server unmasked; it lives in the secret store.
+    """
+
+    id: str
+    name: str = ""
+    base_url: str
+    privacy: Privacy = "publico"
+    api_key: str = ""
+    #: Model ids this backend serves, as clients name them without prefix.
+    models: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        clean = validate_id(v)
+        if clean == LOCAL_BACKEND_ID:
+            raise ValueError(f"'{LOCAL_BACKEND_ID}' está reservado para el motor local de OmniLLm.")
+        return clean
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        clean = (v or "").strip().rstrip("/")
+        if not (clean.startswith("http://") or clean.startswith("https://")):
+            raise ValueError("base_url debe empezar por http:// o https://")
+        if clean.endswith("/v1"):
+            clean = clean[: -len("/v1")]
+        return clean
+
+    @field_validator("models")
+    @classmethod
+    def _check_models(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(m.strip() for m in v if m and m.strip()))
+
+
+class GatewayClient(BaseModel):
+    """An agent or user allowed to call the gateway.
+
+    Only the SHA-256 of its key is stored; the key is shown once, when created.
+    A client marked ``nda`` can only reach ``privado`` backends, whatever it asks.
+    """
+
+    id: str
+    name: str = ""
+    nda: bool = False
+    key_hash: str = ""
+    key_hint: str = ""
+    created_at: float = 0.0
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        return validate_id(v)
+
+
+class GatewayConfig(BaseModel):
+    """Listening settings of the gateway."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = Field(default=7870, ge=1, le=65535)
+
+
+class GatewayState(BaseModel):
+    """Everything the gateway persists (``gateway.json``), secrets excluded."""
+
+    config: GatewayConfig = Field(default_factory=GatewayConfig)
+    backends: list[GatewayBackend] = Field(default_factory=list)
+    clients: list[GatewayClient] = Field(default_factory=list)
+
+
+class ActiveEngine(BaseModel):
+    """The engine OmniLLm is running, as the gateway sees it."""
+
+    base_url: str
+    model: str
+    api_key: str = ""
+    engine: str = ""
+
+
+class RouteTarget(BaseModel):
+    """Where one request goes."""
+
+    backend_id: str
+    backend_name: str
+    base_url: str
+    api_key: str = ""
+    privacy: Privacy
+    upstream_model: str
+    public_model: str
+
+
+class RouteError(Exception):
+    """A request that cannot be routed; carries the HTTP status and OpenAI error code."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+class ModelEntry(BaseModel):
+    """One line of ``GET /v1/models``."""
+
+    id: str
+    backend_id: str
+    privacy: Privacy
+    upstream_model: str
+    owned_by: str = "omnillm"
+    alias_of: Optional[str] = None

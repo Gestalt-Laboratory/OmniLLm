@@ -319,6 +319,61 @@ export interface ClientConfigResult {
   base_url: string
   provider: string
   preview: string
+  /** `router`: through the OmniLLm router (own key, `omnillm` model); `motor`: straight to the engine. */
+  via?: 'router' | 'motor'
+}
+
+// ── Model router (gateway) ────────────────────────────────────────────────
+export type GatewayPrivacy = 'privado' | 'publico'
+
+export interface GatewayConfig {
+  enabled: boolean
+  host: string
+  port: number
+}
+
+export interface GatewayStatus {
+  config: GatewayConfig
+  running: boolean
+  url: string
+  error: string
+  local_engine: { running: boolean; model: string }
+  backends: number
+  clients: number
+}
+
+export interface GatewayBackend {
+  id: string
+  name: string
+  base_url: string
+  privacy: GatewayPrivacy
+  api_key: string
+  models: string[]
+  enabled: boolean
+}
+
+export interface GatewayClient {
+  id: string
+  name: string
+  nda: boolean
+  key_hint: string
+  created_at: number
+}
+
+export interface GatewayClientCreated extends GatewayClient {
+  key: string
+  note: string
+}
+
+export interface GatewayRecentEntry {
+  ts: number
+  client: string
+  model: string
+  backend: string
+  privacy: GatewayPrivacy | ''
+  confidential: boolean
+  status: number
+  ms: number
 }
 
 export interface StrataPreset {
