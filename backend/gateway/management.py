@@ -14,6 +14,7 @@ from backend.gateway.models import ActiveEngine, GatewayBackend, GatewayConfig
 from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
 from micro_harness.local_only import is_loopback_host
+from backend.gateway.catalog import provider_catalog
 
 
 class ClientCreate(BaseModel):
@@ -69,6 +70,12 @@ def create_gateway_router(
     @router.get("/recent")
     async def recent() -> list[dict[str, Any]]:
         return list(server.app.state.recent)
+
+    # ── catalog ──────────────────────────────────────────────────────────
+    @router.get("/catalog")
+    async def catalog() -> list[dict[str, Any]]:
+        """Backend templates: OmniRoute's provider registry plus local servers."""
+        return provider_catalog()
 
     # ── backends ─────────────────────────────────────────────────────────
     @router.get("/backends")

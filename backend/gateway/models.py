@@ -18,6 +18,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 Privacy = Literal["privado", "publico"]
+#: Wire protocol of a backend (and of a client request).
+ApiFormat = Literal["openai", "anthropic"]
 
 #: Id of the built-in backend that points at the engine OmniLLm is running.
 LOCAL_BACKEND_ID = "local"
@@ -35,18 +37,29 @@ def validate_id(value: str) -> str:
 
 
 class GatewayBackend(BaseModel):
-    """An external OpenAI-compatible API the gateway can route to.
+    """An external API the gateway can route to, OpenAI-compatible or Anthropic Messages.
 
+    ``base_url`` is the API base exactly as its provider documents it: for
+    OpenAI-compatible APIs the prefix ``/chat/completions`` hangs from
+    (``https://api.openai.com/v1``, ``https://api.deepseek.com``,
+    ``https://generativelanguage.googleapis.com/v1beta/openai``…), for Anthropic
+    the host (``https://api.anthropic.com``). It is never rewritten: providers
+    differ on whether ``/v1`` is part of it.
     ``api_key`` never leaves the server unmasked; it lives in the secret store.
     """
 
     id: str
     name: str = ""
     base_url: str
+    api_format: ApiFormat = "openai"
     privacy: Privacy = "publico"
     api_key: str = ""
     #: Model ids this backend serves, as clients name them without prefix.
     models: list[str] = Field(default_factory=list)
+    #: Fixed headers the provider wants (e.g. OpenRouter's X-Title). Never auth.
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    #: Catalog entry it was created from (``openai``, ``anthropic``, ``openrouter``…), informative.
+    provider: str = ""
     enabled: bool = True
 
     @field_validator("id")
@@ -63,9 +76,14 @@ class GatewayBackend(BaseModel):
         clean = (v or "").strip().rstrip("/")
         if not (clean.startswith("http://") or clean.startswith("https://")):
             raise ValueError("base_url debe empezar por http:// o https://")
-        if clean.endswith("/v1"):
-            clean = clean[: -len("/v1")]
         return clean
+
+    @field_validator("extra_headers")
+    @classmethod
+    def _check_headers(cls, v: dict[str, str]) -> dict[str, str]:
+        banned = {"authorization", "x-api-key", "host", "content-length", "cookie"}
+        return {str(k): str(val) for k, val in v.items() if str(k).strip() and str(k).lower() not in banned}
+
 
     @field_validator("models")
     @classmethod
@@ -124,7 +142,9 @@ class RouteTarget(BaseModel):
     backend_id: str
     backend_name: str
     base_url: str
+    api_format: ApiFormat = "openai"
     api_key: str = ""
+    extra_headers: dict[str, str] = Field(default_factory=dict)
     privacy: Privacy
     upstream_model: str
     public_model: str

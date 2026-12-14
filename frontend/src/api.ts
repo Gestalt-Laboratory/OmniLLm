@@ -18,6 +18,7 @@ import {
   EngineStatus,
   ExternalClientId,
   GatewayBackend,
+  GatewayCatalogEntry,
   GatewayClient,
   GatewayClientCreated,
   GatewayConfig,
@@ -211,6 +212,7 @@ export const api = {
   setGatewayConfig: (cfg: GatewayConfig) =>
     request<GatewayStatus>('/api/gateway/config', { method: 'PUT', body: JSON.stringify(cfg) }),
   getGatewayBackends: () => request<GatewayBackend[]>('/api/gateway/backends'),
+  getGatewayCatalog: () => request<GatewayCatalogEntry[]>('/api/gateway/catalog'),
   saveGatewayBackend: (b: GatewayBackend) =>
     request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteGatewayBackend: (id: string) =>

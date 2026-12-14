@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { Copy, KeyRound, Lock, Network, Plus, RefreshCw, Save, Server, ShieldCheck, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import {
+  GatewayApiFormat,
   GatewayBackend,
+  GatewayCatalogEntry,
   GatewayClient,
   GatewayClientCreated,
   GatewayPrivacy,
@@ -14,11 +16,16 @@ const EMPTY_BACKEND: GatewayBackend = {
   id: '',
   name: '',
   base_url: '',
+  api_format: 'openai',
   privacy: 'publico',
   api_key: '',
   models: [],
+  extra_headers: {},
+  provider: '',
   enabled: true,
 }
+
+const FORMAT_LABEL: Record<GatewayApiFormat, string> = { openai: 'OpenAI', anthropic: 'Anthropic' }
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -41,6 +48,9 @@ export const RouterPage: React.FC = () => {
   const [status, setStatus] = useState<GatewayStatus | null>(null)
   const [port, setPort] = useState(7870)
   const [backends, setBackends] = useState<GatewayBackend[]>([])
+  const [catalog, setCatalog] = useState<GatewayCatalogEntry[]>([])
+  const [catalogQuery, setCatalogQuery] = useState('')
+  const [keyPlaceholder, setKeyPlaceholder] = useState('')
   const [clients, setClients] = useState<GatewayClient[]>([])
   const [recent, setRecent] = useState<GatewayRecentEntry[]>([])
   const [error, setError] = useState('')
@@ -73,7 +83,42 @@ export const RouterPage: React.FC = () => {
 
   useEffect(() => {
     refresh()
+    api.getGatewayCatalog().then(setCatalog).catch(() => {})
   }, [refresh])
+
+  const applyTemplate = (provider: string) => {
+    const tpl = catalog.find((c) => c.provider === provider)
+    if (!tpl) return
+    const used = new Set(backends.map((b) => b.id))
+    let id = tpl.provider.replace(/_/g, '-')
+    for (let n = 2; used.has(id); n++) id = `${tpl.provider.replace(/_/g, '-')}-${n}`
+    setDraft({
+      ...EMPTY_BACKEND,
+      id,
+      name: tpl.name,
+      base_url: tpl.base_url,
+      api_format: tpl.api_format,
+      privacy: tpl.privacy,
+      extra_headers: tpl.extra_headers,
+      provider: tpl.provider,
+    })
+    setDraftModels(tpl.models.map((m) => m.id).join(', '))
+    setKeyPlaceholder(tpl.requires_api_key ? 'Clave de API del proveedor' : '(opcional)')
+    setEditing(false)
+  }
+
+  const catalogMatches = (() => {
+    const q = catalogQuery.trim().toLowerCase()
+    const list = q
+      ? catalog.filter(
+          (c) =>
+            c.provider.toLowerCase().includes(q) ||
+            c.name.toLowerCase().includes(q) ||
+            c.models.some((m) => m.id.toLowerCase().includes(q)),
+        )
+      : catalog
+    return list
+  })()
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
@@ -129,8 +174,10 @@ export const RouterPage: React.FC = () => {
               Router de modelos
             </h3>
             <p className="section-subtitle">
-              Un único endpoint compatible con OpenAI para todos tus agentes (OpenCode, DeepSeek Harness, scripts…).
-              Encamina cada petición al motor local o a una API externa. Las peticiones confidenciales (NDA) solo van a
+              Un único endpoint para todos tus agentes: habla la API de OpenAI (
+              <span className="mono">/v1/chat/completions</span>) y la de Anthropic (
+              <span className="mono">/v1/messages</span>, la que usa Claude Code), y traduce entre ellas según el
+              backend. Encamina cada petición al motor local o a una API externa. Las peticiones confidenciales (NDA) solo van a
               backends privados: nunca se reenvían a uno público.
             </p>
           </div>
@@ -229,6 +276,7 @@ export const RouterPage: React.FC = () => {
               <tr>
                 <th>Id</th>
                 <th>URL</th>
+                <th>API</th>
                 <th>Privacidad</th>
                 <th>Modelos</th>
                 <th>Clave</th>
@@ -239,6 +287,7 @@ export const RouterPage: React.FC = () => {
               <tr>
                 <td className="mono">local</td>
                 <td className="mono">motor de OmniLLm</td>
+                <td>OpenAI</td>
                 <td>
                   <PrivacyPill privacy="privado" />
                 </td>
@@ -253,6 +302,7 @@ export const RouterPage: React.FC = () => {
                     {b.name ? <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{b.name}</div> : null}
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>{b.base_url}</td>
+                  <td>{FORMAT_LABEL[b.api_format]}</td>
                   <td>
                     <PrivacyPill privacy={b.privacy} />
                   </td>
@@ -279,6 +329,54 @@ export const RouterPage: React.FC = () => {
           </table>
         </div>
 
+        <div className="field" style={{ marginBottom: 10 }}>
+          <label>
+            Partir de un proveedor conocido ({catalog.length} en el catálogo: registro de OmniRoute y servidores
+            locales)
+          </label>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              className="input"
+              style={{ maxWidth: 260 }}
+              placeholder="Buscar proveedor o modelo…"
+              value={catalogQuery}
+              disabled={editing}
+              onChange={(e) => setCatalogQuery(e.target.value)}
+            />
+            <select
+              className="input"
+              style={{ flex: 1, minWidth: 260 }}
+              value=""
+              onChange={(e) => applyTemplate(e.target.value)}
+              disabled={editing}
+            >
+              <option value="">
+                — Elegir plantilla ({catalogMatches.length}
+                {catalogQuery ? ' coincidencias' : ''}) —
+              </option>
+              <optgroup label="Servidores locales (privados)">
+                {catalogMatches
+                  .filter((c) => c.category === 'local')
+                  .map((c) => (
+                    <option key={c.provider} value={c.provider}>
+                      {c.name}
+                    </option>
+                  ))}
+              </optgroup>
+              <optgroup label="En la nube (públicos)">
+                {catalogMatches
+                  .filter((c) => c.category === 'remote')
+                  .map((c) => (
+                    <option key={c.provider} value={c.provider}>
+                      {c.name} · {FORMAT_LABEL[c.api_format]}
+                      {c.models.length ? ` · ${c.models.length} modelos` : ''}
+                    </option>
+                  ))}
+              </optgroup>
+            </select>
+          </div>
+        </div>
+
         <div className="two-col">
           <div className="field">
             <label>Id (minúsculas, sin espacios)</label>
@@ -300,7 +398,7 @@ export const RouterPage: React.FC = () => {
             />
           </div>
           <div className="field">
-            <label>URL base (compatible con OpenAI)</label>
+            <label>URL base de la API</label>
             <input
               className="input mono"
               placeholder="https://openrouter.ai/api/v1"
@@ -314,6 +412,7 @@ export const RouterPage: React.FC = () => {
               className="input mono"
               type="password"
               autoComplete="off"
+              placeholder={keyPlaceholder}
               value={draft.api_key}
               onChange={(e) => setDraft((d) => ({ ...d, api_key: e.target.value }))}
             />
@@ -326,6 +425,17 @@ export const RouterPage: React.FC = () => {
               value={draftModels}
               onChange={(e) => setDraftModels(e.target.value)}
             />
+          </div>
+          <div className="field">
+            <label>Formato de la API</label>
+            <select
+              className="input"
+              value={draft.api_format}
+              onChange={(e) => setDraft((d) => ({ ...d, api_format: e.target.value as GatewayApiFormat }))}
+            >
+              <option value="openai">OpenAI (chat/completions) — la mayoría de proveedores y servidores locales</option>
+              <option value="anthropic">Anthropic (Messages API)</option>
+            </select>
           </div>
           <div className="field">
             <label>Privacidad</label>
@@ -517,6 +627,7 @@ export const RouterPage: React.FC = () => {
                 <th>Cliente</th>
                 <th>Modelo pedido</th>
                 <th>Backend</th>
+                <th>API</th>
                 <th>NDA</th>
                 <th>Estado</th>
                 <th style={{ textAlign: 'right' }}>ms</th>
@@ -525,7 +636,7 @@ export const RouterPage: React.FC = () => {
             <tbody>
               {recent.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={8} style={{ color: 'var(--text-muted)' }}>
                     Sin peticiones todavía.
                   </td>
                 </tr>
@@ -539,6 +650,7 @@ export const RouterPage: React.FC = () => {
                     <span className="mono" style={{ marginRight: 6 }}>{r.backend || '—'}</span>
                     {r.backend && <PrivacyPill privacy={r.privacy} />}
                   </td>
+                  <td className="mono" style={{ fontSize: 12 }}>{r.api || '—'}</td>
                   <td>{r.confidential ? <ShieldCheck size={14} color="#6ee7b7" /> : '—'}</td>
                   <td>
                     <span className={`pill ${r.status < 400 ? 'ok' : 'err'}`} style={{ fontSize: 11.5 }}>

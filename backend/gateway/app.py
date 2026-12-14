@@ -18,9 +18,18 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from backend.gateway.models import LOCAL_BACKEND_ID, ActiveEngine, GatewayClient, RouteError, RouteTarget
+from backend.gateway.models import LOCAL_BACKEND_ID, ActiveEngine, ApiFormat, GatewayClient, RouteError, RouteTarget
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
+from backend.gateway.omniroute.claude_to_openai import ToolHistoryError, claude_to_openai_request
+from backend.gateway.omniroute.claude_to_openai_response import ClaudeToOpenAIStream, claude_to_openai_response
+from backend.gateway.omniroute.openai_to_claude import openai_to_claude_request
+from backend.gateway.omniroute.openai_to_claude_response import (
+    MalformedToolCallArgumentsError,
+    OpenAIToClaudeStream,
+    openai_to_claude_response,
+)
+from backend.gateway.translate import ANTHROPIC_VERSION, StreamTranslator, anthropic_messages_url, estimate_input_tokens
 from micro_harness.local_only import host_name, is_loopback_host
 
 logger = logging.getLogger("omnillm.gateway")
@@ -36,6 +45,32 @@ CompleteFn = Callable[..., None]
 def openai_error(status: int, code: str, message: str) -> JSONResponse:
     err_type = "invalid_request_error" if status < 500 else "server_error"
     return JSONResponse(status_code=status, content={"error": {"message": message, "type": err_type, "code": code}})
+
+
+_ANTHROPIC_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+}
+
+
+def anthropic_error(status: int, message: str) -> JSONResponse:
+    err_type = _ANTHROPIC_ERROR_TYPES.get(status, "api_error")
+    return JSONResponse(status_code=status, content={"type": "error", "error": {"type": err_type, "message": message}})
+
+
+def upstream_error_message(data: Any, raw: bytes) -> str:
+    """The message inside an OpenAI or Anthropic error body, or the raw text."""
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if isinstance(err, str):
+            return err
+    return raw.decode("utf-8", "replace")[:500] or "respuesta vacía"
 
 
 class GatewayGuardMiddleware:
@@ -157,13 +192,24 @@ def create_gateway_app(
     recent: Deque[dict[str, Any]] = deque(maxlen=200)
     app.state.recent = recent
 
-    def authenticate(request: Request) -> GatewayClient | JSONResponse:
+    def fail(fmt: ApiFormat, status: int, code: str, message: str) -> JSONResponse:
+        return anthropic_error(status, message) if fmt == "anthropic" else openai_error(status, code, message)
+
+    def authenticate(request: Request, fmt: ApiFormat = "openai") -> GatewayClient | JSONResponse:
         client = store.authenticate(_bearer(request))
         if client is None:
-            return openai_error(401, "invalid_api_key", "Clave del router no válida o ausente (Authorization: Bearer omk_…).")
+            return fail(fmt, 401, "invalid_api_key", "Clave del router no válida o ausente (Authorization: Bearer omk_… o x-api-key).")
         return client
 
-    def record(client: GatewayClient, target: Optional[RouteTarget], model: str, confidential: bool, status: int, t0: float) -> None:
+    def record(
+        client: GatewayClient,
+        target: Optional[RouteTarget],
+        model: str,
+        confidential: bool,
+        status: int,
+        t0: float,
+        inbound: ApiFormat = "openai",
+    ) -> None:
         # Metadata only: prompts and answers are never logged.
         entry = {
             "ts": time.time(),
@@ -174,6 +220,7 @@ def create_gateway_app(
             "confidential": confidential,
             "status": status,
             "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "api": inbound if not target or target.api_format == inbound else f"{inbound}→{target.api_format}",
         }
         recent.append(entry)
         logger.info("gateway %s", json.dumps(entry, ensure_ascii=False))
@@ -203,59 +250,135 @@ def create_gateway_app(
             ],
         }
 
-    async def proxy(path: str, request: Request) -> Response:
+    async def read_json(request: Request) -> dict[str, Any] | tuple[int, str, str]:
+        raw = await request.body()
+        if len(raw) > MAX_BODY_BYTES:
+            return 413, "request_too_large", "La petición supera el tamaño máximo del router."
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            return 400, "invalid_json", "El cuerpo no es JSON válido."
+        if not isinstance(body, dict):
+            return 400, "invalid_json", "El cuerpo debe ser un objeto JSON."
+        return body
+
+    async def proxy(inbound: ApiFormat, path: str, request: Request) -> Response:
+        """Route one request; ``inbound`` is the API the client speaks, ``path`` its endpoint."""
         t0 = time.perf_counter()
-        client = authenticate(request)
+        client = authenticate(request, inbound)
         if isinstance(client, JSONResponse):
             return client
         confidential = is_confidential(client.nda, request.headers.get(CONFIDENTIAL_HEADER))
 
-        raw = await request.body()
-        if len(raw) > MAX_BODY_BYTES:
-            record(client, None, "", confidential, 413, t0)
-            return openai_error(413, "request_too_large", "La petición supera el tamaño máximo del router.")
-        try:
-            body = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
-            record(client, None, "", confidential, 400, t0)
-            return openai_error(400, "invalid_json", "El cuerpo no es JSON válido.")
-        if not isinstance(body, dict):
-            record(client, None, "", confidential, 400, t0)
-            return openai_error(400, "invalid_json", "El cuerpo debe ser un objeto JSON.")
+        parsed = await read_json(request)
+        if isinstance(parsed, tuple):
+            record(client, None, "", confidential, parsed[0], t0, inbound)
+            return fail(inbound, *parsed)
+        body = parsed
 
         model = str(body.get("model") or "")
         try:
             target = resolve_route(model, confidential=confidential, backends=store.list_backends(), engine=active_engine())
         except RouteError as exc:
-            record(client, None, model, confidential, exc.status, t0)
-            return openai_error(exc.status, exc.code, exc.message)
+            record(client, None, model, confidential, exc.status, t0, inbound)
+            return fail(inbound, exc.status, exc.code, exc.message)
 
-        body["model"] = target.upstream_model
+        outbound: ApiFormat = target.api_format
+        stream = bool(body.get("stream"))
         headers = {"Content-Type": "application/json", "Accept": request.headers.get("accept", "application/json")}
-        if target.api_key:
-            headers["Authorization"] = f"Bearer {target.api_key}"
-        url = f"{target.base_url}/v1/{path}"
+        headers.update(target.extra_headers)
+        # Signed Claude thinking is replayed only to the same backend for the same client.
+        connection_id = f"{target.backend_id}:{client.id}"
+        tool_name_map: Optional[dict[str, str]] = None
+        if outbound == "anthropic":
+            if inbound == "openai" and path != "chat/completions":
+                record(client, target, model, confidential, 400, t0, inbound)
+                return fail(inbound, 400, "unsupported_endpoint", f"El backend '{target.backend_name}' (Anthropic) no ofrece /v1/{path}.")
+            url = anthropic_messages_url(target.base_url)
+            if target.api_key:
+                headers["x-api-key"] = target.api_key
+            headers["anthropic-version"] = request.headers.get("anthropic-version") or ANTHROPIC_VERSION
+            if inbound == "anthropic" and request.headers.get("anthropic-beta"):
+                headers["anthropic-beta"] = request.headers["anthropic-beta"]
+            if inbound == "anthropic":
+                upstream_body = {**body, "model": target.upstream_model}
+            else:
+                upstream_body = openai_to_claude_request(
+                    body,
+                    target.upstream_model,
+                    stream=stream,
+                    provider=target.backend_id,
+                    connection_id=connection_id,
+                    # 5-minute cache markers: 1-hour writes cost twice the input price.
+                    options={"system_cache_ttl": None},
+                )
+                tool_name_map = upstream_body.pop("_tool_name_map", None)
+        else:
+            upstream_path = "chat/completions" if inbound == "anthropic" else path
+            url = f"{target.base_url}/{upstream_path}"
+            if target.api_key:
+                headers["Authorization"] = f"Bearer {target.api_key}"
+            if inbound == "anthropic":
+                try:
+                    upstream_body = claude_to_openai_request(
+                        body,
+                        target.upstream_model,
+                        stream=stream,
+                        # Anthropic server tools (web search…) can't run on another backend.
+                        options={"drop_server_web_search": True},
+                    )
+                except ToolHistoryError as exc:
+                    record(client, target, model, confidential, 400, t0, inbound)
+                    return fail(inbound, 400, "invalid_request", str(exc))
+                if stream:
+                    upstream_body["stream_options"] = {"include_usage": True}
+            else:
+                upstream_body = {**body, "model": target.upstream_model}
 
         http = httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport, follow_redirects=False)
         try:
-            upstream_req = http.build_request("POST", url, content=json.dumps(body).encode("utf-8"), headers=headers)
+            upstream_req = http.build_request("POST", url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
             upstream = await http.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
             await http.aclose()
-            record(client, target, model, confidential, 502, t0)
-            return openai_error(502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(exc).__name__}.")
+            record(client, target, model, confidential, 502, t0, inbound)
+            return fail(inbound, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(exc).__name__}.")
 
         resp_headers = {"X-OmniLLm-Backend": target.backend_id, "X-OmniLLm-Privacy": target.privacy}
-        media_type = upstream.headers.get("content-type", "application/json")
-        streaming = bool(body.get("stream")) and upstream.status_code < 400
-        if not streaming:
-            record(client, target, model, confidential, upstream.status_code, t0)
+        translated = inbound != outbound
+        ok = upstream.status_code < 400
+        streaming = stream and ok
+        # Options for the OpenAI → Anthropic answer (Anthropic clients on OpenAI-compatible backends).
+        claude_answer_options = {
+            "client_tools": body.get("tools") if inbound == "anthropic" else None,
+            "requested_thinking": bool(body.get("thinking")) if inbound == "anthropic" else None,
+            # Local engines often put <think>…</think> in the content.
+            "parse_think_tags": True if target.backend_id == LOCAL_BACKEND_ID else None,
+            "provider": target.backend_id,
+        }
 
         meter: Optional[UsageMeter] = None
-        if target.backend_id == LOCAL_BACKEND_ID and path != "embeddings" and upstream.status_code < 400:
+        if target.backend_id == LOCAL_BACKEND_ID and path != "embeddings" and ok:
             meter = UsageMeter(on_local_progress, on_local_complete)
 
         if streaming:
+            translator: Optional[StreamTranslator] = None
+            if translated and inbound == "openai":
+                include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+                translator = StreamTranslator(
+                    "openai",
+                    ClaudeToOpenAIStream(
+                        model,
+                        include_usage=include_usage,
+                        provider=target.backend_id,
+                        connection_id=connection_id,
+                        tool_name_map=tool_name_map,
+                    ),
+                    public_model=model,
+                )
+            elif translated:
+                translator = StreamTranslator("anthropic", OpenAIToClaudeStream(model, options=claude_answer_options), public_model=model)
+
             async def close() -> None:
                 await upstream.aclose()
                 await http.aclose()
@@ -264,12 +387,22 @@ def create_gateway_app(
                 async for chunk in upstream.aiter_bytes():  # decoded: content-encoding is not forwarded
                     if meter is not None:
                         meter.feed(chunk)
-                    yield chunk
+                    if translator is not None:
+                        out = translator.feed(chunk)
+                        if out:
+                            yield out
+                    else:
+                        yield chunk
+                if translator is not None:
+                    tail = translator.finish()
+                    if tail:
+                        yield tail
                 if meter is not None:
                     meter.finish()
                 # Recorded at the end, so `ms` is the whole answer and not just the headers.
-                record(client, target, model, confidential, upstream.status_code, t0)
+                record(client, target, model, confidential, upstream.status_code, t0, inbound)
 
+            media_type = "text/event-stream" if translated else upstream.headers.get("content-type", "text/event-stream")
             return StreamingResponse(
                 relay(),
                 status_code=upstream.status_code,
@@ -277,20 +410,65 @@ def create_gateway_app(
                 headers=resp_headers,
                 background=BackgroundTask(close),
             )
+
         try:
             content = await upstream.aread()
         finally:
             await upstream.aclose()
             await http.aclose()
+        record(client, target, model, confidential, upstream.status_code, t0, inbound)
         if meter is not None:
             meter.json_answer(content)
             meter.finish()
-        return Response(content=content, status_code=upstream.status_code, media_type=media_type, headers=resp_headers)
+
+        if not translated:
+            return Response(
+                content=content,
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type", "application/json"),
+                headers=resp_headers,
+            )
+        try:
+            data = json.loads(content or b"{}")
+        except ValueError:
+            data = None
+        if not ok or not isinstance(data, dict):
+            message = upstream_error_message(data, content)
+            resp = fail(inbound, upstream.status_code if not ok else 502, "upstream_error", f"Backend '{target.backend_name}': {message}")
+            resp.headers.update(resp_headers)
+            return resp
+        try:
+            if inbound == "openai":
+                out = claude_to_openai_response(
+                    data, model, provider=target.backend_id, connection_id=connection_id, tool_name_map=tool_name_map
+                )
+            else:
+                out = openai_to_claude_response(data, model, options=claude_answer_options)
+        except MalformedToolCallArgumentsError as exc:
+            resp = fail(inbound, 502, "upstream_error", f"Backend '{target.backend_name}': {exc}")
+            resp.headers.update(resp_headers)
+            return resp
+        out["model"] = model  # the client sees the name it asked for
+        return JSONResponse(out, status_code=upstream.status_code, headers=resp_headers)
 
     for proxied in PROXIED_PATHS:
         async def handler(request: Request, _p: str = proxied) -> Response:
-            return await proxy(_p, request)
+            return await proxy("openai", _p, request)
 
         app.add_api_route(f"/v1/{proxied}", handler, methods=["POST"])
+
+    @app.post("/v1/messages")
+    async def messages(request: Request) -> Response:
+        return await proxy("anthropic", "messages", request)
+
+    @app.post("/v1/messages/count_tokens")
+    async def count_tokens(request: Request) -> Response:
+        client = authenticate(request, "anthropic")
+        if isinstance(client, JSONResponse):
+            return client
+        parsed = await read_json(request)
+        if isinstance(parsed, tuple):
+            return fail("anthropic", *parsed)
+        return JSONResponse({"input_tokens": estimate_input_tokens(parsed)})
 
     return app

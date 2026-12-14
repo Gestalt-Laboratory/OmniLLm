@@ -36,7 +36,7 @@ def test_alias_without_engine_is_503() -> None:
 
 def test_prefixed_model_goes_to_that_backend_unchanged() -> None:
     t = resolve_route("openrouter/anthropic/claude-x", confidential=False, backends=[PUBLIC], engine=ENGINE)
-    assert (t.backend_id, t.upstream_model, t.base_url) == ("openrouter", "anthropic/claude-x", "https://openrouter.ai/api")
+    assert (t.backend_id, t.upstream_model, t.base_url) == ("openrouter", "anthropic/claude-x", "https://openrouter.ai/api/v1")
 
 
 def test_plain_model_prefers_private_backends() -> None:
