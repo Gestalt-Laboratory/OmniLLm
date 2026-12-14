@@ -23,7 +23,13 @@ from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_defa
 from backend.engines import ADAPTERS, get_adapter
 from backend.engines.base import get_lan_ipv4_addresses, mask_argv_secrets, resolve_bind_host
 from backend.engines.strata import list_presets as list_strata_presets
-from backend.harness_loader import install_runtime_bundle, resolve_harness_runtime
+from backend.harness_loader import (
+    get_harness_startup_warning,
+    install_runtime_bundle,
+    is_compatible_harness_version,
+    load_micro_harness_with_fallback,
+    resolve_harness_runtime,
+)
 from backend.models import (
     AppSettings,
     ChatStreamRequest,
@@ -50,6 +56,9 @@ from backend.services.native_dialogs import pick_file, pick_folder
 from backend.services.process_manager import ProcessManager
 from backend.services.telemetry import TelemetryService, query_gpus
 from backend.version import APP_NAME, APP_VERSION, GITHUB_REPO
+
+load_micro_harness_with_fallback()
+
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
@@ -142,6 +151,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         prefs_filename="microharness_update_prefs.json",
         asset_selector=select_runtime_bundle_asset,
         custom_installer=lambda tar_path, ver: install_runtime_bundle(tar_path, ver, store.data_dir),
+        version_filter=is_compatible_harness_version,
     )
 
     @asynccontextmanager
@@ -197,6 +207,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             "version": APP_VERSION,
             "micro_harness_version": MH_APP_VERSION,
             "micro_harness_source": harness_info.source,
+            "micro_harness_warning": get_harness_startup_warning() or "",
         }
 
     @app.get("/api/system/info")
