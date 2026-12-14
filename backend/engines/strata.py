@@ -103,6 +103,7 @@ def parse_presets(raw: str) -> list[StrataPreset]:
                 context=item.get("context") if isinstance(item.get("context"), int) else None,
                 port=int(item.get("port") or 8080),
                 access=str(item.get("access") or ""),
+                listen=str(item.get("listen") or ""),
                 vision=str(item.get("vision") or ""),
                 has_api_key=item.get("api_key") == "set" and not item.get("no_key"),
                 last_used=str(item.get("last_used") or ""),
@@ -192,7 +193,7 @@ class StrataAdapter(BaseEngineAdapter):
 
         preset = config.strata_preset.strip()
         if preset:
-            return self._preset_launch_spec(argv, preset, config, runtime_dir, uses_cmd=uses_cmd)
+            return self._preset_launch_spec(argv, preset, config, settings, runtime_dir, uses_cmd=uses_cmd)
 
         model_target = config.model_path
         if model_target:
@@ -283,6 +284,7 @@ class StrataAdapter(BaseEngineAdapter):
         argv: list[str],
         preset: str,
         config: LaunchConfig,
+        settings: AppSettings,
         runtime_dir: Path,
         *,
         uses_cmd: bool = False,
@@ -297,17 +299,52 @@ class StrataAdapter(BaseEngineAdapter):
             warnings.append(f"Nombre de preset no válido: {preset!r}")
             preset = ""
         argv = [*argv, "--preset", preset] if preset else list(argv)
-        argv.extend(["--port", str(int(config.port)), "--yes", "--no-tui", "--restart"])
+        port = int(config.port)
+        argv.extend(["--port", str(port), "--yes", "--no-tui", "--restart"])
         argv.extend(split_extra_args(config.extra_args))
         if uses_cmd:
             _validate_cmd_safe_argv(argv)
-        base_url = f"http://127.0.0.1:{int(config.port)}"
+
+        access = (config.strata_preset_access or "").strip().lower()
+        listen = (config.strata_preset_listen or "").strip()
+        if preset and not access:
+            try:
+                for p in list_presets(settings):
+                    if p.name == preset:
+                        access = (p.access or "").strip().lower()
+                        listen = (p.listen or "").strip()
+                        break
+            except Exception:
+                pass
+
+        bind_host = "127.0.0.1"
+        external = False
+        external_urls: list[str] = []
+        if access == "lan":
+            bind_host = "0.0.0.0"
+            external = True
+            external_urls = build_external_urls(bind_host, port, True)
+        elif access == "address":
+            bind_host = listen or config.host or "0.0.0.0"
+            external = bind_host.lower() not in ("127.0.0.1", "localhost", "::1")
+            if external:
+                external_urls = build_external_urls(bind_host, port, True)
+        elif access in ("cloudflare", "tailscale"):
+            bind_host = "127.0.0.1"
+            external = True
+            warnings.append(f"Este preset expone el servidor mediante {access}.")
+
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
         return LaunchSpec(
             argv=argv,
             cwd=str(runtime_dir),
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=external_urls,
             warnings=warnings,
         )
 

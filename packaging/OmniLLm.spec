@@ -13,6 +13,9 @@ IS_MAC = sys.platform == "darwin"
 datas = [
     (str(ROOT / "frontend" / "dist"), "frontend/dist"),
 ]
+vllm_lock = ROOT / "backend" / "services" / "vllm-requirements.lock"
+if vllm_lock.is_file():
+    datas.append((str(vllm_lock), "backend/services"))
 if (MH_ROOT / "frontend" / "dist").is_dir():
     datas.append((str(MH_ROOT / "frontend" / "dist"), "micro_harness_bundled/frontend/dist"))
 mh_pkg = MH_ROOT / "micro_harness"
@@ -45,11 +48,12 @@ hiddenimports = [
     "psutil",
     "httpx",
     "huggingface_hub",
+    "keyring",
     *collect_submodules("websockets"),
     *collect_submodules("backend"),
 ]
 
-packages_to_collect = ["webview", "hf_xet"]
+packages_to_collect = ["webview", "hf_xet", "keyring"]
 if IS_WIN:
     packages_to_collect.extend(["pythonnet", "clr_loader"])
 

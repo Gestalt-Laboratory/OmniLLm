@@ -220,30 +220,54 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   const selectStrataPreset = (name: string) => {
     const preset = strataPresets.find((p) => p.name === name)
     if (!preset) {
-      setConfig((prev) => ({ ...prev, strata_preset: '' }))
+      setConfig((prev) => ({
+        ...prev,
+        strata_preset: '',
+        strata_preset_access: '',
+        strata_preset_listen: '',
+      }))
       return
     }
+    const access = (preset.access || '').trim().toLowerCase()
+    const listen = (preset.listen || '').trim()
+    const isExternal = Boolean(access && access !== 'local')
     setConfig((prev) => ({
       ...prev,
       strata_preset: preset.name,
+      strata_preset_access: access,
+      strata_preset_listen: listen,
       model_path: '',
       model_name: `${preset.name} (${preset.model || preset.family})`,
       port: preset.port || prev.port,
       max_context: preset.context || prev.max_context,
+      allow_external: isExternal,
+      allow_unauthenticated_external: false,
+      host: listen || (isExternal ? '0.0.0.0' : '127.0.0.1'),
     }))
   }
 
   const usingStrataPreset = config.engine === 'strata' && !!config.strata_preset
+  const selectedStrataPreset = usingStrataPreset
+    ? strataPresets.find((p) => p.name === config.strata_preset)
+    : undefined
 
   const selectLocalModel = (modelPath: string) => {
     const found = compatibleModels.find((m) => m.path === modelPath)
     if (!found) {
-      setConfig((prev) => ({ ...prev, model_path: modelPath, strata_preset: '' }))
+      setConfig((prev) => ({
+        ...prev,
+        model_path: modelPath,
+        strata_preset: '',
+        strata_preset_access: '',
+        strata_preset_listen: '',
+      }))
       return
     }
     setConfig((prev) => ({
       ...prev,
       strata_preset: '',
+      strata_preset_access: '',
+      strata_preset_listen: '',
       model_path: found.path,
       model_name: found.name,
       mmproj_path: found.mmproj_path || prev.mmproj_path,
@@ -269,9 +293,34 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }
 
   const handleLaunch = async () => {
+    const externalEnabled = Boolean(
+      config.allow_external ||
+        isExternalHostValue(config.host) ||
+        (usingStrataPreset && config.strata_preset_access && config.strata_preset_access !== 'local')
+    )
+    let effectiveConfig: LaunchConfig = config
+    if (externalEnabled) {
+      const hasAuth =
+        config.engine === 'ollama'
+          ? false
+          : usingStrataPreset
+            ? Boolean(selectedStrataPreset?.has_api_key || config.api_key.trim())
+            : Boolean(config.api_key.trim())
+      if (!hasAuth) {
+        const msg =
+          config.engine === 'ollama'
+            ? 'Ollama no admite API Key nativa en acceso LAN. ¿Confirmas exponer Ollama en la red sin autenticación?'
+            : 'Vas a iniciar el servidor con acceso externo sin API Key. Cualquier dispositivo en tu red podrá usarlo. ¿Continuar sin autenticación?'
+        if (!window.confirm(msg)) {
+          return
+        }
+        effectiveConfig = { ...config, allow_unauthenticated_external: true }
+        setConfig((p) => ({ ...p, allow_unauthenticated_external: true }))
+      }
+    }
     setBusy(true)
     try {
-      await onStart(config)
+      await onStart(effectiveConfig)
     } finally {
       setBusy(false)
     }
@@ -450,8 +499,10 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             )}
             {usingStrataPreset && (
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Se arranca con los ajustes del preset. De esta página solo se usan el puerto y los
-                argumentos extra; el resto de parámetros no cambia el preset.
+                Se arranca con los ajustes del preset
+                {selectedStrataPreset?.access ? ` (acceso: ${selectedStrataPreset.access})` : ''}. De esta
+                página solo se usan el puerto y los argumentos extra; el acceso de red viene definido por el
+                preset de Strata.
               </span>
             )}
           </div>
@@ -1053,25 +1104,41 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>Acceso de red al servidor</div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                        Elige si el modelo responde únicamente en este equipo o también desde otros dispositivos de tu red.
+                        {usingStrataPreset
+                          ? `Controlado por el preset de Strata (${selectedStrataPreset?.access || config.strata_preset_access || 'local'}).`
+                          : 'Elige si el modelo responde únicamente en este equipo o también desde otros dispositivos de tu red.'}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <button
                         type="button"
+                        disabled={usingStrataPreset}
                         className={`btn btn-sm ${!externalEnabled ? 'btn-primary' : ''}`}
-                        onClick={() => setConfig((p) => ({ ...p, allow_external: false, host: '127.0.0.1' }))}
+                        onClick={() =>
+                          setConfig((p) => ({
+                            ...p,
+                            allow_external: false,
+                            allow_unauthenticated_external: false,
+                            host: '127.0.0.1',
+                          }))
+                        }
                       >
                         <Lock size={13} /> Solo este equipo
                       </button>
                       <button
                         type="button"
+                        disabled={usingStrataPreset}
                         className={`btn btn-sm ${externalEnabled ? 'btn-primary' : ''}`}
                         onClick={() =>
                           setConfig((p) => ({
                             ...p,
                             allow_external: true,
+                            allow_unauthenticated_external: false,
                             host: isExternalHostValue(p.host) ? p.host : '0.0.0.0',
+                            api_key:
+                              p.engine !== 'ollama' && !p.api_key.trim()
+                                ? generateRandomApiKey()
+                                : p.api_key,
                           }))
                         }
                       >
@@ -1085,10 +1152,16 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                       <label>Host de escucha</label>
                       <input
                         className="input mono"
+                        disabled={usingStrataPreset}
                         value={config.host}
                         onChange={(e) => {
                           const v = e.target.value
-                          setConfig((p) => ({ ...p, host: v, allow_external: isExternalHostValue(v) }))
+                          setConfig((p) => ({
+                            ...p,
+                            host: v,
+                            allow_external: isExternalHostValue(v),
+                            allow_unauthenticated_external: false,
+                          }))
                         }}
                       />
                     </div>
@@ -1107,14 +1180,26 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                         <input
                           className="input mono"
                           value={config.api_key}
-                          onChange={(e) => setConfig((p) => ({ ...p, api_key: e.target.value }))}
+                          onChange={(e) =>
+                            setConfig((p) => ({
+                              ...p,
+                              api_key: e.target.value,
+                              allow_unauthenticated_external: false,
+                            }))
+                          }
                           placeholder={externalEnabled ? 'Recomendada para red local...' : 'Sin clave en 127.0.0.1'}
                         />
                         <button
                           type="button"
                           className="btn btn-sm"
                           title="Generar una API Key aleatoria"
-                          onClick={() => setConfig((p) => ({ ...p, api_key: generateRandomApiKey() }))}
+                          onClick={() =>
+                            setConfig((p) => ({
+                              ...p,
+                              api_key: generateRandomApiKey(),
+                              allow_unauthenticated_external: false,
+                            }))
+                          }
                         >
                           <KeyRound size={13} /> Generar
                         </button>
@@ -1158,9 +1243,15 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                         )}
                       </div>
                       <div style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}>
-                        {!config.api_key && config.engine !== 'ollama'
-                          ? 'Aviso: sin API Key cualquiera en tu red podrá usar el servidor. '
-                          : ''}
+                        {config.engine === 'ollama' ? (
+                          <span style={{ color: 'var(--amber)' }}>
+                            Aviso: Ollama no soporta autenticación por API Key nativa en LAN; expónlo solo en redes de confianza.{' '}
+                          </span>
+                        ) : !config.api_key && !selectedStrataPreset?.has_api_key ? (
+                          <span style={{ color: 'var(--amber)' }}>
+                            Aviso: sin API Key cualquiera en tu red podrá usar el servidor; se pedirá confirmación explícita al iniciar.{' '}
+                          </span>
+                        ) : null}
                         Si otro equipo no logra conectar, permite el puerto {config.port} en el firewall del sistema.
                       </div>
                     </div>

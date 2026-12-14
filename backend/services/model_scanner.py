@@ -32,6 +32,7 @@ AUXILIARY_GGUF_RE = re.compile(
 AUXILIARY_GGUF_TYPES = frozenset({"mmproj", "adapter", "lora", "imatrix", "mtp", "ple", "drafter", "projector", "clip"})
 AUXILIARY_GGUF_ARCHS = frozenset({"clip", "mmproj", "projector", "mtp"})
 MMPROJ_GGUF_TYPES = frozenset({"mmproj", "projector", "clip"})
+MAX_GGUF_ARRAY_DEPTH = 8
 
 _GGUF_SCALAR_FORMATS: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
@@ -127,7 +128,9 @@ def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
                     raise ValueError("Cadena de metadatos GGUF demasiado larga")
                 return read_exact(slen).decode("utf-8", "replace")
 
-            def skip_array() -> None:
+            def skip_array(depth: int = 0) -> None:
+                if depth > MAX_GGUF_ARRAY_DEPTH:
+                    raise ValueError(f"Anidamiento de arrays GGUF excesivo (>{MAX_GGUF_ARRAY_DEPTH})")
                 elem_type, count = struct.unpack("<IQ", read_exact(12))
                 if count > 2_000_000:
                     raise ValueError("Array GGUF demasiado grande")
@@ -142,7 +145,7 @@ def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
                         f.seek(slen, 1)
                 elif elem_type == 9:
                     for _ in range(count):
-                        skip_array()
+                        skip_array(depth + 1)
                 else:
                     raise ValueError(f"Tipo de array GGUF desconocido: {elem_type}")
 
@@ -153,7 +156,7 @@ def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
                 if vtype == 8:
                     return read_str()
                 if vtype == 9:
-                    skip_array()
+                    skip_array(0)
                     return None
                 raise ValueError(f"Tipo de metadato GGUF desconocido: {vtype}")
 
@@ -170,7 +173,7 @@ def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
                 vtype = struct.unpack("<I", read_exact(4))[0]
                 if key == "tokenizer.ggml.tokens" and vtype == 9:
                     info.has_tokenizer = True
-                    skip_array()
+                    skip_array(0)
                     continue
                 val = read_value(vtype)
                 if key == "general.type" and isinstance(val, str):
@@ -185,7 +188,7 @@ def inspect_gguf_header(path: Path) -> GgufHeaderInfo:
                     info.split_count = val
 
             return info
-    except (OSError, EOFError, ValueError, struct.error) as exc:
+    except (OSError, EOFError, ValueError, struct.error, RecursionError) as exc:
         return GgufHeaderInfo(valid_magic=False, error=f"Error leyendo cabecera GGUF: {exc}")
 
 
@@ -298,37 +301,37 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
                 fpath = cur_dir / fn
                 try:
                     fsize = fpath.stat().st_size
-                except OSError:
-                    continue
 
-                if lower.endswith(".basalt"):
-                    standalone_files.append(("basalt", fpath, fsize))
-                elif lower.endswith(".strata"):
-                    standalone_files.append(("strata", fpath, fsize))
-                elif lower.endswith(".gguf"):
-                    if "mmproj" in lower:
-                        mmproj_by_dir.setdefault(cur_dir, []).append(fpath)
-                        continue
-                    m = SHARD_RE.match(fn)
-                    if m:
-                        stem = m.group(1)
-                        if is_auxiliary_gguf_name(stem):
+                    if lower.endswith(".basalt"):
+                        standalone_files.append(("basalt", fpath, fsize))
+                    elif lower.endswith(".strata"):
+                        standalone_files.append(("strata", fpath, fsize))
+                    elif lower.endswith(".gguf"):
+                        if "mmproj" in lower:
+                            mmproj_by_dir.setdefault(cur_dir, []).append(fpath)
                             continue
-                        idx = int(m.group(2))
-                        total = int(m.group(3))
-                        gguf_shards.setdefault((cur_dir, stem), []).append((idx, total, fpath))
-                    else:
-                        if is_auxiliary_gguf_name(fn):
-                            continue
-                        if not is_cloud_offloaded(fpath):
-                            header = inspect_gguf_header(fpath)
-                            if header.valid_magic:
-                                if header.general_type in MMPROJ_GGUF_TYPES or header.architecture in ("clip", "mmproj", "projector"):
-                                    mmproj_by_dir.setdefault(cur_dir, []).append(fpath)
-                                    continue
-                                if header.general_type in AUXILIARY_GGUF_TYPES or header.architecture in AUXILIARY_GGUF_ARCHS:
-                                    continue
-                        standalone_files.append(("gguf", fpath, fsize))
+                        m = SHARD_RE.match(fn)
+                        if m:
+                            stem = m.group(1)
+                            if is_auxiliary_gguf_name(stem):
+                                continue
+                            idx = int(m.group(2))
+                            total = int(m.group(3))
+                            gguf_shards.setdefault((cur_dir, stem), []).append((idx, total, fpath))
+                        else:
+                            if is_auxiliary_gguf_name(fn):
+                                continue
+                            if not is_cloud_offloaded(fpath):
+                                header = inspect_gguf_header(fpath)
+                                if header.valid_magic:
+                                    if header.general_type in MMPROJ_GGUF_TYPES or header.architecture in ("clip", "mmproj", "projector"):
+                                        mmproj_by_dir.setdefault(cur_dir, []).append(fpath)
+                                        continue
+                                    if header.general_type in AUXILIARY_GGUF_TYPES or header.architecture in AUXILIARY_GGUF_ARCHS:
+                                        continue
+                            standalone_files.append(("gguf", fpath, fsize))
+                except Exception:
+                    continue
 
         # Emit standalone files
         for fmt, fpath, fsize in standalone_files:

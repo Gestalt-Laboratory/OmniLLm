@@ -94,8 +94,11 @@ export interface LaunchConfig {
   model_name: string
   /** Strata only: start a preset saved in Strata instead of model_path. */
   strata_preset?: string
+  strata_preset_access?: string
+  strata_preset_listen?: string
   host: string
   allow_external?: boolean
+  allow_unauthenticated_external?: boolean
   port: number
   api_key: string
   max_context: number
@@ -326,6 +329,7 @@ export interface StrataPreset {
   context: number | null
   port: number
   access: string
+  listen?: string
   vision: string
   has_api_key: boolean
   last_used: string

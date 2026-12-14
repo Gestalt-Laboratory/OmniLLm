@@ -99,6 +99,29 @@ def build_external_urls(bind_host: str, port: int, external_access: bool) -> lis
     return [f"http://{bind_host}:{port}"]
 
 
+def mask_argv_secrets(argv: list[str]) -> list[str]:
+    """Return a copy of *argv* with CLI secret flag values masked."""
+    masked: list[str] = []
+    mask_next = False
+    for arg in argv:
+        if mask_next:
+            masked.append("****")
+            mask_next = False
+            continue
+        low = arg.lower()
+        if low in _SECRET_CLI_FLAGS:
+            masked.append(arg)
+            mask_next = True
+            continue
+        if "=" in arg:
+            flag, _, _ = arg.partition("=")
+            if flag.lower() in _SECRET_CLI_FLAGS:
+                masked.append(f"{flag}=****")
+                continue
+        masked.append(arg)
+    return masked
+
+
 def format_cmd_preview(argv: list[str]) -> str:
     """Format an argv list into a readable command line string, masking secrets."""
     out: list[str] = []

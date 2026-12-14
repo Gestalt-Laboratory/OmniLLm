@@ -188,7 +188,6 @@ class BasaltAdapter(BaseEngineAdapter):
         argv = [str(exe_path), "serve", "--config", str(cfg_path)]
         env: dict[str, str] = {}
         if config.api_key:
-            argv.extend(["--api-key", config.api_key])
             env = dict(os.environ)
             env["BASALT_API_KEY"] = config.api_key
         argv.extend(split_extra_args(config.extra_args))

@@ -10,6 +10,8 @@ from typing import Any, Optional
 import httpx
 import yaml
 
+from micro_harness.secrets import redact_secrets_in_text, write_private_text
+
 PLACEHOLDER_KEY = "omnillm-local"
 
 
@@ -218,7 +220,8 @@ def configure_opencode(
 
     merged = _deep_merge(existing, patch)
     rendered = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
-    path.write_text(rendered, encoding="utf-8")
+    write_private_text(path, rendered)
+    preview = redact_secrets_in_text(rendered, [api_key] if api_key else ())
 
     return {
         "client": "opencode",
@@ -228,7 +231,7 @@ def configure_opencode(
         "model_id": model_id,
         "base_url": base_url,
         "provider": "omnillm",
-        "preview": rendered,
+        "preview": preview,
     }
 
 
@@ -321,7 +324,8 @@ def configure_deepseek_harness(
     providers["omnillm"] = provider_entry
 
     rendered = yaml.safe_dump(entries, sort_keys=False, allow_unicode=True)
-    path.write_text(rendered, encoding="utf-8")
+    write_private_text(path, rendered)
+    preview = redact_secrets_in_text(rendered, [api_key] if api_key else ())
 
     return {
         "client": "deepseek-harness",
@@ -331,5 +335,5 @@ def configure_deepseek_harness(
         "model_id": model_id,
         "base_url": base_url,
         "provider": "omnillm",
-        "preview": rendered,
+        "preview": preview,
     }

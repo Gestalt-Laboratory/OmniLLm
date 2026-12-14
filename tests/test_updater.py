@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -140,10 +141,34 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
     bundle_bytes = buf.getvalue()
     bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
     sums_bytes = f"{bundle_sha}  MicroHarness-runtime-9.9.9.tar.gz\n".encode("utf-8")
+
+    # Sign SHA256SUMS using pure-Python Ed25519 helpers from micro_harness.updater
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pk_bytes = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    h_sk = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h_sk[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    a_scalar = int.from_bytes(a_bytes, "little")
+    prefix = h_sk[32:]
+    r_int = int.from_bytes(hashlib.sha512(prefix + sums_bytes).digest(), "little") % upd_mod._ED_L
+    rx, ry, rz, _ = upd_mod._ed_scalarmult(upd_mod._ED_B, r_int)
+    inv_z = pow(rz, upd_mod._ED_Q - 2, upd_mod._ED_Q)
+    r_enc = bytearray(((ry * inv_z) % upd_mod._ED_Q).to_bytes(32, "little"))
+    if ((rx * inv_z) % upd_mod._ED_Q) & 1:
+        r_enc[31] |= 0x80
+    k_int = int.from_bytes(hashlib.sha512(bytes(r_enc) + pk_bytes + sums_bytes).digest(), "little") % upd_mod._ED_L
+    s_int = (r_int + k_int * a_scalar) % upd_mod._ED_L
+    pub_b64 = base64.b64encode(pk_bytes).decode("ascii")
+    sig_bytes = (base64.b64encode(bytes(r_enc) + s_int.to_bytes(32, "little")).decode("ascii") + "\n").encode("utf-8")
+    monkeypatch.setattr(upd_mod, "RELEASE_SIGNING_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr(mh_updater, "release_public_key_b64", pub_b64)
     base_url = "https://github.com/cobraneeo/MicroHarness/releases/download/v9.9.9"
     remote_files = {
         f"{base_url}/MicroHarness-runtime-9.9.9.tar.gz": bundle_bytes,
         f"{base_url}/SHA256SUMS": sums_bytes,
+        f"{base_url}/SHA256SUMS.sig": sig_bytes,
     }
 
     async def fake_fetch():
@@ -167,6 +192,11 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
                     "name": "SHA256SUMS",
                     "browser_download_url": f"{base_url}/SHA256SUMS",
                     "size": len(sums_bytes),
+                },
+                {
+                    "name": "SHA256SUMS.sig",
+                    "browser_download_url": f"{base_url}/SHA256SUMS.sig",
+                    "size": len(sig_bytes),
                 },
             ],
         }
