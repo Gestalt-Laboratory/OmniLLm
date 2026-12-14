@@ -60,6 +60,8 @@ class GatewayBackend(BaseModel):
     extra_headers: dict[str, str] = Field(default_factory=dict)
     #: Catalog entry it was created from (``openai``, ``anthropic``, ``openrouter``…), informative.
     provider: str = ""
+    #: Context window of its models, in tokens; sizes the Context Kernel package (unknown: 32k).
+    context_window: Optional[int] = Field(default=None, ge=1024)
     enabled: bool = True
 
     @field_validator("id")
@@ -91,11 +93,19 @@ class GatewayBackend(BaseModel):
         return list(dict.fromkeys(m.strip() for m in v if m and m.strip()))
 
 
+CkEngine = Literal["normal", "confidencial"]
+
+
 class GatewayClient(BaseModel):
     """An agent or user allowed to call the gateway.
 
     Only the SHA-256 of its key is stored; the key is shown once, when created.
     A client marked ``nda`` can only reach ``privado`` backends, whatever it asks.
+
+    ``ck_project`` (a Context Kernel project id) makes the router add that
+    project's context, and with ``ck_specs`` its requirements, to each user turn.
+    An NDA project is served by the confidential engine (``ck_engine``) and only
+    to an ``nda`` client.
     """
 
     id: str
@@ -104,6 +114,9 @@ class GatewayClient(BaseModel):
     key_hash: str = ""
     key_hint: str = ""
     created_at: float = 0.0
+    ck_project: str = ""
+    ck_engine: CkEngine = "normal"
+    ck_specs: bool = True
 
     @field_validator("id")
     @classmethod
@@ -119,10 +132,30 @@ class GatewayConfig(BaseModel):
     port: int = Field(default=7870, ge=1, le=65535)
 
 
+class ContextSettings(BaseModel):
+    """Where the Context Kernel engines listen (their tokens live in the secret store).
+
+    Two engines, never one: the normal one for normal projects and a confidential
+    one (``CK_CONFIDENTIAL=1``, ``CK_CONFIDENTIAL_CLIENTS=omnillm-router``) for NDA ones.
+    """
+
+    normal_url: str = ""
+    confidential_url: str = ""
+
+    @field_validator("normal_url", "confidential_url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if clean and not clean.startswith(("http://", "https://")):
+            raise ValueError("La URL del motor de contexto debe empezar por http:// o https:// (p. ej. http://127.0.0.1:8766/mcp).")
+        return clean
+
+
 class GatewayState(BaseModel):
     """Everything the gateway persists (``gateway.json``), secrets excluded."""
 
     config: GatewayConfig = Field(default_factory=GatewayConfig)
+    context: ContextSettings = Field(default_factory=ContextSettings)
     backends: list[GatewayBackend] = Field(default_factory=list)
     clients: list[GatewayClient] = Field(default_factory=list)
 
@@ -134,6 +167,7 @@ class ActiveEngine(BaseModel):
     model: str
     api_key: str = ""
     engine: str = ""
+    context_window: Optional[int] = None
 
 
 class RouteTarget(BaseModel):
@@ -148,6 +182,7 @@ class RouteTarget(BaseModel):
     privacy: Privacy
     upstream_model: str
     public_model: str
+    context_window: Optional[int] = None
 
 
 class RouteError(Exception):
