@@ -41,6 +41,37 @@ def windows_to_wsl_path(path_str: str) -> str:
     return f"/mnt/{drive}/{rest}"
 
 
+def _wsl_base_cmd(distro: str) -> list[str]:
+    cmd = ["wsl"]
+    if distro:
+        cmd.extend(["-d", distro])
+    return cmd
+
+
+def _resolve_wsl_bin(raw_bin: str, distro: str = "") -> str:
+    """Resolve ``$HOME`` or ``~`` in *raw_bin* cleanly via WSL without shell interpolation at launch."""
+    clean = (raw_bin or "vllm").strip() or "vllm"
+    if not ("$HOME" in clean or clean.startswith("~/")):
+        return clean
+    try:
+        res = subprocess.run(
+            [*_wsl_base_cmd(distro), "--exec", "sh", "-c", 'printf %s "$HOME"'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        home_val = (res.stdout or "").strip() if res.returncode == 0 else ""
+        if home_val:
+            if clean.startswith("~/"):
+                return f"{home_val}/{clean[2:]}"
+            return clean.replace("$HOME", home_val)
+    except Exception:
+        pass
+    return clean
+
+
 class VllmAdapter(BaseEngineAdapter):
     capability = EngineCapability(
         id="vllm",
@@ -76,11 +107,9 @@ class VllmAdapter(BaseEngineAdapter):
         if native_ok and p is not None:
             version = run_version_probe([str(p), "--version"])
         elif is_windows and settings.vllm_use_wsl and wsl_exe:
-            cmd = ["wsl"]
-            if settings.vllm_wsl_distro:
-                cmd.extend(["-d", settings.vllm_wsl_distro])
-            vllm_bin = settings.vllm_wsl_python or "vllm"
-            cmd.extend(["--", vllm_bin, "--version"])
+            cmd = [*_wsl_base_cmd(settings.vllm_wsl_distro)]
+            vllm_bin = _resolve_wsl_bin(settings.vllm_wsl_python or "vllm", settings.vllm_wsl_distro)
+            cmd.extend(["--exec", vllm_bin, "--version"])
             version = run_version_probe(cmd, timeout=4.0)
             installed = bool(version)
             if not installed:
@@ -167,14 +196,12 @@ class VllmAdapter(BaseEngineAdapter):
         vllm_args.extend(split_extra_args(config.extra_args))
 
         if use_wsl:
-            argv = ["wsl"]
-            if settings.vllm_wsl_distro:
-                argv.extend(["-d", settings.vllm_wsl_distro])
-            vllm_bin = (settings.vllm_wsl_python or "vllm").strip()
+            argv = [*_wsl_base_cmd(settings.vllm_wsl_distro)]
+            vllm_bin = _resolve_wsl_bin(settings.vllm_wsl_python or "vllm", settings.vllm_wsl_distro)
             if vllm_bin.endswith("python") or vllm_bin.endswith("python3"):
-                argv.extend(["--", vllm_bin, "-m", "vllm.entrypoints.openai.api_server", *vllm_args[1:]])
+                argv.extend(["--exec", vllm_bin, "-m", "vllm.entrypoints.openai.api_server", *vllm_args[1:]])
             else:
-                argv.extend(["--", vllm_bin, *vllm_args])
+                argv.extend(["--exec", vllm_bin, *vllm_args])
         else:
             argv = [raw_path or "vllm", *vllm_args]
 

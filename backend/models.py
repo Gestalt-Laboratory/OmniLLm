@@ -117,6 +117,7 @@ class StrataPreset(BaseModel):
     context: Optional[int] = None
     port: int = 8080
     access: str = ""
+    listen: str = ""
     vision: str = ""
     has_api_key: bool = False
     last_used: str = ""
@@ -130,8 +131,11 @@ class LaunchConfig(BaseModel):
     model_name: str = ""
     # Strata only: start a preset saved in Strata (`strata launch --preset NAME`) instead of model_path.
     strata_preset: str = ""
+    strata_preset_access: str = ""
+    strata_preset_listen: str = ""
     host: str = "127.0.0.1"
     allow_external: bool = False
+    allow_unauthenticated_external: bool = False
     port: int = 8080
     api_key: str = ""
 

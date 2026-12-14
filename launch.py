@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -22,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 from backend.config_store import DATA_DIR, bundle_root, is_frozen  # noqa: E402
 from backend.engines.base import get_lan_ipv4_addresses  # noqa: E402
 from backend.main import app  # noqa: E402
+from micro_harness.local_only import build_allowed_origins, is_loopback_host  # noqa: E402
 
 EDGE_PATHS = [
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
@@ -81,11 +83,13 @@ def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: i
     return preferred
 
 
-def wait_for_server(url: str, timeout: float = 20.0) -> bool:
+def wait_for_server(url: str, timeout: float = 20.0, auth_token: str = "") -> bool:
     deadline = time.monotonic() + timeout
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.5) as resp:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -203,6 +207,26 @@ def main() -> None:
     url = f"http://{probe_host}:{port}/"
     health_url = f"http://{probe_host}:{port}/api/system/info"
 
+    extra_origins = [o for o in os.environ.get("OMNILLM_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    origin_hosts = [*allowed, probe_host, "127.0.0.1", "localhost", "::1"]
+    os.environ["OMNILLM_ALLOWED_ORIGINS"] = ",".join(
+        dict.fromkeys([*extra_origins, *build_allowed_origins(origin_hosts, port)])
+    )
+
+    lan_token = os.environ.get("OMNILLM_LAN_TOKEN", "").strip()
+    if args.allow_external or not is_loopback_host(effective_host):
+        if not lan_token:
+            lan_token = secrets.token_urlsafe(32)
+            os.environ["OMNILLM_LAN_TOKEN"] = lan_token
+        lan_urls = [f"http://{ip}:{port}/?token={lan_token}" for ip in get_lan_ipv4_addresses()]
+        url = f"http://{probe_host}:{port}/?token={lan_token}"
+        print(
+            f"[AVISO DE SEGURIDAD] OmniLLm escuchando en red externa ({effective_host}:{port}). "
+            f"Se requiere token LAN para acceder. URL local: {url}"
+            + (f" | URLs LAN: {', '.join(lan_urls)}" if lan_urls else ""),
+            flush=True,
+        )
+
     frozen = is_frozen()
     # When frozen with console=False, sys.stdout/stderr may be None; disable uvicorn's tty log formatter
     uv_kwargs: dict = {
@@ -242,7 +266,7 @@ def main() -> None:
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
 
-    if not wait_for_server(health_url, timeout=20.0):
+    if not wait_for_server(health_url, timeout=20.0, auth_token=lan_token):
         server.should_exit = True
         raise SystemExit("OmniLLm backend failed to start in time.")
 

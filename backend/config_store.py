@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from backend.models import AppSettings, LaunchConfig, ModelFolder, ModelPreset
-from micro_harness.secrets import CLEAR_SECRET_SENTINEL, SecretStore, is_masked_or_empty, mask_secret
+from micro_harness.secrets import (
+    CLEAR_SECRET_SENTINEL,
+    SecretStore,
+    ensure_private_dir,
+    is_masked_or_empty,
+    mask_secret,
+    write_private_text,
+)
 
 
 def is_frozen() -> bool:
@@ -248,8 +255,8 @@ class ConfigStore:
         self.settings_file = self.data_dir / "settings.json"
         self.presets_file = self.data_dir / "presets.json"
         self._lock = threading.Lock()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.data_dir)
+        ensure_private_dir(self.runtime_dir)
         self._secrets = SecretStore(service_name="omnillm", fallback_file=self.data_dir / ".secrets.json")
         self._settings = self._load_or_init_settings()
         self._presets = self._load_presets()
@@ -300,9 +307,9 @@ class ConfigStore:
 
     def _write_settings(self, settings: AppSettings) -> None:
         scrubbed = settings.model_copy(update={"hf_token": ""})
-        self.settings_file.write_text(
-            json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            encoding="utf-8",
+        write_private_text(
+            self.settings_file,
+            json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
         )
 
     def get_settings(self) -> AppSettings:
@@ -356,74 +363,121 @@ class ConfigStore:
             self._write_settings(self._settings)
             return self._settings.model_copy(deep=True)
 
+    @staticmethod
+    def _preset_secret_key(preset_id: str) -> str:
+        return f"preset:{preset_id}:api_key"
+
     def _load_presets(self) -> list[ModelPreset]:
         if not self.presets_file.exists():
             return []
         try:
             raw = json.loads(self.presets_file.read_text(encoding="utf-8"))
-            return [ModelPreset.model_validate(item) for item in raw]
+            presets = [ModelPreset.model_validate(item) for item in raw]
+            migrated = False
+            for p in presets:
+                skey = self._preset_secret_key(p.id)
+                raw_key = (p.config.api_key or "").strip()
+                if raw_key and not is_masked_or_empty(raw_key):
+                    self._secrets.set_secret(skey, raw_key)
+                    p.config.api_key = raw_key
+                    migrated = True
+                else:
+                    p.config.api_key = self._secrets.get_secret(skey)
+            if migrated:
+                self._presets = presets
+                self._write_presets()
+            return presets
         except Exception:
             return []
 
     def _write_presets(self) -> None:
-        self.presets_file.write_text(
-            json.dumps([p.model_dump(mode="json") for p in self._presets], indent=2, ensure_ascii=False),
-            encoding="utf-8",
+        scrubbed: list[dict] = []
+        for p in self._presets:
+            copy_p = p.model_copy(deep=True)
+            copy_p.config.api_key = ""
+            scrubbed.append(copy_p.model_dump(mode="json"))
+        write_private_text(
+            self.presets_file,
+            json.dumps(scrubbed, indent=2, ensure_ascii=False) + "\n",
         )
 
-    def list_presets(self) -> list[ModelPreset]:
+    def get_preset(self, preset_id: str) -> Optional[ModelPreset]:
         with self._lock:
-            return [p.model_copy(deep=True) for p in self._presets]
+            for p in self._presets:
+                if p.id == preset_id:
+                    return p.model_copy(deep=True)
+        return None
 
-    def save_preset(self, name: str, config: LaunchConfig, preset_id: Optional[str] = None) -> ModelPreset:
+    def list_presets(self, *, mask_secrets: bool = False) -> list[ModelPreset]:
+        with self._lock:
+            items = [p.model_copy(deep=True) for p in self._presets]
+        if mask_secrets:
+            for p in items:
+                p.config.api_key = mask_secret(p.config.api_key)
+        return items
+
+    def save_preset(
+        self,
+        name: str,
+        config: LaunchConfig,
+        preset_id: Optional[str] = None,
+        *,
+        mask_secrets: bool = False,
+    ) -> ModelPreset:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
+            existing: Optional[ModelPreset] = None
+            existing_idx: Optional[int] = None
             if preset_id:
                 for idx, p in enumerate(self._presets):
                     if p.id == preset_id:
-                        updated = ModelPreset(
-                            id=preset_id,
-                            name=name,
-                            engine=config.engine,
-                            model_path=config.model_path,
-                            config=config,
-                            updated_at=now,
-                        )
-                        self._presets[idx] = updated
-                        self._write_presets()
-                        return updated.model_copy(deep=True)
-            # Also match by same name + engine if preset_id absent
-            for idx, p in enumerate(self._presets):
-                if p.name.lower() == name.strip().lower() and p.engine == config.engine:
-                    updated = ModelPreset(
-                        id=p.id,
-                        name=name.strip(),
-                        engine=config.engine,
-                        model_path=config.model_path,
-                        config=config,
-                        updated_at=now,
-                    )
-                    self._presets[idx] = updated
-                    self._write_presets()
-                    return updated.model_copy(deep=True)
+                        existing, existing_idx = p, idx
+                        break
+            if existing is None:
+                for idx, p in enumerate(self._presets):
+                    if p.name.lower() == name.strip().lower() and p.engine == config.engine:
+                        existing, existing_idx = p, idx
+                        break
 
-            created = ModelPreset(
-                id=uuid.uuid4().hex[:10],
-                name=name.strip(),
-                engine=config.engine,
-                model_path=config.model_path,
-                config=config,
+            target_id = existing.id if existing is not None else uuid.uuid4().hex[:10]
+            skey = self._preset_secret_key(target_id)
+            cfg_copy = config.model_copy(deep=True)
+            incoming_key = cfg_copy.api_key
+            if incoming_key == CLEAR_SECRET_SENTINEL:
+                self._secrets.delete_secret(skey)
+                cfg_copy.api_key = ""
+            elif is_masked_or_empty(incoming_key):
+                cfg_copy.api_key = (
+                    existing.config.api_key if existing is not None else ""
+                ) or self._secrets.get_secret(skey)
+            else:
+                cfg_copy.api_key = incoming_key.strip()
+                self._secrets.set_secret(skey, cfg_copy.api_key)
+
+            saved = ModelPreset(
+                id=target_id,
+                name=name if (preset_id and existing is not None) else name.strip(),
+                engine=cfg_copy.engine,
+                model_path=cfg_copy.model_path,
+                config=cfg_copy,
                 updated_at=now,
             )
-            self._presets.append(created)
+            if existing_idx is not None:
+                self._presets[existing_idx] = saved
+            else:
+                self._presets.append(saved)
             self._write_presets()
-            return created.model_copy(deep=True)
+            out = saved.model_copy(deep=True)
+            if mask_secrets:
+                out.config.api_key = mask_secret(out.config.api_key)
+            return out
 
     def delete_preset(self, preset_id: str) -> bool:
         with self._lock:
             before = len(self._presets)
             self._presets = [p for p in self._presets if p.id != preset_id]
             if len(self._presets) != before:
+                self._secrets.delete_secret(self._preset_secret_key(preset_id))
                 self._write_presets()
                 return True
             return False

@@ -14,14 +14,14 @@ from typing import Any, Iterable, Literal, Optional
 
 import httpx
 import psutil
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines import ADAPTERS, get_adapter
-from backend.engines.base import get_lan_ipv4_addresses
+from backend.engines.base import get_lan_ipv4_addresses, mask_argv_secrets, resolve_bind_host
 from backend.engines.strata import list_presets as list_strata_presets
 from backend.harness_loader import install_runtime_bundle, resolve_harness_runtime
 from backend.models import (
@@ -162,7 +162,14 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: OMNILLM_ALLOWED_HOSTS=my-pc.local,192.168.1.20
-    app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="OMNILLM_ALLOWED_HOSTS")
+    app.add_middleware(
+        LocalOnlyMiddleware,
+        extra_hosts=list(allowed_hosts),
+        env_var="OMNILLM_ALLOWED_HOSTS",
+        origins_env_var="OMNILLM_ALLOWED_ORIGINS",
+        auth_token_env_var="OMNILLM_LAN_TOKEN",
+        lan_restricted_prefixes=("/api/agent/mcp", "/api/hf/download", "/api/fs/browse", "/api/dialogs/"),
+    )
 
     # Store references on app.state for tests/introspection
     app.state.store = store
@@ -275,7 +282,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return EnginePreviewResponse(
             command=spec.preview_cmd,
-            argv=spec.argv,
+            argv=mask_argv_secrets(spec.argv),
             api_url=spec.api_base_url,
             health_url=spec.health_url,
             bind_host=spec.bind_host,
@@ -288,6 +295,18 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
         settings = store.get_settings()
+        _, is_external = resolve_bind_host(config)
+        if is_external and not (config.strata_preset or "").strip():
+            if config.engine == "ollama" and not config.allow_unauthenticated_external:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ollama no admite API Key en la red local. Confirma explícitamente el acceso externo sin autenticación si deseas continuar.",
+                )
+            if config.engine != "ollama" and not (config.api_key or "").strip() and not config.allow_unauthenticated_external:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Para exponer el servidor en la red local debes configurar una API Key o confirmar el lanzamiento sin autenticación.",
+                )
         try:
             await asyncio.to_thread(proc_mgr.start_engine, config, settings)
         except ValueError as exc:
@@ -492,13 +511,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     # ── Presets ───────────────────────────────────────────────────────────
     @app.get("/api/presets")
     async def get_presets() -> list[dict[str, Any]]:
-        return [p.model_dump(mode="json") for p in store.list_presets()]
+        return [p.model_dump(mode="json") for p in store.list_presets(mask_secrets=True)]
 
     @app.post("/api/presets")
     async def save_preset(body: PresetSaveBody) -> dict[str, Any]:
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="Nombre de preset requerido")
-        p = store.save_preset(body.name, body.config, body.id)
+        p = store.save_preset(body.name, body.config, body.id, mask_secrets=True)
         return p.model_dump(mode="json")
 
     @app.delete("/api/presets/{preset_id}")
@@ -591,7 +610,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             usage_output = 0
 
             try:
-                async with httpx.AsyncClient(timeout=None) as client:
+                stream_timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+                async with httpx.AsyncClient(timeout=stream_timeout) as client:
                     async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
                         if resp.status_code >= 400:
                             err_text = await resp.aread()
@@ -722,7 +742,16 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         return store.get_settings_masked()
 
     @app.put("/api/settings")
-    async def update_settings(new_settings: AppSettings) -> AppSettings:
+    async def update_settings(new_settings: AppSettings, request: Request) -> AppSettings:
+        client_host = (request.client.host if request.client else "").strip().lower()
+        is_remote = bool(client_host) and client_host not in ("testclient", "127.0.0.1", "::1", "localhost") and not client_host.startswith("127.")
+        if os.environ.get("OMNILLM_LAN_TOKEN", "").strip() and is_remote:
+            current = store.get_settings()
+            if new_settings.engine_paths != current.engine_paths:
+                raise HTTPException(
+                    status_code=403,
+                    detail="No se permite modificar `engine_paths` desde un equipo remoto.",
+                )
         store.save_settings(new_settings)
         model_probe.invalidate()
         return store.get_settings_masked()

@@ -19,7 +19,8 @@ from typing import Any, Callable, Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from backend.config_store import ConfigStore, detect_default_engine_paths, platform_key
+from backend.config_store import ConfigStore, bundle_root, detect_default_engine_paths, platform_key
+from backend.engines.vllm import windows_to_wsl_path
 from backend.models import EngineId
 
 # Pinned release tags and verified SHA-256 checksums (never `latest` or `| sh`)
@@ -63,7 +64,21 @@ PINNED_BASALT_SHA256: dict[str, str] = {
     "basalt-v0.7.3-windows-x64.zip": "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb",
 }
 
-PINNED_VLLM_VERSION = "0.8.5"
+PINNED_VLLM_VERSION = "0.35.0"
+PINNED_PIP_VERSION = "25.1.1"
+
+
+def _resolve_vllm_lock_path() -> Path:
+    """Return the hashed requirements lockfile path for vLLM installations."""
+    local_path = Path(__file__).resolve().parent / "vllm-requirements.lock"
+    if local_path.is_file():
+        return local_path
+    bundled = bundle_root() / "backend" / "services" / "vllm-requirements.lock"
+    if bundled.is_file():
+        return bundled
+    raise FileNotFoundError(
+        "No se encontró backend/services/vllm-requirements.lock para verificar hashes de vLLM."
+    )
 
 
 def compute_sha256(path: Path) -> str:
@@ -162,7 +177,7 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
                 supported=has_wsl,
                 method="wsl_pip" if has_wsl else "unsupported",
                 version=PINNED_VLLM_VERSION,
-                command_preview=f"wsl -- bash -lc 'python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install vllm=={PINNED_VLLM_VERSION}'",
+                command_preview=f"wsl --exec python3 -m venv $HOME/.omnillm-vllm && wsl --exec $HOME/.omnillm-vllm/bin/pip install pip=={PINNED_PIP_VERSION} && wsl --exec $HOME/.omnillm-vllm/bin/pip install --require-hashes -r backend/services/vllm-requirements.lock",
                 notes="Se instala dentro de tu distro WSL2 por defecto." if has_wsl else "Instala primero WSL2 (`wsl --install`) para usar vLLM en Windows.",
             ),
             EngineInstallCatalogItem(
@@ -261,8 +276,8 @@ def get_install_catalog(plat: Optional[str] = None) -> list[EngineInstallCatalog
             supported=True,
             method="pip_venv",
             version=PINNED_VLLM_VERSION,
-            command_preview=f"python3 -m venv data/engines/vllm-venv && pip install vllm=={PINNED_VLLM_VERSION}",
-            notes="Entorno virtual aislado en el directorio de datos de OmniLLm.",
+            command_preview=f"python3 -m venv data/engines/vllm-venv && pip install pip=={PINNED_PIP_VERSION} && pip install --require-hashes -r backend/services/vllm-requirements.lock",
+            notes="Entorno virtual aislado con hashes verificados en el directorio de datos de OmniLLm.",
         ),
         EngineInstallCatalogItem(
             engine="ollama",
@@ -361,7 +376,10 @@ class EngineInstallerService:
         headers = {"Accept": "application/octet-stream", "User-Agent": "OmniLLm-Installer"}
         self._append_log(job_id, f"[installer] Descargando {dest.name} desde {url}...")
 
-        with httpx.Client(follow_redirects=True, timeout=None) as client:
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
+        ) as client:
             with client.stream("GET", url, headers=headers) as resp:
                 resp.raise_for_status()
                 total = int(resp.headers.get("content-length") or 0)
@@ -581,15 +599,37 @@ class EngineInstallerService:
                 )
 
             elif item.engine == "vllm":
+                lock_path = _resolve_vllm_lock_path()
                 if plat == "windows":
+                    wsl_lock = windows_to_wsl_path(str(lock_path))
+                    rc = self._run_subprocess(
+                        job_id,
+                        ["wsl", "--exec", "sh", "-c", 'python3 -m venv "$HOME/.omnillm-vllm"'],
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"La creación del entorno vLLM en WSL2 falló con código {rc}")
                     rc = self._run_subprocess(
                         job_id,
                         [
                             "wsl",
+                            "--exec",
+                            "sh",
+                            "-c",
+                            f'"$HOME/.omnillm-vllm/bin/pip" install "pip=={PINNED_PIP_VERSION}"',
+                        ],
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"La instalación de pip en WSL2 falló con código {rc}")
+                    rc = self._run_subprocess(
+                        job_id,
+                        [
+                            "wsl",
+                            "--exec",
+                            "sh",
+                            "-c",
+                            '"$HOME/.omnillm-vllm/bin/pip" install --require-hashes -r "$1"',
                             "--",
-                            "bash",
-                            "-lc",
-                            f"python3 -m venv ~/.omnillm-vllm && ~/.omnillm-vllm/bin/pip install --upgrade pip vllm=={PINNED_VLLM_VERSION}",
+                            wsl_lock,
                         ],
                     )
                     if rc != 0:
@@ -598,7 +638,7 @@ class EngineInstallerService:
                     s.vllm_use_wsl = True
                     s.vllm_wsl_python = "$HOME/.omnillm-vllm/bin/vllm"
                     self._store.save_settings(s)
-                    found_bin = "wsl:~/.omnillm-vllm/bin/vllm"
+                    found_bin = "wsl:$HOME/.omnillm-vllm/bin/vllm"
                 else:
                     venv_dir = engines_root / "vllm-venv"
                     rc = self._run_subprocess(job_id, [sys.executable, "-m", "venv", str(venv_dir)])
@@ -607,10 +647,16 @@ class EngineInstallerService:
                     pip_bin = venv_dir / "bin" / "pip"
                     rc = self._run_subprocess(
                         job_id,
-                        [str(pip_bin), "install", "--upgrade", "pip", f"vllm=={PINNED_VLLM_VERSION}"],
+                        [str(pip_bin), "install", f"pip=={PINNED_PIP_VERSION}"],
                     )
                     if rc != 0:
-                        raise RuntimeError(f"pip install vllm falló con código {rc}")
+                        raise RuntimeError(f"pip install pip=={PINNED_PIP_VERSION} falló con código {rc}")
+                    rc = self._run_subprocess(
+                        job_id,
+                        [str(pip_bin), "install", "--require-hashes", "-r", str(lock_path)],
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"pip install vllm (--require-hashes) falló con código {rc}")
                     vllm_bin = venv_dir / "bin" / "vllm"
                     if vllm_bin.exists():
                         found_bin = str(vllm_bin)
