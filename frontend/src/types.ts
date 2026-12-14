@@ -325,6 +325,7 @@ export interface ClientConfigResult {
 
 // ── Model router (gateway) ────────────────────────────────────────────────
 export type GatewayPrivacy = 'privado' | 'publico'
+export type GatewayApiFormat = 'openai' | 'anthropic'
 
 export interface GatewayConfig {
   enabled: boolean
@@ -346,10 +347,40 @@ export interface GatewayBackend {
   id: string
   name: string
   base_url: string
+  api_format: GatewayApiFormat
   privacy: GatewayPrivacy
   api_key: string
   models: string[]
+  extra_headers: Record<string, string>
+  provider: string
   enabled: boolean
+}
+
+export interface GatewayCatalogModel {
+  id: string
+  name?: string
+  contextLength?: number
+  maxOutputTokens?: number
+  toolCalling?: boolean
+  supportsVision?: boolean
+  supportsReasoning?: boolean
+}
+
+/** A backend template: OmniRoute's provider registry plus local servers. */
+export interface GatewayCatalogEntry {
+  provider: string
+  name: string
+  category: 'local' | 'remote'
+  api_format: GatewayApiFormat
+  base_url: string
+  auth: 'bearer' | 'x-api-key' | 'none'
+  requires_api_key: boolean
+  privacy: GatewayPrivacy
+  extra_headers: Record<string, string>
+  default_context_length: number | null
+  passthrough_models: boolean
+  requires_reasoning_content_echo: boolean
+  models: GatewayCatalogModel[]
 }
 
 export interface GatewayClient {
@@ -374,6 +405,8 @@ export interface GatewayRecentEntry {
   confidential: boolean
   status: number
   ms: number
+  /** Client API, or `cliente→backend` when the router translated it. */
+  api?: string
 }
 
 export interface StrataPreset {

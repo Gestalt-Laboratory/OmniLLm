@@ -51,7 +51,9 @@ def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: s
     return RouteTarget(
         backend_id=LOCAL_BACKEND_ID,
         backend_name="Motor local de OmniLLm",
-        base_url=engine.base_url.rstrip("/"),
+        # OmniLLm's engines are OpenAI-compatible and serve under /v1.
+        base_url=f"{engine.base_url.rstrip('/')}/v1",
+        api_format="openai",
         api_key=engine.api_key,
         privacy="privado",
         upstream_model=upstream or engine.model,
@@ -64,7 +66,9 @@ def _backend_target(backend: GatewayBackend, upstream: str, public_model: str) -
         backend_id=backend.id,
         backend_name=backend.name or backend.id,
         base_url=backend.base_url,
+        api_format=backend.api_format,
         api_key=backend.api_key,
+        extra_headers=dict(backend.extra_headers),
         privacy=backend.privacy,
         upstream_model=upstream,
         public_model=public_model,

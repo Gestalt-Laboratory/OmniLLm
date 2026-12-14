@@ -16,6 +16,10 @@ datas = [
 vllm_lock = ROOT / "backend" / "services" / "vllm-requirements.lock"
 if vllm_lock.is_file():
     datas.append((str(vllm_lock), "backend/services"))
+# Router: provider catalog generated from OmniRoute's registry (scripts/sync_omniroute_catalog.py).
+router_catalog = ROOT / "backend" / "gateway" / "omniroute" / "providers.json"
+if router_catalog.is_file():
+    datas.append((str(router_catalog), "backend/gateway/omniroute"))
 if (MH_ROOT / "frontend" / "dist").is_dir():
     datas.append((str(MH_ROOT / "frontend" / "dist"), "micro_harness_bundled/frontend/dist"))
 mh_pkg = MH_ROOT / "micro_harness"
