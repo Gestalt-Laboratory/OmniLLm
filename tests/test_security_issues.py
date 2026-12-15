@@ -687,3 +687,55 @@ def test_issue2_workflow_actions_pinned_and_no_clobber():
     assert len(uses_refs) >= 10
     for ref in uses_refs:
         assert re.match(r"^[^@]+@[0-9a-f]{40}$", ref), f"Action not pinned to 40-char SHA: {ref}"
+
+
+# ── Issue #33: Reject managed security/host flags in extra_args ─────────
+
+
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        "--host 0.0.0.0",
+        "--host=0.0.0.0",
+        "--port 9000",
+        "--listen 0.0.0.0",
+        "--api-key secret",
+        "--api-key-file /tmp/k",
+        "--api_key=secret",
+        "--log-file /tmp/x.log",
+        "--log_file=/tmp/x.log",
+        "--trust-remote-code",
+        "--trust_remote_code",
+    ],
+)
+def test_issue33_split_extra_args_rejects_managed_flags(bad_extra: str):
+    from backend.engines.base import split_extra_args
+
+    with pytest.raises(ValueError, match="Opción no permitida en extra_args"):
+        split_extra_args(bad_extra)
+
+
+def test_issue33_split_extra_args_allows_safe_flags():
+    from backend.engines.base import split_extra_args
+
+    assert split_extra_args("--flash-attn --ctx-size 4096") == ["--flash-attn", "--ctx-size", "4096"]
+
+
+def test_issue33_preview_and_start_reject_disallowed_extra_args(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        for bad in ("--host 0.0.0.0", "--log-file /tmp/x.log", "--trust-remote-code", "--api-key abc"):
+            payload = LaunchConfig(
+                engine="llamacpp",
+                model_path=str(tmp_path / "m.gguf"),
+                extra_args=bad,
+            ).model_dump()
+            prev = client.post("/api/engines/preview", json=payload)
+            assert prev.status_code == 400
+            start = client.post("/api/engines/start", json=payload)
+            assert start.status_code == 400

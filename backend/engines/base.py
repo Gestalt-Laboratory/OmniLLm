@@ -37,6 +37,9 @@ class LaunchSpec:
 _SECRET_CLI_FLAGS = frozenset(
     {"--api-key", "--hf-token", "--token", "--password", "--secret", "--auth-token"}
 )
+_DISALLOWED_EXTRA_ARG_FLAGS = frozenset(
+    {"--host", "--port", "--listen", "--log-file", "--trust-remote-code"}
+)
 _LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
 
 
@@ -149,15 +152,27 @@ def format_cmd_preview(argv: list[str]) -> str:
     return " ".join(out)
 
 
+def validate_extra_args(tokens: list[str]) -> list[str]:
+    """Reject managed server, security, or logging flags passed via `extra_args`."""
+    for token in tokens:
+        flag = token.split("=", 1)[0].strip().lower().replace("_", "-")
+        if flag in _DISALLOWED_EXTRA_ARG_FLAGS or flag.startswith("--api-key"):
+            raise ValueError(
+                f"Opción no permitida en extra_args: '{token}'. Configura este parámetro desde OmniLLm."
+            )
+    return tokens
+
+
 def split_extra_args(extra: str) -> list[str]:
     """Parse extra CLI args safely without crashing on unmatched quotes."""
     text = (extra or "").strip()
     if not text:
         return []
     try:
-        return shlex.split(text, posix=False)
+        tokens = shlex.split(text, posix=False)
     except ValueError:
-        return text.split()
+        tokens = text.split()
+    return validate_extra_args(tokens)
 
 
 def run_version_probe(argv: list[str], timeout: float = 3.0) -> str:
