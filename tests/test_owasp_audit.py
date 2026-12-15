@@ -368,7 +368,7 @@ def test_secret_elimination_across_basalt_preview_presets_and_connectors(tmp_pat
                 engine="llamacpp",
                 model_path=str(tmp_path / "m.gguf"),
                 api_key=secret,
-                extra_args=f"--api-key {secret}",
+                extra_args=f"--token {secret}",
             ).model_dump(),
         ).json()
         assert secret not in prev["argv"]

@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines import ADAPTERS, get_adapter
-from backend.engines.base import get_lan_ipv4_addresses, mask_argv_secrets, resolve_bind_host
+from backend.engines.base import get_lan_ipv4_addresses, mask_argv_secrets, resolve_bind_host, split_extra_args
 from backend.engines.strata import list_presets as list_strata_presets
 from backend.harness_loader import (
     get_harness_startup_warning,
@@ -306,6 +306,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
         settings = store.get_settings()
+        try:
+            split_extra_args(config.extra_args)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         _, is_external = resolve_bind_host(config)
         if is_external and not (config.strata_preset or "").strip():
             if config.engine == "ollama" and not config.allow_unauthenticated_external:
