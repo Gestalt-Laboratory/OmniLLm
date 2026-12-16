@@ -170,6 +170,7 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
     pub_b64 = base64.b64encode(pk_bytes).decode("ascii")
     sig_bytes = (base64.b64encode(bytes(r_enc) + s_int.to_bytes(32, "little")).decode("ascii") + "\n").encode("utf-8")
     monkeypatch.setattr(upd_mod, "RELEASE_SIGNING_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr("backend.harness_loader.RELEASE_SIGNING_PUBLIC_KEY_B64", pub_b64)
     monkeypatch.setattr(mh_updater, "release_public_key_b64", pub_b64)
     base_url = "https://github.com/cobraneeo/MicroHarness/releases/download/v1.0.99"
     remote_files = {
@@ -321,7 +322,24 @@ async def test_omnillm_embedded_microharness_updater_and_overlay(tmp_path: Path,
                 info = tarfile.TarInfo(name=name)
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
-        install_runtime_bundle(eq_tar, MICROHARNESS_VERSION, data_dir)
+        eq_sha = hashlib.sha256(eq_tar.read_bytes()).hexdigest().lower()
+        eq_sums = f"{eq_sha}  MicroHarness-runtime-{MICROHARNESS_VERSION}.tar.gz\n".encode("utf-8")
+        eq_r_int = int.from_bytes(hashlib.sha512(prefix + eq_sums).digest(), "little") % upd_mod._ED_L
+        eq_rx, eq_ry, eq_rz, _ = upd_mod._ed_scalarmult(upd_mod._ED_B, eq_r_int)
+        eq_inv_z = pow(eq_rz, upd_mod._ED_Q - 2, upd_mod._ED_Q)
+        eq_r_enc = bytearray(((eq_ry * eq_inv_z) % upd_mod._ED_Q).to_bytes(32, "little"))
+        if ((eq_rx * eq_inv_z) % upd_mod._ED_Q) & 1:
+            eq_r_enc[31] |= 0x80
+        eq_k_int = int.from_bytes(hashlib.sha512(bytes(eq_r_enc) + pk_bytes + eq_sums).digest(), "little") % upd_mod._ED_L
+        eq_s_int = (eq_r_int + eq_k_int * a_scalar) % upd_mod._ED_L
+        eq_sig = (base64.b64encode(bytes(eq_r_enc) + eq_s_int.to_bytes(32, "little")).decode("ascii") + "\n").encode("utf-8")
+        install_runtime_bundle(
+            eq_tar,
+            MICROHARNESS_VERSION,
+            data_dir,
+            checksums_bytes=eq_sums,
+            checksums_sig_bytes=eq_sig,
+        )
         assert resolve_harness_runtime(data_dir).source == "submodule"
 
         # Path traversal inside runtime tar archive is rejected
