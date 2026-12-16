@@ -221,7 +221,9 @@ def configure_opencode(
     merged = _deep_merge(existing, patch)
     rendered = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
     write_private_text(path, rendered)
-    preview = redact_secrets_in_text(rendered, [api_key] if api_key else ())
+    # Preview only the OmniLLm patch so existing user secrets in other providers never leak.
+    preview_rendered = json.dumps(patch, indent=2, ensure_ascii=False) + "\n"
+    preview = redact_secrets_in_text(preview_rendered, [api_key] if api_key else ())
 
     return {
         "client": "opencode",
@@ -325,7 +327,21 @@ def configure_deepseek_harness(
 
     rendered = yaml.safe_dump(entries, sort_keys=False, allow_unicode=True)
     write_private_text(path, rendered)
-    preview = redact_secrets_in_text(rendered, [api_key] if api_key else ())
+    # Preview only the OmniLLm entries so existing user secrets in cordis.patch.yml never leak.
+    preview_entries = [
+        {
+            "id": "agent-default-model",
+            "name": "@deepseek-ai/dsh-agent-default-model",
+            "config": {"provider": "omnillm", "model": model_id},
+        },
+        {
+            "id": "llm-pi-ai",
+            "name": "@deepseek-ai/dsh-llm-pi-ai",
+            "config": {"providers": {"omnillm": provider_entry}},
+        },
+    ]
+    preview_rendered = yaml.safe_dump(preview_entries, sort_keys=False, allow_unicode=True)
+    preview = redact_secrets_in_text(preview_rendered, [api_key] if api_key else ())
 
     return {
         "client": "deepseek-harness",
