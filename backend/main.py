@@ -62,6 +62,7 @@ load_micro_harness_with_fallback()
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
+from micro_harness.secrets import is_masked_or_empty
 from micro_harness.updater import UpdateManager, create_updates_router, select_runtime_bundle_asset
 from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
 
@@ -79,6 +80,21 @@ class PresetSaveBody(BaseModel):
     id: Optional[str] = None
     name: str
     config: LaunchConfig
+
+
+def _resolve_launch_config(config: LaunchConfig, store: ConfigStore) -> LaunchConfig:
+    """Resolve preset API keys on the server and reject masked placeholder keys."""
+    if is_masked_or_empty(config.api_key) and config.preset_id:
+        resolved = store.get_preset_secret(config.preset_id)
+        if resolved:
+            config = config.model_copy(update={"api_key": resolved})
+    clean_key = (config.api_key or "").strip()
+    if clean_key == "****" or "…" in clean_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Clave enmascarada: vuelve a introducirla.",
+        )
+    return config
 
 
 def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = ()) -> FastAPI:
@@ -285,6 +301,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:
+        config = _resolve_launch_config(config, store)
         settings = store.get_settings()
         adapter = get_adapter(config.engine)
         try:
@@ -305,6 +322,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
+        config = _resolve_launch_config(config, store)
         settings = store.get_settings()
         try:
             split_extra_args(config.extra_args)
