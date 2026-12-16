@@ -739,3 +739,137 @@ def test_issue33_preview_and_start_reject_disallowed_extra_args(tmp_path: Path):
             assert prev.status_code == 400
             start = client.post("/api/engines/start", json=payload)
             assert start.status_code == 400
+
+
+# ── Issue #29: Strict remote LAN allowlist ──────────────────────────────
+
+
+def _materialize_route_path(path_template: str) -> str:
+    import re
+
+    def _repl(match: re.Match[str]) -> str:
+        name = match.group(1).split(":", 1)[0]
+        if name == "client":
+            return "opencode"
+        if name == "engine_id":
+            return "llamacpp"
+        if name == "full_path":
+            return "index.html"
+        return "test-item"
+
+    return re.sub(r"\{([^}]+)\}", _repl, path_template)
+
+
+def test_issue29_remote_client_allowlist_blocks_all_non_allowlisted_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.routing import APIRoute, APIWebSocketRoute
+    from starlette.websockets import WebSocketDisconnect
+
+    from backend.lan_access import REMOTE_ALLOWED_HTTP_ROUTES, REMOTE_ALLOWED_WS_PATHS
+
+    token = "lan-issue29-secret"
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", token)
+    monkeypatch.setenv("OMNILLM_ALLOWED_HOSTS", "192.168.1.50")
+    monkeypatch.setenv("OMNILLM_ALLOWED_ORIGINS", "http://192.168.1.50:7860")
+
+    app = create_app(data_dir=tmp_path / "data")
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(
+        app,
+        base_url="http://192.168.1.50:7860",
+        client=("192.168.1.99", 54321),
+    ) as lan_client:
+        # Walk every registered HTTP route on the FastAPI app
+        checked_routes = 0
+        for route in app.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            concrete_path = _materialize_route_path(route.path)
+            for method in sorted(route.methods or ()):
+                if method in ("HEAD", "OPTIONS"):
+                    continue
+                checked_routes += 1
+                resp = lan_client.request(method, concrete_path, headers=auth_headers)
+                if (method, concrete_path) in REMOTE_ALLOWED_HTTP_ROUTES:
+                    assert resp.status_code != 403, f"Allowlisted route {(method, concrete_path)} unexpectedly blocked"
+                elif method == "GET" and concrete_path in ("/", "/favicon.ico"):
+                    assert resp.status_code != 403
+                elif concrete_path == "/index.html" and route.path == "/{full_path:path}":
+                    assert resp.status_code != 403
+                else:
+                    assert resp.status_code == 403, (
+                        f"Non-allowlisted route {(method, concrete_path)} returned {resp.status_code} instead of 403"
+                    )
+
+        assert checked_routes >= 40
+
+        # Explicit checks for high-risk administrative/agent routes and path normalization tricks
+        blocked_requests = [
+            ("GET", "/api/settings"),
+            ("PUT", "/api/settings"),
+            ("PUT", "/api/agent/config"),
+            ("POST", "/api/agent/sessions"),
+            ("POST", "/api/agent/approvals/req-1"),
+            ("POST", "/api/agent/workspace/trust"),
+            ("PUT", "/api/agent/skills/evil"),
+            ("POST", "/api/agent/browser/action"),
+            ("PUT", "/api/agent/mcp"),
+            ("POST", "/api/folders"),
+            ("DELETE", "/api/folders"),
+            ("POST", "/api/clients/configure/opencode"),
+            ("POST", "/api/engines/start"),
+            ("POST", "/api/updates/apply"),
+            ("POST", "/api/updates/microharness/apply"),
+            ("GET", "/micro-harness"),
+            ("GET", "/micro-harness/index.html"),
+            ("GET", "http://192.168.1.50:7860//api/settings"),
+            ("GET", "/api/models/../settings"),
+            ("GET", "/API/settings"),
+            ("GET", "/openapi.json"),
+            ("GET", "/docs"),
+        ]
+        for method, path in blocked_requests:
+            res = lan_client.request(method, path, headers=auth_headers, json={})
+            assert res.status_code == 403, f"{method} {path} returned {res.status_code}, expected 403"
+
+        # Allowlisted endpoints work for authenticated LAN client
+        assert lan_client.get("/api/app/mode", headers=auth_headers).status_code == 200
+        assert lan_client.get("/api/engines/status", headers=auth_headers).status_code == 200
+        assert lan_client.get("/api/models/local", headers=auth_headers).status_code == 200
+        assert lan_client.get("/api/telemetry/history", headers=auth_headers).status_code == 200
+        chat_res = lan_client.post(
+            "/api/chat/stream",
+            headers=auth_headers,
+            json={"messages": [{"role": "user", "content": "hola"}]},
+        )
+        # 503 means it reached the chat handler (no engine running), not blocked by 403
+        assert chat_res.status_code == 503
+
+        # WebSocket allowlist: /ws/telemetry allowed, /ws/logs rejected with 1008
+        ws_headers = {"Sec-WebSocket-Protocol": f"bearer.{token}"}
+        ws_paths = [r.path for r in app.routes if isinstance(r, APIWebSocketRoute)]
+        assert "/ws/telemetry" in ws_paths and "/ws/logs" in ws_paths
+        for ws_path in ws_paths:
+            if ws_path in REMOTE_ALLOWED_WS_PATHS:
+                with lan_client.websocket_connect(f"ws://192.168.1.50:7860{ws_path}", headers=ws_headers) as ws:
+                    payload = ws.receive_json()
+                    assert isinstance(payload, dict)
+            else:
+                with pytest.raises(WebSocketDisconnect) as exc:
+                    with lan_client.websocket_connect(f"ws://192.168.1.50:7860{ws_path}", headers=ws_headers) as ws:
+                        ws.receive_text()
+                assert exc.value.code == 1008
+
+    # Loopback clients still have full access
+    for loopback_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1:7860",
+            client=(loopback_ip, 50000),
+        ) as local_client:
+            assert local_client.get("/api/settings", headers=auth_headers).status_code == 200
+            assert local_client.get("/api/agent/config", headers=auth_headers).status_code == 200
+            assert local_client.get("/api/engines", headers=auth_headers).status_code == 200
+            assert local_client.get("/api/clients/status", headers=auth_headers).status_code == 200

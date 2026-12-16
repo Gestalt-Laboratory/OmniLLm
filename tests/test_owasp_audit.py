@@ -209,10 +209,15 @@ def test_lan_token_origin_and_remote_locks(tmp_path: Path, monkeypatch):
         assert auth_res.status_code == 302
         assert LAN_TOKEN_COOKIE in auth_res.headers.get("set-cookie", "")
 
-        assert lan_client.get("/api/engines").status_code == 200
+        assert lan_client.get("/api/engines/status").status_code == 200
+        assert lan_client.get("/api/engines").status_code == 403
+        assert lan_client.get("/api/settings").status_code == 403
         assert lan_client.get(f"/api/fs/browse?path={tmp_path}").status_code == 403
 
-        current_settings = lan_client.get("/api/settings").json()
+        current_settings = local_client.get(
+            "/api/settings",
+            headers={"Authorization": "Bearer lan-secret-xyz"},
+        ).json()
         current_settings["engine_paths"]["llama"] = "/tmp/evil-bin"
         put_res = lan_client.put("/api/settings", json=current_settings)
         assert put_res.status_code == 403

@@ -30,6 +30,7 @@ from backend.harness_loader import (
     load_micro_harness_with_fallback,
     resolve_harness_runtime,
 )
+from backend.lan_access import RemoteLanAllowlistMiddleware
 from backend.models import (
     AppSettings,
     ChatStreamRequest,
@@ -172,6 +173,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: OMNILLM_ALLOWED_HOSTS=my-pc.local,192.168.1.20
+    # Inner middleware enforces the strict remote LAN allowlist after LocalOnlyMiddleware authenticates.
+    app.add_middleware(RemoteLanAllowlistMiddleware)
     app.add_middleware(
         LocalOnlyMiddleware,
         extra_hosts=list(allowed_hosts),
