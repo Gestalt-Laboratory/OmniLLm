@@ -741,6 +741,134 @@ def test_issue33_preview_and_start_reject_disallowed_extra_args(tmp_path: Path):
             assert start.status_code == 400
 
 
+# ── Issue #30: Resolve preset secrets and reject masked API keys ─────────
+
+
+def test_issue30_launching_preset_resolves_real_secret_from_store(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    real_secret = "omn_real_secret_key_4567"
+    captured_configs: list[LaunchConfig] = []
+
+    def fake_start_engine(self, config: LaunchConfig, settings):
+        captured_configs.append(config)
+
+    monkeypatch.setattr(ProcessManager, "start_engine", fake_start_engine)
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        saved = client.post(
+            "/api/presets",
+            json={
+                "id": "preset-lan",
+                "name": "LAN Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    host="0.0.0.0",
+                    allow_external=True,
+                    api_key=real_secret,
+                ).model_dump(),
+            },
+        )
+        assert saved.status_code == 200
+
+        listed = client.get("/api/presets").json()
+        assert len(listed) == 1
+        preset = listed[0]
+        assert preset["config"]["api_key"] == "omn…4567"
+        assert preset["config"]["preset_id"] == ""
+
+        launch_payload = dict(preset["config"])
+        launch_payload["preset_id"] = preset["id"]
+
+        prev = client.post("/api/engines/preview", json=launch_payload)
+        assert prev.status_code == 200
+        assert not any("sin API Key" in w for w in prev.json()["warnings"])
+
+        start = client.post("/api/engines/start", json=launch_payload)
+        assert start.status_code == 200
+        assert len(captured_configs) == 1
+        assert captured_configs[0].api_key == real_secret
+
+
+def test_issue30_short_preset_secret_resolves_from_store(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    short_secret = "short99"
+    captured_configs: list[LaunchConfig] = []
+    monkeypatch.setattr(ProcessManager, "start_engine", lambda self, cfg, s: captured_configs.append(cfg))
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        saved = client.post(
+            "/api/presets",
+            json={
+                "id": "preset-short",
+                "name": "Short Secret Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    api_key=short_secret,
+                ).model_dump(),
+            },
+        )
+        assert saved.status_code == 200
+        preset = client.get("/api/presets").json()[0]
+        assert preset["config"]["api_key"] == "****"
+
+        launch_payload = dict(preset["config"])
+        launch_payload["preset_id"] = preset["id"]
+        assert client.post("/api/engines/preview", json=launch_payload).status_code == 200
+        assert client.post("/api/engines/start", json=launch_payload).status_code == 200
+        assert captured_configs[0].api_key == short_secret
+
+
+@pytest.mark.parametrize("masked_key", ["omn…4567", "****", "sk-very-long-prefix…9999"])
+def test_issue30_preview_and_start_reject_masked_api_keys(tmp_path: Path, masked_key: str):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        # Save a preset without an API key to also verify preset_id without secret cannot bypass check
+        client.post(
+            "/api/presets",
+            json={
+                "id": "preset-nokey",
+                "name": "No Key Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    api_key="",
+                ).model_dump(),
+            },
+        )
+
+        for pid in ("", "unknown-preset", "preset-nokey"):
+            payload = LaunchConfig(
+                engine="llamacpp",
+                model_path=str(tmp_path / "m.gguf"),
+                api_key=masked_key,
+                preset_id=pid,
+            ).model_dump()
+            prev = client.post("/api/engines/preview", json=payload)
+            assert prev.status_code == 400
+            assert "enmascarada" in prev.json()["detail"].lower()
+
+            start = client.post("/api/engines/start", json=payload)
+            assert start.status_code == 400
+            assert "enmascarada" in start.json()["detail"].lower()
+
+
 # ── Issue #34: CI workflow permissions and protected tag-only signing ─────
 
 

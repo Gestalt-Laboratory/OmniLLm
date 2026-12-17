@@ -75,6 +75,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   allow_external: false,
   port: 8080,
   api_key: '',
+  preset_id: '',
   max_context: 262144,
   max_output_tokens: 131072,
   kv_cache_type: 'auto',

@@ -101,6 +101,7 @@ export interface LaunchConfig {
   allow_unauthenticated_external?: boolean
   port: number
   api_key: string
+  preset_id?: string
   max_context: number
   max_output_tokens: number
   kv_cache_type: string
