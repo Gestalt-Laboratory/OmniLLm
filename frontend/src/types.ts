@@ -319,6 +319,126 @@ export interface ClientConfigResult {
   base_url: string
   provider: string
   preview: string
+  /** `router`: through the OmniLLm router (own key, `omnillm` model); `motor`: straight to the engine. */
+  via?: 'router' | 'motor'
+}
+
+// ── Model router (gateway) ────────────────────────────────────────────────
+export type GatewayPrivacy = 'privado' | 'publico'
+export type GatewayApiFormat = 'openai' | 'anthropic'
+
+export interface GatewayConfig {
+  enabled: boolean
+  host: string
+  port: number
+}
+
+export interface GatewayStatus {
+  config: GatewayConfig
+  running: boolean
+  url: string
+  error: string
+  local_engine: { running: boolean; model: string }
+  backends: number
+  clients: number
+}
+
+export interface GatewayBackend {
+  id: string
+  name: string
+  base_url: string
+  api_format: GatewayApiFormat
+  privacy: GatewayPrivacy
+  api_key: string
+  models: string[]
+  extra_headers: Record<string, string>
+  provider: string
+  /** Context window of its models (sizes the Context Kernel package); null = unknown (32k). */
+  context_window: number | null
+  /** Thinking-mode APIs that need `reasoning_content` echoed back (DeepSeek, Kimi…). */
+  reasoning_content_echo: boolean
+  enabled: boolean
+}
+
+export interface GatewayCatalogModel {
+  id: string
+  name?: string
+  contextLength?: number
+  maxOutputTokens?: number
+  toolCalling?: boolean
+  supportsVision?: boolean
+  supportsReasoning?: boolean
+}
+
+/** A backend template: OmniRoute's provider registry plus local servers. */
+export interface GatewayCatalogEntry {
+  provider: string
+  name: string
+  category: 'local' | 'remote'
+  api_format: GatewayApiFormat
+  base_url: string
+  auth: 'bearer' | 'x-api-key' | 'none'
+  requires_api_key: boolean
+  privacy: GatewayPrivacy
+  extra_headers: Record<string, string>
+  default_context_length: number | null
+  context_window: number | null
+  passthrough_models: boolean
+  requires_reasoning_content_echo: boolean
+  models: GatewayCatalogModel[]
+}
+
+export type GatewayCkEngine = 'normal' | 'confidencial'
+
+export interface GatewayClient {
+  id: string
+  name: string
+  nda: boolean
+  key_hint: string
+  created_at: number
+  /** Context Kernel project whose context and specs the router adds to each user turn. */
+  ck_project: string
+  ck_engine: GatewayCkEngine
+  ck_specs: boolean
+}
+
+export interface GatewayContextSettings {
+  normal_url: string
+  confidential_url: string
+  /** Masked; send it back unchanged to keep it, empty to delete it. */
+  normal_token: string
+  confidential_token: string
+  client_name: string
+}
+
+export interface GatewayContextTest {
+  ok: boolean
+  error?: string
+  confidential?: boolean
+  requirements_status?: string
+  requirements?: number
+  notes?: number
+  confidential_notice?: string | null
+}
+
+export interface GatewayClientCreated extends GatewayClient {
+  key: string
+  note: string
+}
+
+export interface GatewayRecentEntry {
+  ts: number
+  client: string
+  model: string
+  backend: string
+  privacy: GatewayPrivacy | ''
+  confidential: boolean
+  status: number
+  ms: number
+  /** Client API, or `cliente→backend` when the router translated it. */
+  api?: string
+  /** Context Kernel stage: ok/cache with notes, error, rechazado… */
+  context?: string
 }
 
 export interface StrataPreset {
