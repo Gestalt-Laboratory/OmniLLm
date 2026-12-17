@@ -261,6 +261,11 @@ class ConfigStore:
         self._settings = self._load_or_init_settings()
         self._presets = self._load_presets()
 
+    @property
+    def secrets(self) -> SecretStore:
+        """The shared secret store (one per data dir: its fallback file has one writer)."""
+        return self._secrets
+
     def _load_or_init_settings(self) -> AppSettings:
         if self.settings_file.exists():
             try:
@@ -408,6 +413,17 @@ class ConfigStore:
                     return p.model_copy(deep=True)
         return None
 
+    def get_preset_secret(self, preset_id: str) -> str:
+        """Return the unmasked API key stored for *preset_id*, or '' if unset."""
+        pid = (preset_id or "").strip()
+        if not pid:
+            return ""
+        with self._lock:
+            for p in self._presets:
+                if p.id == pid:
+                    return p.config.api_key or self._secrets.get_secret(self._preset_secret_key(pid))
+        return ""
+
     def list_presets(self, *, mask_secrets: bool = False) -> list[ModelPreset]:
         with self._lock:
             items = [p.model_copy(deep=True) for p in self._presets]
@@ -442,6 +458,7 @@ class ConfigStore:
             target_id = existing.id if existing is not None else uuid.uuid4().hex[:10]
             skey = self._preset_secret_key(target_id)
             cfg_copy = config.model_copy(deep=True)
+            cfg_copy.preset_id = ""
             incoming_key = cfg_copy.api_key
             if incoming_key == CLEAR_SECRET_SENTINEL:
                 self._secrets.delete_secret(skey)

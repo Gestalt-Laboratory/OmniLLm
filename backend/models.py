@@ -138,6 +138,7 @@ class LaunchConfig(BaseModel):
     allow_unauthenticated_external: bool = False
     port: int = 8080
     api_key: str = ""
+    preset_id: str = ""
 
     # Context & generation
     max_context: int = 262144
