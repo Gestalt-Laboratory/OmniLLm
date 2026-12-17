@@ -9,6 +9,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -83,24 +86,6 @@ jobs:
           } else {
             & $iscc packaging\OmniLLm.iss
           }
-      - name: Sign Windows installer (when Authenticode secret is configured)
-        env:
-          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
-          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CSC_LINK)) {
-            Write-Host "Skipping Authenticode signing: WINDOWS_CSC_LINK secret not configured."
-            exit 0
-          }
-          $certBytes = [Convert]::FromBase64String($env:WINDOWS_CSC_LINK.Trim())
-          $certPath = "$env:RUNNER_TEMP\codesign.pfx"
-          [IO.File]::WriteAllBytes($certPath, $certBytes)
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw "signtool.exe not found" }
-          Get-ChildItem release\*.exe | ForEach-Object {
-            & $signtool sign /f $certPath /p $env:WINDOWS_CSC_KEY_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
-          }
-          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-windows-x64
@@ -134,28 +119,6 @@ jobs:
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
           OMNILLM_VERSION="${TAG_VER:-1.0.4}" SKIP_FRONTEND=1 bash packaging/macos/build_dmg.sh
-      - name: Sign macOS DMG (when Developer ID secret is configured)
-        env:
-          APPLE_DEVELOPER_CERT_B64: ${{ secrets.APPLE_DEVELOPER_CERT_B64 }}
-          APPLE_DEVELOPER_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_CERT_PASSWORD }}
-          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
-        run: |
-          if [ -z "${APPLE_DEVELOPER_CERT_B64:-}" ] || [ -z "${APPLE_SIGN_IDENTITY:-}" ]; then
-            echo "Skipping macOS Developer ID signing: signing secrets not configured."
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/dev-cert.p12"
-          echo "$APPLE_DEVELOPER_CERT_B64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "temp-pass" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "temp-pass" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_DEVELOPER_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          for dmg in release/*.dmg; do
-            codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$dmg"
-          done
-          rm -f "$CERT_PATH" "$KEYCHAIN_PATH"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OmniLLm-macos-arm64
@@ -203,10 +166,108 @@ jobs:
             release/*.AppImage
           if-no-files-found: ignore
 
+  sign-windows:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows]
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OmniLLm-windows-x64
+          path: release
+      - name: Sign Windows installer
+        env:
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CSC_LINK) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CSC_KEY_PASSWORD)) {
+            throw "Missing required Authenticode signing secrets (WINDOWS_CSC_LINK / WINDOWS_CSC_KEY_PASSWORD)."
+          }
+          $certBytes = [Convert]::FromBase64String($env:WINDOWS_CSC_LINK.Trim())
+          $certPath = "$env:RUNNER_TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, $certBytes)
+          try {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found" }
+            $exes = Get-ChildItem release\*.exe
+            if (-not $exes) { throw "No Windows installer found to sign." }
+            $exes | ForEach-Object {
+              & $signtool sign /f $certPath /p $env:WINDOWS_CSC_KEY_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($_.Name)" }
+            }
+          } finally {
+            Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OmniLLm-windows-x64-signed
+          path: release/*.exe
+
+  sign-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos]
+    runs-on: macos-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OmniLLm-macos-arm64
+          path: release
+      - name: Sign and notarize macOS DMG
+        env:
+          APPLE_DEVELOPER_CERT_B64: ${{ secrets.APPLE_DEVELOPER_CERT_B64 }}
+          APPLE_DEVELOPER_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_CERT_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+        run: |
+          if [ -z "${APPLE_DEVELOPER_CERT_B64:-}" ] || [ -z "${APPLE_DEVELOPER_CERT_PASSWORD:-}" ] || [ -z "${APPLE_SIGN_IDENTITY:-}" ]; then
+            echo "Missing required macOS signing secrets (APPLE_DEVELOPER_CERT_B64 / APPLE_DEVELOPER_CERT_PASSWORD / APPLE_SIGN_IDENTITY)." >&2
+            exit 1
+          fi
+          if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ] || [ -z "${APPLE_NOTARY_KEY_B64:-}" ]; then
+            echo "Missing required macOS notarization secrets (APPLE_NOTARY_KEY_ID / APPLE_NOTARY_ISSUER_ID / APPLE_NOTARY_KEY_B64)." >&2
+            exit 1
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/dev-cert.p12"
+          NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            rm -f "$CERT_PATH" "$KEYCHAIN_PATH" "$NOTARY_KEY_PATH"
+          }
+          trap cleanup EXIT
+          echo "$APPLE_DEVELOPER_CERT_B64" | base64 --decode > "$CERT_PATH"
+          echo "$APPLE_NOTARY_KEY_B64" | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 600 "$NOTARY_KEY_PATH"
+          security create-keychain -p "temp-pass" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "temp-pass" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_DEVELOPER_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          shopt -s nullglob
+          dmgs=(release/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "No macOS DMG found to sign." >&2
+            exit 1
+          fi
+          for dmg in "${dmgs[@]}"; do
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$dmg"
+            xcrun notarytool submit "$dmg" --key "$NOTARY_KEY_PATH" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+            xcrun stapler staple "$dmg"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OmniLLm-macos-arm64-signed
+          path: release/*.dmg
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-macos, build-linux]
+    needs: [sign-windows, sign-macos, build-linux]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -214,11 +275,24 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts
-      - name: Generate SHA256SUMS (and optional Ed25519 signature)
+          name: OmniLLm-windows-x64-signed
+          path: artifacts/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OmniLLm-macos-arm64-signed
+          path: artifacts/macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OmniLLm-linux-x86_64
+          path: artifacts/linux
+      - name: Generate SHA256SUMS and Ed25519 signature
         env:
           RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
         run: |
+          if [ -z "${RELEASE_ED25519_PRIVATE_KEY:-}" ]; then
+            echo "Missing required RELEASE_ED25519_PRIVATE_KEY secret." >&2
+            exit 1
+          fi
           shopt -s nullglob
           mkdir -p artifacts/stage
           for f in artifacts/*/*.exe artifacts/*/*.dmg artifacts/*/*.deb artifacts/*/*.tar.gz artifacts/*/*.AppImage; do
@@ -229,8 +303,7 @@ jobs:
             exit 1
           fi
           (cd artifacts/stage && sha256sum * > ../SHA256SUMS)
-          if [ -n "${RELEASE_ED25519_PRIVATE_KEY:-}" ]; then
-            python3 - <<'PY'
+          python3 - <<'PY'
           import base64, os
           from pathlib import Path
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -239,26 +312,30 @@ jobs:
           sig = key.sign(Path("artifacts/SHA256SUMS").read_bytes())
           Path("artifacts/SHA256SUMS.sig").write_text(base64.b64encode(sig).decode() + "\n", encoding="utf-8")
           PY
+          if [ ! -s artifacts/SHA256SUMS.sig ]; then
+            echo "Failed to generate artifacts/SHA256SUMS.sig." >&2
+            exit 1
           fi
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             artifacts/stage/*
             artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.sig
       - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          shopt -s nullglob
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists; refusing to overwrite published artifacts." >&2
             exit 1
           fi
-          EXTRA_SIG=()
-          if [ -f artifacts/SHA256SUMS.sig ]; then
-            EXTRA_SIG+=(artifacts/SHA256SUMS.sig)
+          if [ ! -s artifacts/SHA256SUMS.sig ]; then
+            echo "Missing artifacts/SHA256SUMS.sig; refusing to publish unsigned release." >&2
+            exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" artifacts/stage/* artifacts/SHA256SUMS "${EXTRA_SIG[@]}" \
+          shopt -s nullglob
+          gh release create "$GITHUB_REF_NAME" artifacts/stage/* artifacts/SHA256SUMS artifacts/SHA256SUMS.sig \
             --repo "$GITHUB_REPOSITORY" \
             --title "OmniLLm $GITHUB_REF_NAME" \
             --generate-notes

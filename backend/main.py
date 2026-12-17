@@ -63,8 +63,12 @@ load_micro_harness_with_fallback()
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
 from micro_harness.router import create_agent_router
+from micro_harness.secrets import is_masked_or_empty
 from micro_harness.updater import UpdateManager, create_updates_router, select_runtime_bundle_asset
 from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
+
+# The router imports micro_harness modules: only after the verified runtime is loaded above.
+from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -92,6 +96,21 @@ def _is_remote_request(request: Request) -> bool:
         and client_host not in ("testclient", "127.0.0.1", "::1", "localhost")
         and not client_host.startswith("127.")
     )
+
+
+def _resolve_launch_config(config: LaunchConfig, store: ConfigStore) -> LaunchConfig:
+    """Resolve preset API keys on the server and reject masked placeholder keys."""
+    if is_masked_or_empty(config.api_key) and config.preset_id:
+        resolved = store.get_preset_secret(config.preset_id)
+        if resolved:
+            config = config.model_copy(update={"api_key": resolved})
+    clean_key = (config.api_key or "").strip()
+    if clean_key == "****" or "…" in clean_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Clave enmascarada: vuelve a introducirla.",
+        )
+    return config
 
 
 def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = ()) -> FastAPI:
@@ -132,6 +151,26 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             ready=True,
         )
 
+    def gateway_active_engine() -> Optional[ActiveEngine]:
+        info = agent_endpoint_provider()
+        if not info.ready or not info.base_url:
+            return None
+        st = proc_mgr.get_state()
+        window = st.config.max_context if st.config else None
+        return ActiveEngine(
+            base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine, context_window=window
+        )
+
+    gateway_store = GatewayStore(store.data_dir, store.secrets)
+    gateway_server = GatewayServer(
+        create_gateway_app(
+            gateway_store,
+            gateway_active_engine,
+            on_local_progress=telemetry.record_generation_progress,
+            on_local_complete=telemetry.record_generation_complete,
+        )
+    )
+
     agent_harness = AgentHarness(
         agent_dir=store.data_dir / "agent",
         default_workspace=ROOT_DIR,
@@ -153,8 +192,40 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         can_auto_install_fn=_can_auto_install_update,
     )
 
+    class _RuntimeOverlayUpdateManager(UpdateManager):
+        """Capture verified SHA256SUMS + SHA256SUMS.sig so overlays are re-verified at startup."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._verified_checksums: bytes = b""
+            self._verified_checksums_sig: bytes = b""
+
+        async def _verify_downloaded_asset(self, part: Path, asset_name: str) -> None:
+            self._verified_checksums = b""
+            self._verified_checksums_sig = b""
+            sums_bytes = b""
+            sig_bytes = b""
+            orig_dl = self._download_text_asset
+
+            async def _capturing_dl(url: str) -> bytes:
+                nonlocal sums_bytes, sig_bytes
+                data = await orig_dl(url)
+                if url == self._state.checksums_url:
+                    sums_bytes = data
+                elif url == self._state.checksums_sig_url:
+                    sig_bytes = data
+                return data
+
+            self._download_text_asset = _capturing_dl  # type: ignore[method-assign]
+            try:
+                await super()._verify_downloaded_asset(part, asset_name)
+            finally:
+                self._download_text_asset = orig_dl  # type: ignore[method-assign]
+            self._verified_checksums = sums_bytes
+            self._verified_checksums_sig = sig_bytes
+
     harness_info = resolve_harness_runtime(store.data_dir)
-    mh_updater = UpdateManager(
+    mh_updater = _RuntimeOverlayUpdateManager(
         app_name="MicroHarness",
         current_version=MH_APP_VERSION,
         github_repo=MH_GITHUB_REPO,
@@ -163,7 +234,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         can_auto_install_fn=_can_auto_install_update,
         prefs_filename="microharness_update_prefs.json",
         asset_selector=select_runtime_bundle_asset,
-        custom_installer=lambda tar_path, ver: install_runtime_bundle(tar_path, ver, store.data_dir),
+        custom_installer=lambda tar_path, ver: install_runtime_bundle(
+            tar_path,
+            ver,
+            store.data_dir,
+            checksums_bytes=mh_updater._verified_checksums,
+            checksums_sig_bytes=mh_updater._verified_checksums_sig,
+        ),
         version_filter=is_compatible_harness_version,
     )
 
@@ -174,9 +251,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         telemetry.start()
         updater.startup_check_and_maybe_update()
         mh_updater.startup_check_and_maybe_update()
+        gw_cfg = gateway_store.get_config()
+        if gw_cfg.enabled:
+            await gateway_server.start(gw_cfg)
         try:
             yield
         finally:
+            await gateway_server.stop()
             await mh_updater.stop()
             await updater.stop()
             await telemetry.stop()
@@ -191,7 +272,14 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         env_var="OMNILLM_ALLOWED_HOSTS",
         origins_env_var="OMNILLM_ALLOWED_ORIGINS",
         auth_token_env_var="OMNILLM_LAN_TOKEN",
-        lan_restricted_prefixes=("/api/agent/mcp", "/api/hf/download", "/api/fs/browse", "/api/dialogs/"),
+        lan_restricted_prefixes=(
+            "/api/agent/mcp",
+            "/api/hf/download",
+            "/api/fs/browse",
+            "/api/dialogs/",
+            "/api/clients/",
+            "/api/gateway",
+        ),
     )
 
     # Store references on app.state for tests/introspection
@@ -206,9 +294,12 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.mh_updater = mh_updater
     app.state.harness_info = harness_info
     app.state.client_paths = {}
+    app.state.gateway_store = gateway_store
+    app.state.gateway_server = gateway_server
 
     app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
+    app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
     app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────
@@ -298,6 +389,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:
+        config = _resolve_launch_config(config, store)
         settings = store.get_settings()
         adapter = get_adapter(config.engine)
         try:
@@ -318,6 +410,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
+        config = _resolve_launch_config(config, store)
         settings = store.get_settings()
         try:
             split_extra_args(config.extra_args)
@@ -728,6 +821,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.post("/api/clients/configure/{client}")
     async def configure_client_endpoint(
         client: Literal["opencode", "deepseek-harness"],
+        via: Optional[Literal["router", "motor"]] = Query(default=None),
     ) -> dict[str, Any]:
         st = proc_mgr.get_state()
         if st.status != "running" or not st.api_url:
@@ -743,17 +837,31 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         vision = cfg.vision if cfg else "off"
         engine = st.engine or (cfg.engine if cfg else "basalt")
 
-        model_id = await asyncio.to_thread(
-            resolve_served_model_id,
-            st.api_url,
-            st.model_name,
-            api_key,
-        )
+        # Through the router (default when it is running) the client gets a stable URL,
+        # its own key and the `omnillm` model, which follows whatever engine is running.
+        route = via or ("router" if gateway_server.listening else "motor")
+        if route == "router":
+            listening = gateway_server.listening
+            if listening is None:
+                raise HTTPException(status_code=409, detail="Activa el router de OmniLLm antes de conectar el cliente a través de él.")
+            _, client_key = gateway_store.rotate_client(client, name=client)
+            api_url = f"http://{listening.host}:{listening.port}"
+            model_id = "omnillm"
+            api_key = client_key
+            engine = f"router · {engine}"
+        else:
+            api_url = st.api_url
+            model_id = await asyncio.to_thread(
+                resolve_served_model_id,
+                st.api_url,
+                st.model_name,
+                api_key,
+            )
         cp = getattr(app.state, "client_paths", {}) or {}
         if client == "opencode":
-            return await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 configure_opencode,
-                st.api_url,
+                api_url,
                 model_id,
                 engine,
                 max_ctx,
@@ -762,17 +870,19 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
                 vision,
                 cp.get("opencode"),
             )
-        return await asyncio.to_thread(
-            configure_deepseek_harness,
-            st.api_url,
-            model_id,
-            engine,
-            max_ctx,
-            max_out,
-            api_key,
-            vision,
-            cp.get("deepseek-harness"),
-        )
+        else:
+            result = await asyncio.to_thread(
+                configure_deepseek_harness,
+                api_url,
+                model_id,
+                engine,
+                max_ctx,
+                max_out,
+                api_key,
+                vision,
+                cp.get("deepseek-harness"),
+            )
+        return {**result, "via": route}
 
     # ── Settings ──────────────────────────────────────────────────────────
     @app.get("/api/settings")

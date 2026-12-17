@@ -17,6 +17,16 @@ import {
   EnginePreviewResponse,
   EngineStatus,
   ExternalClientId,
+  GatewayBackend,
+  GatewayCatalogEntry,
+  GatewayClient,
+  GatewayClientCreated,
+  GatewayCkEngine,
+  GatewayConfig,
+  GatewayContextSettings,
+  GatewayContextTest,
+  GatewayRecentEntry,
+  GatewayStatus,
   FSBrowseResponse,
   HFQuantOption,
   HFSearchResult,
@@ -42,7 +52,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`
     try {
       const data = await res.json()
-      msg = data.detail || data.error || msg
+      const detail = data.detail || data.error || msg
+      // FastAPI validation errors come as a list of {msg, loc}.
+      msg = Array.isArray(detail)
+        ? detail.map((d: { msg?: string }) => (d && d.msg) || String(d)).join(' · ')
+        : typeof detail === 'string'
+          ? detail
+          : JSON.stringify(detail)
     } catch {
       /* ignore */
     }
@@ -59,6 +75,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   allow_external: false,
   port: 8080,
   api_key: '',
+  preset_id: '',
   max_context: 262144,
   max_output_tokens: 131072,
   kv_cache_type: 'auto',
@@ -193,6 +210,37 @@ export const api = {
     }),
 
   getClientsStatus: () => request<ClientsStatus>('/api/clients/status'),
+
+  // Model router (gateway)
+  getGatewayStatus: () => request<GatewayStatus>('/api/gateway/status'),
+  setGatewayConfig: (cfg: GatewayConfig) =>
+    request<GatewayStatus>('/api/gateway/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  getGatewayBackends: () => request<GatewayBackend[]>('/api/gateway/backends'),
+  getGatewayCatalog: () => request<GatewayCatalogEntry[]>('/api/gateway/catalog'),
+  saveGatewayBackend: (b: GatewayBackend) =>
+    request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
+  deleteGatewayBackend: (id: string) =>
+    request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
+  createGatewayClient: (body: { id: string; name: string; nda: boolean }) =>
+    request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),
+  getGatewayContext: () => request<GatewayContextSettings>('/api/gateway/context'),
+  saveGatewayContext: (body: {
+    normal_url: string
+    confidential_url: string
+    normal_token?: string
+    confidential_token?: string
+  }) => request<GatewayContextSettings>('/api/gateway/context', { method: 'PUT', body: JSON.stringify(body) }),
+  testGatewayContext: (engine: GatewayCkEngine, project: string) =>
+    request<GatewayContextTest>('/api/gateway/context/test', { method: 'POST', body: JSON.stringify({ engine, project }) }),
+  updateGatewayClient: (
+    id: string,
+    body: { name?: string; nda?: boolean; ck_project?: string; ck_engine?: GatewayCkEngine; ck_specs?: boolean },
+  ) =>
+    request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteGatewayClient: (id: string) =>
+    request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayRecent: () => request<GatewayRecentEntry[]>('/api/gateway/recent'),
   configureClient: (client: ExternalClientId) =>
     request<ClientConfigResult>(`/api/clients/configure/${client}`, { method: 'POST' }),
 
