@@ -163,8 +163,40 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         can_auto_install_fn=_can_auto_install_update,
     )
 
+    class _RuntimeOverlayUpdateManager(UpdateManager):
+        """Capture verified SHA256SUMS + SHA256SUMS.sig so overlays are re-verified at startup."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._verified_checksums: bytes = b""
+            self._verified_checksums_sig: bytes = b""
+
+        async def _verify_downloaded_asset(self, part: Path, asset_name: str) -> None:
+            self._verified_checksums = b""
+            self._verified_checksums_sig = b""
+            sums_bytes = b""
+            sig_bytes = b""
+            orig_dl = self._download_text_asset
+
+            async def _capturing_dl(url: str) -> bytes:
+                nonlocal sums_bytes, sig_bytes
+                data = await orig_dl(url)
+                if url == self._state.checksums_url:
+                    sums_bytes = data
+                elif url == self._state.checksums_sig_url:
+                    sig_bytes = data
+                return data
+
+            self._download_text_asset = _capturing_dl  # type: ignore[method-assign]
+            try:
+                await super()._verify_downloaded_asset(part, asset_name)
+            finally:
+                self._download_text_asset = orig_dl  # type: ignore[method-assign]
+            self._verified_checksums = sums_bytes
+            self._verified_checksums_sig = sig_bytes
+
     harness_info = resolve_harness_runtime(store.data_dir)
-    mh_updater = UpdateManager(
+    mh_updater = _RuntimeOverlayUpdateManager(
         app_name="MicroHarness",
         current_version=MH_APP_VERSION,
         github_repo=MH_GITHUB_REPO,
@@ -173,7 +205,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         can_auto_install_fn=_can_auto_install_update,
         prefs_filename="microharness_update_prefs.json",
         asset_selector=select_runtime_bundle_asset,
-        custom_installer=lambda tar_path, ver: install_runtime_bundle(tar_path, ver, store.data_dir),
+        custom_installer=lambda tar_path, ver: install_runtime_bundle(
+            tar_path,
+            ver,
+            store.data_dir,
+            checksums_bytes=mh_updater._verified_checksums,
+            checksums_sig_bytes=mh_updater._verified_checksums_sig,
+        ),
         version_filter=is_compatible_harness_version,
     )
 
