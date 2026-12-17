@@ -275,14 +275,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         env_var="OMNILLM_ALLOWED_HOSTS",
         origins_env_var="OMNILLM_ALLOWED_ORIGINS",
         auth_token_env_var="OMNILLM_LAN_TOKEN",
-        lan_restricted_prefixes=(
-            "/api/agent/mcp",
-            "/api/hf/download",
-            "/api/fs/browse",
-            "/api/dialogs/",
-            "/api/clients/",
-            "/api/gateway",
-        ),
+        # RemoteLanAllowlistMiddleware supersedes the legacy prefix denylist with a strict
+        # allowlist and full IPv4-mapped IPv6 loopback handling.
+        lan_restricted_prefixes=(),
     )
 
     # Store references on app.state for tests/introspection
