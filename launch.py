@@ -23,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 from backend.config_store import DATA_DIR, bundle_root, is_frozen  # noqa: E402
 from backend.engines.base import get_lan_ipv4_addresses  # noqa: E402
 from backend.main import app  # noqa: E402
+import micro_harness.local_only as _mh_local_only  # noqa: E402
 from micro_harness.local_only import build_allowed_origins, is_loopback_host  # noqa: E402
 
 EDGE_PATHS = [
@@ -214,15 +215,20 @@ def main() -> None:
     )
 
     lan_token = os.environ.get("OMNILLM_LAN_TOKEN", "").strip()
+    _install_log_filter = getattr(_mh_local_only, "install_uvicorn_token_log_filter", None)
+    if callable(_install_log_filter):
+        _install_log_filter(env_vars=("OMNILLM_LAN_TOKEN", "MICROHARNESS_LAN_TOKEN"))
+
     if args.allow_external or not is_loopback_host(effective_host):
         if not lan_token:
             lan_token = secrets.token_urlsafe(32)
             os.environ["OMNILLM_LAN_TOKEN"] = lan_token
-        lan_urls = [f"http://{ip}:{port}/?token={lan_token}" for ip in get_lan_ipv4_addresses()]
-        url = f"http://{probe_host}:{port}/?token={lan_token}"
+        lan_urls = [f"http://{ip}:{port}/" for ip in get_lan_ipv4_addresses()]
+        url = f"http://{probe_host}:{port}/"
         print(
             f"[AVISO DE SEGURIDAD] OmniLLm escuchando en red externa ({effective_host}:{port}). "
-            f"Se requiere token LAN para acceder. URL local: {url}"
+            f"Se requiere token LAN para acceder (introdúcelo en el formulario de acceso /_lan_auth). "
+            f"Token LAN: {lan_token} | URL local: {url}"
             + (f" | URLs LAN: {', '.join(lan_urls)}" if lan_urls else ""),
             flush=True,
         )
