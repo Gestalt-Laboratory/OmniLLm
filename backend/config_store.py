@@ -11,7 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from backend.models import AppSettings, LaunchConfig, ModelFolder, ModelPreset
+from backend.models import (
+    AppSettings,
+    LaunchConfig,
+    ModelFolder,
+    ModelPreset,
+    validate_folder_path,
+    validate_settings_security,
+)
 from micro_harness.secrets import (
     CLEAR_SECRET_SENTINEL,
     SecretStore,
@@ -328,6 +335,7 @@ class ConfigStore:
         return masked
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
+        validate_settings_security(settings)
         with self._lock:
             incoming_token = settings.hf_token
             if incoming_token == CLEAR_SECRET_SENTINEL:
@@ -345,7 +353,8 @@ class ConfigStore:
             return self._settings.model_copy(deep=True)
 
     def add_folder(self, path: str, label: str = "") -> AppSettings:
-        norm_new = str(Path(path)).rstrip("\\/")
+        clean_path = validate_folder_path(path)
+        norm_new = str(Path(clean_path)).rstrip("\\/")
         with self._lock:
             for f in self._settings.model_folders:
                 if f.path.rstrip("\\/").lower() == norm_new.lower():

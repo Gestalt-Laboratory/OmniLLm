@@ -41,6 +41,7 @@ from backend.models import (
     FolderDeleteRequest,
     LaunchConfig,
     PickFileRequest,
+    validate_folder_path,
 )
 from backend.services.client_connectors import (
     configure_deepseek_harness,
@@ -83,6 +84,18 @@ class PresetSaveBody(BaseModel):
     id: Optional[str] = None
     name: str
     config: LaunchConfig
+
+
+_REMOTE_ALLOWED_SETTINGS_FIELDS: frozenset[str] = frozenset()
+
+
+def _is_remote_request(request: Request) -> bool:
+    client_host = (request.client.host if request.client else "").strip().lower()
+    return (
+        bool(client_host)
+        and client_host not in ("testclient", "127.0.0.1", "::1", "localhost")
+        and not client_host.startswith("127.")
+    )
 
 
 def _resolve_launch_config(config: LaunchConfig, store: ConfigStore) -> LaunchConfig:
@@ -474,15 +487,22 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         return [f.model_dump(mode="json") for f in store.get_settings().model_folders]
 
     @app.post("/api/folders")
-    async def add_folder(req: FolderAddRequest) -> AppSettings:
+    async def add_folder(req: FolderAddRequest, request: Request) -> AppSettings:
+        if _is_remote_request(request):
+            raise HTTPException(status_code=403, detail="No se permite añadir carpetas desde un equipo remoto.")
         if not req.path.strip():
             raise HTTPException(status_code=400, detail="Ruta vacía")
-        store.add_folder(req.path.strip(), req.label.strip())
+        try:
+            store.add_folder(req.path.strip(), req.label.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         model_probe.invalidate()
         return store.get_settings_masked()
 
     @app.delete("/api/folders")
-    async def delete_folder(req: FolderDeleteRequest) -> AppSettings:
+    async def delete_folder(req: FolderDeleteRequest, request: Request) -> AppSettings:
+        if _is_remote_request(request):
+            raise HTTPException(status_code=403, detail="No se permite eliminar carpetas desde un equipo remoto.")
         store.remove_folder(req.path)
         model_probe.invalidate()
         return store.get_settings_masked()
@@ -664,7 +684,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.post("/api/hf/download")
     async def hf_download(req: DownloadRequest) -> dict[str, Any]:
         settings = store.get_settings()
-        target = req.target_dir.strip() or settings.default_download_dir
+        try:
+            target = validate_folder_path(req.target_dir.strip() or settings.default_download_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not target:
             raise HTTPException(status_code=400, detail="Carpeta de destino requerida")
         req.target_dir = target
@@ -868,16 +891,28 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     @app.put("/api/settings")
     async def update_settings(new_settings: AppSettings, request: Request) -> AppSettings:
-        client_host = (request.client.host if request.client else "").strip().lower()
-        is_remote = bool(client_host) and client_host not in ("testclient", "127.0.0.1", "::1", "localhost") and not client_host.startswith("127.")
-        if os.environ.get("OMNILLM_LAN_TOKEN", "").strip() and is_remote:
+        if _is_remote_request(request):
             current = store.get_settings()
-            if new_settings.engine_paths != current.engine_paths:
-                raise HTTPException(
-                    status_code=403,
-                    detail="No se permite modificar `engine_paths` desde un equipo remoto.",
-                )
-        store.save_settings(new_settings)
+            masked_current = store.get_settings_masked()
+            for field_name in AppSettings.model_fields:
+                if field_name in _REMOTE_ALLOWED_SETTINGS_FIELDS:
+                    continue
+                new_val = getattr(new_settings, field_name)
+                if field_name == "hf_token":
+                    if new_val != masked_current.hf_token and new_val != current.hf_token:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="No se permite modificar `hf_token` desde un equipo remoto.",
+                        )
+                elif new_val != getattr(current, field_name):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"No se permite modificar `{field_name}` desde un equipo remoto.",
+                    )
+        try:
+            store.save_settings(new_settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         model_probe.invalidate()
         return store.get_settings_masked()
 

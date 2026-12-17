@@ -741,6 +741,138 @@ def test_issue33_preview_and_start_reject_disallowed_extra_args(tmp_path: Path):
             assert start.status_code == 400
 
 
+def test_issue32_vllm_compatibility_probe_uses_wsl_exec(monkeypatch, tmp_path: Path):
+    import subprocess
+    import sys
+
+    from backend.engines.vllm import VllmAdapter
+    from backend.models import AppSettings, LocalModel
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen_cmds.append(list(argv))
+        if argv[:4] == ["wsl", "-d", "Ubuntu-22.04", "--exec"] and argv[4] == "sh":
+            return subprocess.CompletedProcess(argv, 0, stdout="/home/luis\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("backend.engines.vllm.shutil.which", lambda name: "C:\\Windows\\System32\\wsl.exe" if name == "wsl" else None)
+    monkeypatch.setattr("backend.engines.vllm.subprocess.run", fake_run)
+
+    adapter = VllmAdapter()
+    settings = AppSettings(
+        vllm_use_wsl=True,
+        vllm_wsl_distro="Ubuntu-22.04",
+        vllm_wsl_python="$HOME/.omnillm-vllm/bin/python3",
+    )
+    model = LocalModel(
+        id="model",
+        name="model",
+        path=str(model_dir),
+        folder=str(tmp_path),
+        format="safetensors",
+        size_bytes=16,
+    )
+    ok, err = adapter.probe_model(model, settings, tmp_path)
+    assert ok is True
+    assert err == ""
+    probe_cmds = [c for c in seen_cmds if "-c" in c and "ModelConfig" in c[c.index("-c") + 1]]
+    assert len(probe_cmds) == 1
+    cmd = probe_cmds[0]
+    assert "--exec" in cmd
+    assert "--" not in cmd
+    assert cmd[:4] == ["wsl", "-d", "Ubuntu-22.04", "--exec"]
+    assert cmd[4] == "/home/luis/.omnillm-vllm/bin/python3"
+
+
+def test_issue32_rejects_wsl_metacharacters_and_unc_paths(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        base = client.get("/api/settings").json()
+
+        for bad_py in ("touch /tmp/x; python3", "$(id)/python3", "-e python3", "python3 && id", "/opt/../bin/python3"):
+            payload = {**base, "vllm_wsl_python": bad_py}
+            res = client.put("/api/settings", json=payload)
+            assert res.status_code == 400, f"Expected 400 for vllm_wsl_python={bad_py!r}"
+
+        for bad_distro in ("Ubuntu;id", "-e", "Ubuntu && id", "Ubuntu $(id)"):
+            payload = {**base, "vllm_wsl_distro": bad_distro}
+            res = client.put("/api/settings", json=payload)
+            assert res.status_code == 400, f"Expected 400 for vllm_wsl_distro={bad_distro!r}"
+
+        valid_payload = {
+            **base,
+            "vllm_wsl_distro": "Ubuntu-22.04",
+            "vllm_wsl_python": "$HOME/.omnillm-vllm/bin/python3",
+        }
+        assert client.put("/api/settings", json=valid_payload).status_code == 200
+
+        for bad_path in ("\\\\192.168.1.99\\share", "//attacker.example/share", "smb://attacker.example/share"):
+            res_dl = client.put("/api/settings", json={**base, "default_download_dir": bad_path})
+            assert res_dl.status_code == 400, f"Expected 400 for default_download_dir={bad_path!r}"
+
+            res_mf = client.put(
+                "/api/settings",
+                json={**base, "model_folders": [{"path": bad_path, "label": "evil", "enabled": True}]},
+            )
+            assert res_mf.status_code == 400, f"Expected 400 for model_folders={bad_path!r}"
+
+            res_folder = client.post("/api/folders", json={"path": bad_path, "label": "evil"})
+            assert res_folder.status_code == 400, f"Expected 400 for POST /api/folders={bad_path!r}"
+
+
+def test_issue32_remote_settings_and_folders_restricted(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", "lan-token-32")
+    app = create_app(data_dir=tmp_path / "data", allowed_hosts=["192.168.1.50"])
+
+    with TestClient(app, base_url="http://127.0.0.1:7860", client=("127.0.0.1", 50000)) as local_client:
+        s0 = local_client.get("/api/settings", headers={"Authorization": "Bearer lan-token-32"}).json()
+        s0["hf_token"] = "hf_super_secret_token_32"
+        assert local_client.put(
+            "/api/settings",
+            headers={"Authorization": "Bearer lan-token-32"},
+            json=s0,
+        ).status_code == 200
+
+    with TestClient(app, base_url="http://192.168.1.50:7860", client=("192.168.1.99", 54321)) as lan_client:
+        hdrs = {"Authorization": "Bearer lan-token-32"}
+        current = lan_client.get("/api/settings", headers=hdrs).json()
+
+        # Unchanged round-trip succeeds (even with masked hf_token)
+        assert lan_client.put("/api/settings", headers=hdrs, json=current).status_code == 200
+
+        # Mutating any host/security setting remotely is rejected with 403
+        mutations = [
+            {"vllm_wsl_python": "/usr/bin/python3"},
+            {"vllm_wsl_distro": "Debian"},
+            {"vllm_use_wsl": not current["vllm_use_wsl"]},
+            {"default_download_dir": str(tmp_path / "other")},
+            {"model_folders": [{"path": str(tmp_path), "label": "x", "enabled": True}]},
+            {"hf_token": "hf_new_token"},
+            {"engine_paths": {**current["engine_paths"], "llama": "/tmp/evil"}},
+        ]
+        for patch in mutations:
+            res = lan_client.put("/api/settings", headers=hdrs, json={**current, **patch})
+            assert res.status_code == 403, f"Expected 403 for remote mutation {patch!r}"
+
+        assert lan_client.post("/api/folders", headers=hdrs, json={"path": str(tmp_path)}).status_code == 403
+        assert lan_client.request("DELETE", "/api/folders", headers=hdrs, json={"path": str(tmp_path)}).status_code == 403
+
+
 # ── Issue #31: Client connector previews & remote LAN restriction ────────
 
 

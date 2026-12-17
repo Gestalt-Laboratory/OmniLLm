@@ -1,8 +1,66 @@
 """Pydantic v2 data models for OmniLLm."""
 from __future__ import annotations
 
+import re
+from pathlib import PureWindowsPath
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
+
+_WSL_PYTHON_RE = re.compile(
+    r"^(?:\$HOME/|~/|/)?[A-Za-z0-9_.][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*$"
+)
+_WSL_DISTRO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_NETWORK_URI_PREFIXES = ("smb://", "cifs://", "nfs://", "file://", "http://", "https://")
+
+
+def is_unc_or_network_path(raw: str) -> bool:
+    """Return True if *raw* looks like a UNC, SMB, or network path."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    if s.startswith(("\\\\", "//")):
+        return True
+    low = s.lower()
+    if low.startswith(_NETWORK_URI_PREFIXES):
+        return True
+    return PureWindowsPath(s).drive.startswith("\\\\")
+
+
+def is_valid_wsl_python(raw: str) -> bool:
+    """Return True if *raw* is empty or a safe POSIX binary name/path without shell metacharacters."""
+    s = (raw or "").strip()
+    if not s:
+        return True
+    if any(ch in s for ch in ("\x00", "\n", "\r")) or any(seg in (".", "..") for seg in s.split("/")):
+        return False
+    return bool(_WSL_PYTHON_RE.match(s))
+
+
+def is_valid_wsl_distro(raw: str) -> bool:
+    """Return True if *raw* is empty or a safe WSL distribution name."""
+    s = (raw or "").strip()
+    if not s:
+        return True
+    return bool(_WSL_DISTRO_RE.match(s))
+
+
+def validate_folder_path(raw: str) -> str:
+    """Validate and return stripped *raw*, rejecting UNC or network paths."""
+    s = (raw or "").strip()
+    if is_unc_or_network_path(s):
+        raise ValueError(f"No se permiten rutas UNC o de red: {s}")
+    return s
+
+
+def validate_settings_security(settings: "AppSettings") -> None:
+    """Validate security-sensitive fields of *settings* before persisting."""
+    if not is_valid_wsl_python(settings.vllm_wsl_python):
+        raise ValueError("`vllm_wsl_python` contiene caracteres o formato no permitido.")
+    if not is_valid_wsl_distro(settings.vllm_wsl_distro):
+        raise ValueError("`vllm_wsl_distro` contiene caracteres no permitidos.")
+    validate_folder_path(settings.default_download_dir)
+    for folder in settings.model_folders:
+        validate_folder_path(folder.path)
 
 EngineId = Literal["basalt", "strata", "llamacpp", "vllm", "ollama"]
 ModelFormat = Literal["basalt", "gguf", "strata", "safetensors", "ollama"]
