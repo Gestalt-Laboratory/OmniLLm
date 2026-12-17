@@ -867,3 +867,52 @@ def test_issue30_preview_and_start_reject_masked_api_keys(tmp_path: Path, masked
             start = client.post("/api/engines/start", json=payload)
             assert start.status_code == 400
             assert "enmascarada" in start.json()["detail"].lower()
+
+
+# ── Issue #34: CI workflow permissions and protected tag-only signing ─────
+
+
+def test_issue34_workflow_least_privilege_and_protected_signing():
+    import yaml
+
+    wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "build-installers.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+    wf = yaml.safe_load(raw_text)
+
+    assert wf.get("permissions") == {"contents": "read"}
+
+    jobs = wf["jobs"]
+    for build_job_name in ("audit", "build-windows", "build-macos", "build-linux"):
+        job = jobs[build_job_name]
+        assert "permissions" not in job
+        job_dump = yaml.safe_dump(job)
+        assert "secrets." not in job_dump
+
+    signing_jobs = ("sign-windows", "sign-macos", "release")
+    for sign_job_name in signing_jobs:
+        job = jobs[sign_job_name]
+        assert job.get("if") == "startsWith(github.ref, 'refs/tags/v')"
+        assert job.get("environment") == "release"
+        uses_list = [step.get("uses", "") for step in job.get("steps", [])]
+        assert not any(u.startswith("actions/checkout@") for u in uses_list)
+
+    sign_win_dump = yaml.safe_dump(jobs["sign-windows"])
+    assert "WINDOWS_CSC_LINK" in sign_win_dump
+    assert "Skipping Authenticode signing" not in sign_win_dump
+
+    sign_mac_dump = yaml.safe_dump(jobs["sign-macos"])
+    assert "APPLE_DEVELOPER_CERT_B64" in sign_mac_dump
+    assert "xcrun notarytool submit" in sign_mac_dump
+    assert "Skipping macOS Developer ID signing" not in sign_mac_dump
+
+    release_job = jobs["release"]
+    assert set(release_job["needs"]) == {"sign-windows", "sign-macos", "build-linux"}
+    assert release_job.get("permissions") == {
+        "contents": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    release_dump = yaml.safe_dump(release_job)
+    assert "RELEASE_ED25519_PRIVATE_KEY" in release_dump
+    assert "artifacts/SHA256SUMS.sig" in release_dump
+    assert "Skipping" not in release_dump

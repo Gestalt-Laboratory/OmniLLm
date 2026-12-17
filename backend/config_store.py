@@ -261,6 +261,11 @@ class ConfigStore:
         self._settings = self._load_or_init_settings()
         self._presets = self._load_presets()
 
+    @property
+    def secrets(self) -> SecretStore:
+        """The shared secret store (one per data dir: its fallback file has one writer)."""
+        return self._secrets
+
     def _load_or_init_settings(self) -> AppSettings:
         if self.settings_file.exists():
             try:
