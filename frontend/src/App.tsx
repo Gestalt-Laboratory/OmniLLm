@@ -8,6 +8,7 @@ import {
   FolderKanban,
   Globe,
   Lock,
+  Network,
   Plug,
   Rocket,
   Settings as SettingsIcon,
@@ -19,6 +20,7 @@ import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
 import { ModelsPage } from './pages/ModelsPage'
+import { RouterPage } from './pages/RouterPage'
 import { SettingsPage } from './pages/SettingsPage'
 import {
   AppSettings,
@@ -35,7 +37,7 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'chat' | 'settings'
+type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'chat' | 'settings'
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   timestamp: 0,
@@ -300,6 +302,10 @@ export function App() {
             <CloudDownload size={17} />
             Hugging Face
           </button>
+          <button className={`nav-item ${tab === 'router' ? 'active' : ''}`} onClick={() => setTab('router')}>
+            <Network size={17} />
+            Router
+          </button>
           <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
             <Bot size={17} />
             MicroHarness
@@ -502,6 +508,8 @@ export function App() {
               }
             />
           )}
+
+          {tab === 'router' && <RouterPage />}
 
           {tab === 'settings' && (
             <SettingsPage

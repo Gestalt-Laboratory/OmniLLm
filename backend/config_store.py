@@ -11,7 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from backend.models import AppSettings, LaunchConfig, ModelFolder, ModelPreset
+from backend.models import (
+    AppSettings,
+    LaunchConfig,
+    ModelFolder,
+    ModelPreset,
+    validate_folder_path,
+    validate_settings_security,
+)
 from micro_harness.secrets import (
     CLEAR_SECRET_SENTINEL,
     SecretStore,
@@ -261,6 +268,11 @@ class ConfigStore:
         self._settings = self._load_or_init_settings()
         self._presets = self._load_presets()
 
+    @property
+    def secrets(self) -> SecretStore:
+        """The shared secret store (one per data dir: its fallback file has one writer)."""
+        return self._secrets
+
     def _load_or_init_settings(self) -> AppSettings:
         if self.settings_file.exists():
             try:
@@ -323,6 +335,7 @@ class ConfigStore:
         return masked
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
+        validate_settings_security(settings)
         with self._lock:
             incoming_token = settings.hf_token
             if incoming_token == CLEAR_SECRET_SENTINEL:
@@ -340,7 +353,8 @@ class ConfigStore:
             return self._settings.model_copy(deep=True)
 
     def add_folder(self, path: str, label: str = "") -> AppSettings:
-        norm_new = str(Path(path)).rstrip("\\/")
+        clean_path = validate_folder_path(path)
+        norm_new = str(Path(clean_path)).rstrip("\\/")
         with self._lock:
             for f in self._settings.model_folders:
                 if f.path.rstrip("\\/").lower() == norm_new.lower():
@@ -408,6 +422,17 @@ class ConfigStore:
                     return p.model_copy(deep=True)
         return None
 
+    def get_preset_secret(self, preset_id: str) -> str:
+        """Return the unmasked API key stored for *preset_id*, or '' if unset."""
+        pid = (preset_id or "").strip()
+        if not pid:
+            return ""
+        with self._lock:
+            for p in self._presets:
+                if p.id == pid:
+                    return p.config.api_key or self._secrets.get_secret(self._preset_secret_key(pid))
+        return ""
+
     def list_presets(self, *, mask_secrets: bool = False) -> list[ModelPreset]:
         with self._lock:
             items = [p.model_copy(deep=True) for p in self._presets]
@@ -442,6 +467,7 @@ class ConfigStore:
             target_id = existing.id if existing is not None else uuid.uuid4().hex[:10]
             skey = self._preset_secret_key(target_id)
             cfg_copy = config.model_copy(deep=True)
+            cfg_copy.preset_id = ""
             incoming_key = cfg_copy.api_key
             if incoming_key == CLEAR_SECRET_SENTINEL:
                 self._secrets.delete_secret(skey)

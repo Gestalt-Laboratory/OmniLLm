@@ -873,3 +873,455 @@ def test_issue29_remote_client_allowlist_blocks_all_non_allowlisted_routes(
             assert local_client.get("/api/agent/config", headers=auth_headers).status_code == 200
             assert local_client.get("/api/engines", headers=auth_headers).status_code == 200
             assert local_client.get("/api/clients/status", headers=auth_headers).status_code == 200
+
+
+def test_issue32_vllm_compatibility_probe_uses_wsl_exec(monkeypatch, tmp_path: Path):
+    import subprocess
+    import sys
+
+    from backend.engines.vllm import VllmAdapter
+    from backend.models import AppSettings, LocalModel
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen_cmds.append(list(argv))
+        if argv[:4] == ["wsl", "-d", "Ubuntu-22.04", "--exec"] and argv[4] == "sh":
+            return subprocess.CompletedProcess(argv, 0, stdout="/home/luis\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("backend.engines.vllm.shutil.which", lambda name: "C:\\Windows\\System32\\wsl.exe" if name == "wsl" else None)
+    monkeypatch.setattr("backend.engines.vllm.subprocess.run", fake_run)
+
+    adapter = VllmAdapter()
+    settings = AppSettings(
+        vllm_use_wsl=True,
+        vllm_wsl_distro="Ubuntu-22.04",
+        vllm_wsl_python="$HOME/.omnillm-vllm/bin/python3",
+    )
+    model = LocalModel(
+        id="model",
+        name="model",
+        path=str(model_dir),
+        folder=str(tmp_path),
+        format="safetensors",
+        size_bytes=16,
+    )
+    ok, err = adapter.probe_model(model, settings, tmp_path)
+    assert ok is True
+    assert err == ""
+    probe_cmds = [c for c in seen_cmds if "-c" in c and "ModelConfig" in c[c.index("-c") + 1]]
+    assert len(probe_cmds) == 1
+    cmd = probe_cmds[0]
+    assert "--exec" in cmd
+    assert "--" not in cmd
+    assert cmd[:4] == ["wsl", "-d", "Ubuntu-22.04", "--exec"]
+    assert cmd[4] == "/home/luis/.omnillm-vllm/bin/python3"
+
+
+def test_issue32_rejects_wsl_metacharacters_and_unc_paths(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        base = client.get("/api/settings").json()
+
+        for bad_py in ("touch /tmp/x; python3", "$(id)/python3", "-e python3", "python3 && id", "/opt/../bin/python3"):
+            payload = {**base, "vllm_wsl_python": bad_py}
+            res = client.put("/api/settings", json=payload)
+            assert res.status_code == 400, f"Expected 400 for vllm_wsl_python={bad_py!r}"
+
+        for bad_distro in ("Ubuntu;id", "-e", "Ubuntu && id", "Ubuntu $(id)"):
+            payload = {**base, "vllm_wsl_distro": bad_distro}
+            res = client.put("/api/settings", json=payload)
+            assert res.status_code == 400, f"Expected 400 for vllm_wsl_distro={bad_distro!r}"
+
+        valid_payload = {
+            **base,
+            "vllm_wsl_distro": "Ubuntu-22.04",
+            "vllm_wsl_python": "$HOME/.omnillm-vllm/bin/python3",
+        }
+        assert client.put("/api/settings", json=valid_payload).status_code == 200
+
+        for bad_path in ("\\\\192.168.1.99\\share", "//attacker.example/share", "smb://attacker.example/share"):
+            res_dl = client.put("/api/settings", json={**base, "default_download_dir": bad_path})
+            assert res_dl.status_code == 400, f"Expected 400 for default_download_dir={bad_path!r}"
+
+            res_mf = client.put(
+                "/api/settings",
+                json={**base, "model_folders": [{"path": bad_path, "label": "evil", "enabled": True}]},
+            )
+            assert res_mf.status_code == 400, f"Expected 400 for model_folders={bad_path!r}"
+
+            res_folder = client.post("/api/folders", json={"path": bad_path, "label": "evil"})
+            assert res_folder.status_code == 400, f"Expected 400 for POST /api/folders={bad_path!r}"
+
+
+def test_issue32_remote_settings_and_folders_restricted(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", "lan-token-32")
+    app = create_app(data_dir=tmp_path / "data", allowed_hosts=["192.168.1.50"])
+
+    with TestClient(app, base_url="http://127.0.0.1:7860", client=("127.0.0.1", 50000)) as local_client:
+        hdrs = {"Authorization": "Bearer lan-token-32"}
+        s0 = local_client.get("/api/settings", headers=hdrs).json()
+        s0["hf_token"] = "hf_super_secret_token_32"
+        assert local_client.put(
+            "/api/settings",
+            headers=hdrs,
+            json=s0,
+        ).status_code == 200
+        current = local_client.get("/api/settings", headers=hdrs).json()
+
+    with TestClient(app, base_url="http://192.168.1.50:7860", client=("192.168.1.99", 54321)) as lan_client:
+        assert lan_client.get("/api/settings", headers=hdrs).status_code == 403
+        assert lan_client.put("/api/settings", headers=hdrs, json=current).status_code == 403
+
+        # Mutating any host/security setting remotely is rejected with 403
+        mutations = [
+            {"vllm_wsl_python": "/usr/bin/python3"},
+            {"vllm_wsl_distro": "Debian"},
+            {"vllm_use_wsl": not current["vllm_use_wsl"]},
+            {"default_download_dir": str(tmp_path / "other")},
+            {"model_folders": [{"path": str(tmp_path), "label": "x", "enabled": True}]},
+            {"hf_token": "hf_new_token"},
+            {"engine_paths": {**current["engine_paths"], "llama": "/tmp/evil"}},
+        ]
+        for patch in mutations:
+            res = lan_client.put("/api/settings", headers=hdrs, json={**current, **patch})
+            assert res.status_code == 403, f"Expected 403 for remote mutation {patch!r}"
+
+        assert lan_client.post("/api/folders", headers=hdrs, json={"path": str(tmp_path)}).status_code == 403
+        assert lan_client.request("DELETE", "/api/folders", headers=hdrs, json={"path": str(tmp_path)}).status_code == 403
+
+
+# ── Issue #31: Client connector previews & remote LAN restriction ────────
+
+
+def test_issue31_connector_preview_excludes_other_provider_secrets(tmp_path: Path):
+    import yaml
+
+    from backend.services.client_connectors import (
+        configure_deepseek_harness,
+        configure_opencode,
+        strip_jsonc_comments,
+    )
+
+    ant_secret = "sk-ant-REALSECRET-1234"
+    oai_secret = "sk-openai-REALSECRET-5678"
+    dsh_other_secret = "sk-dsh-OTHERSECRET-4321"
+    dsh_custom_token = "tok-custom-secret-8765"
+    omnillm_secret = "sk-omnillm-9999"
+
+    oc_path = tmp_path / "opencode.jsonc"
+    oc_path.write_text(
+        json.dumps(
+            {
+                "provider": {"anthropic": {"options": {"apiKey": ant_secret}}},
+                "providers": {"openai": {"settings": {"apiKey": oai_secret}}},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    oc_res = configure_opencode(
+        api_url="http://127.0.0.1:8080",
+        model_id="qwen3",
+        engine="llamacpp",
+        api_key=omnillm_secret,
+        config_path=oc_path,
+    )
+    assert ant_secret not in oc_res["preview"]
+    assert oai_secret not in oc_res["preview"]
+    assert omnillm_secret not in oc_res["preview"]
+    assert "omnillm" in oc_res["preview"]
+    # Disk config still preserves the user's existing providers
+    written_oc = json.loads(strip_jsonc_comments(oc_path.read_text(encoding="utf-8")))
+    assert written_oc["provider"]["anthropic"]["options"]["apiKey"] == ant_secret
+    assert written_oc["providers"]["openai"]["settings"]["apiKey"] == oai_secret
+
+    dsh_path = tmp_path / "cordis.patch.yml"
+    dsh_path.write_text(
+        yaml.safe_dump(
+            [
+                {"id": "custom-secret-entry", "config": {"token": dsh_custom_token}},
+                {
+                    "id": "llm-pi-ai",
+                    "name": "@deepseek-ai/dsh-llm-pi-ai",
+                    "config": {
+                        "providers": {
+                            "anthropic": {
+                                "apiKey": ant_secret,
+                                "headers": {"Authorization": f"Bearer {dsh_other_secret}"},
+                            }
+                        }
+                    },
+                },
+            ],
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    dsh_res = configure_deepseek_harness(
+        api_url="http://127.0.0.1:8080",
+        model_id="qwen3",
+        engine="llamacpp",
+        api_key=omnillm_secret,
+        config_path=dsh_path,
+    )
+    assert ant_secret not in dsh_res["preview"]
+    assert dsh_other_secret not in dsh_res["preview"]
+    assert dsh_custom_token not in dsh_res["preview"]
+    assert omnillm_secret not in dsh_res["preview"]
+    assert "omnillm" in dsh_res["preview"]
+    written_dsh = yaml.safe_load(dsh_path.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in written_dsh}
+    assert by_id["custom-secret-entry"]["config"]["token"] == dsh_custom_token
+    assert by_id["llm-pi-ai"]["config"]["providers"]["anthropic"]["apiKey"] == ant_secret
+
+
+def test_issue31_client_connectors_blocked_from_remote_lan_client(tmp_path: Path, monkeypatch):
+    from backend.models import ServerState
+
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", "lan-secret-xyz")
+    monkeypatch.setenv("OMNILLM_ALLOWED_HOSTS", "192.168.1.50")
+    monkeypatch.setenv("OMNILLM_ALLOWED_ORIGINS", "http://192.168.1.50:7860")
+
+    oc_path = tmp_path / "opencode.jsonc"
+    dsh_path = tmp_path / "cordis.patch.yml"
+    ant_secret = "sk-ant-REALSECRET-remote"
+    oc_path.write_text(
+        json.dumps({"provider": {"anthropic": {"options": {"apiKey": ant_secret}}}}),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=tmp_path / "data")
+    app.state.client_paths = {"opencode": oc_path, "deepseek-harness": dsh_path}
+    running_state = ServerState(
+        status="running",
+        engine="llamacpp",
+        model_name="Demo-Q4",
+        model_path=str(tmp_path / "Demo.gguf"),
+        api_url="http://127.0.0.1:8088",
+        config=LaunchConfig(
+            engine="llamacpp",
+            model_path=str(tmp_path / "Demo.gguf"),
+            model_name="Demo-Q4",
+            api_key="sk-engine-local-9999",
+            port=8088,
+        ),
+    )
+    monkeypatch.setattr(app.state.proc_mgr, "get_state", lambda: running_state)
+    monkeypatch.setattr("backend.main.resolve_served_model_id", lambda url, fb, key="": "Demo-Q4")
+
+    with TestClient(
+        app,
+        base_url="http://192.168.1.50:7860",
+        client=("192.168.1.99", 54321),
+    ) as lan_client:
+        hdrs = {"Authorization": "Bearer lan-secret-xyz"}
+        assert lan_client.get("/api/clients/status", headers=hdrs).status_code == 403
+        assert lan_client.post("/api/clients/configure/opencode", headers=hdrs).status_code == 403
+        assert lan_client.post("/api/clients/configure/deepseek-harness", headers=hdrs).status_code == 403
+
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:7860",
+        client=("127.0.0.1", 50000),
+    ) as local_client:
+        hdrs = {"Authorization": "Bearer lan-secret-xyz"}
+        assert local_client.get("/api/clients/status", headers=hdrs).status_code == 200
+        res = local_client.post("/api/clients/configure/opencode", headers=hdrs)
+        assert res.status_code == 200
+        assert ant_secret not in res.json()["preview"]
+        assert "sk-engine-local-9999" not in res.json()["preview"]
+
+
+# ── Issue #30: Resolve preset secrets and reject masked API keys ─────────
+
+
+def test_issue30_launching_preset_resolves_real_secret_from_store(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    real_secret = "omn_real_secret_key_4567"
+    captured_configs: list[LaunchConfig] = []
+
+    def fake_start_engine(self, config: LaunchConfig, settings):
+        captured_configs.append(config)
+
+    monkeypatch.setattr(ProcessManager, "start_engine", fake_start_engine)
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        saved = client.post(
+            "/api/presets",
+            json={
+                "id": "preset-lan",
+                "name": "LAN Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    host="0.0.0.0",
+                    allow_external=True,
+                    api_key=real_secret,
+                ).model_dump(),
+            },
+        )
+        assert saved.status_code == 200
+
+        listed = client.get("/api/presets").json()
+        assert len(listed) == 1
+        preset = listed[0]
+        assert preset["config"]["api_key"] == "omn…4567"
+        assert preset["config"]["preset_id"] == ""
+
+        launch_payload = dict(preset["config"])
+        launch_payload["preset_id"] = preset["id"]
+
+        prev = client.post("/api/engines/preview", json=launch_payload)
+        assert prev.status_code == 200
+        assert not any("sin API Key" in w for w in prev.json()["warnings"])
+
+        start = client.post("/api/engines/start", json=launch_payload)
+        assert start.status_code == 200
+        assert len(captured_configs) == 1
+        assert captured_configs[0].api_key == real_secret
+
+
+def test_issue30_short_preset_secret_resolves_from_store(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    short_secret = "short99"
+    captured_configs: list[LaunchConfig] = []
+    monkeypatch.setattr(ProcessManager, "start_engine", lambda self, cfg, s: captured_configs.append(cfg))
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        saved = client.post(
+            "/api/presets",
+            json={
+                "id": "preset-short",
+                "name": "Short Secret Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    api_key=short_secret,
+                ).model_dump(),
+            },
+        )
+        assert saved.status_code == 200
+        preset = client.get("/api/presets").json()[0]
+        assert preset["config"]["api_key"] == "****"
+
+        launch_payload = dict(preset["config"])
+        launch_payload["preset_id"] = preset["id"]
+        assert client.post("/api/engines/preview", json=launch_payload).status_code == 200
+        assert client.post("/api/engines/start", json=launch_payload).status_code == 200
+        assert captured_configs[0].api_key == short_secret
+
+
+@pytest.mark.parametrize("masked_key", ["omn…4567", "****", "sk-very-long-prefix…9999"])
+def test_issue30_preview_and_start_reject_masked_api_keys(tmp_path: Path, masked_key: str):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.models import LaunchConfig
+
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        # Save a preset without an API key to also verify preset_id without secret cannot bypass check
+        client.post(
+            "/api/presets",
+            json={
+                "id": "preset-nokey",
+                "name": "No Key Preset",
+                "config": LaunchConfig(
+                    engine="llamacpp",
+                    model_path=str(tmp_path / "m.gguf"),
+                    api_key="",
+                ).model_dump(),
+            },
+        )
+
+        for pid in ("", "unknown-preset", "preset-nokey"):
+            payload = LaunchConfig(
+                engine="llamacpp",
+                model_path=str(tmp_path / "m.gguf"),
+                api_key=masked_key,
+                preset_id=pid,
+            ).model_dump()
+            prev = client.post("/api/engines/preview", json=payload)
+            assert prev.status_code == 400
+            assert "enmascarada" in prev.json()["detail"].lower()
+
+            start = client.post("/api/engines/start", json=payload)
+            assert start.status_code == 400
+            assert "enmascarada" in start.json()["detail"].lower()
+
+
+# ── Issue #34: CI workflow permissions and protected tag-only signing ─────
+
+
+def test_issue34_workflow_least_privilege_and_protected_signing():
+    import yaml
+
+    wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "build-installers.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+    wf = yaml.safe_load(raw_text)
+
+    assert wf.get("permissions") == {"contents": "read"}
+
+    jobs = wf["jobs"]
+    for build_job_name in ("audit", "build-windows", "build-macos", "build-linux"):
+        job = jobs[build_job_name]
+        assert "permissions" not in job
+        job_dump = yaml.safe_dump(job)
+        assert "secrets." not in job_dump
+
+    signing_jobs = ("sign-windows", "sign-macos", "release")
+    for sign_job_name in signing_jobs:
+        job = jobs[sign_job_name]
+        assert job.get("if") == "startsWith(github.ref, 'refs/tags/v')"
+        assert job.get("environment") == "release"
+        uses_list = [step.get("uses", "") for step in job.get("steps", [])]
+        assert not any(u.startswith("actions/checkout@") for u in uses_list)
+
+    sign_win_dump = yaml.safe_dump(jobs["sign-windows"])
+    assert "WINDOWS_CSC_LINK" in sign_win_dump
+    assert "Skipping Authenticode signing" not in sign_win_dump
+
+    sign_mac_dump = yaml.safe_dump(jobs["sign-macos"])
+    assert "APPLE_DEVELOPER_CERT_B64" in sign_mac_dump
+    assert "xcrun notarytool submit" in sign_mac_dump
+    assert "Skipping macOS Developer ID signing" not in sign_mac_dump
+
+    release_job = jobs["release"]
+    assert set(release_job["needs"]) == {"sign-windows", "sign-macos", "build-linux"}
+    assert release_job.get("permissions") == {
+        "contents": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    release_dump = yaml.safe_dump(release_job)
+    assert "RELEASE_ED25519_PRIVATE_KEY" in release_dump
+    assert "artifacts/SHA256SUMS.sig" in release_dump
+    assert "Skipping" not in release_dump

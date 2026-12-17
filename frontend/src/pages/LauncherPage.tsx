@@ -283,6 +283,14 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     setBrowserTarget('mmproj')
   }
 
+  const loadPresetConfig = (p: ModelPreset) => {
+    setConfig({
+      ...p.config,
+      preset_id: p.id,
+      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
+    })
+  }
+
   const handleSavePreset = async () => {
     const name = presetName.trim() || `${config.engine}-${config.model_name || 'custom'}`
     await api.savePreset(name, config)
@@ -350,12 +358,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 value=""
                 onChange={(e) => {
                   const p = presets.find((x) => x.id === e.target.value)
-                  if (p) {
-                    setConfig({
-                      ...p.config,
-                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
-                    })
-                  }
+                  if (p) loadPresetConfig(p)
                 }}
               >
                 <option value="">Cargar preset guardado...</option>
@@ -1130,16 +1133,17 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                         disabled={usingStrataPreset}
                         className={`btn btn-sm ${externalEnabled ? 'btn-primary' : ''}`}
                         onClick={() =>
-                          setConfig((p) => ({
-                            ...p,
-                            allow_external: true,
-                            allow_unauthenticated_external: false,
-                            host: isExternalHostValue(p.host) ? p.host : '0.0.0.0',
-                            api_key:
-                              p.engine !== 'ollama' && !p.api_key.trim()
-                                ? generateRandomApiKey()
-                                : p.api_key,
-                          }))
+                          setConfig((p) => {
+                            const needsGeneratedKey = p.engine !== 'ollama' && !p.api_key.trim()
+                            return {
+                              ...p,
+                              allow_external: true,
+                              allow_unauthenticated_external: false,
+                              host: isExternalHostValue(p.host) ? p.host : '0.0.0.0',
+                              api_key: needsGeneratedKey ? generateRandomApiKey() : p.api_key,
+                              preset_id: needsGeneratedKey ? '' : p.preset_id,
+                            }
+                          })
                         }
                       >
                         <Globe size={13} /> Permitir acceso externo (LAN)
@@ -1184,6 +1188,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                             setConfig((p) => ({
                               ...p,
                               api_key: e.target.value,
+                              preset_id: '',
                               allow_unauthenticated_external: false,
                             }))
                           }
@@ -1197,6 +1202,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                             setConfig((p) => ({
                               ...p,
                               api_key: generateRandomApiKey(),
+                              preset_id: '',
                               allow_unauthenticated_external: false,
                             }))
                           }
@@ -1333,12 +1339,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 <button
                   type="button"
                   style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
-                  onClick={() =>
-                    setConfig({
-                      ...p.config,
-                      allow_external: p.config.allow_external ?? isExternalHostValue(p.config.host),
-                    })
-                  }
+                  onClick={() => loadPresetConfig(p)}
                 >
                   [{p.engine}] {p.name}
                 </button>

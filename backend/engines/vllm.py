@@ -22,7 +22,15 @@ from backend.engines.base import (
     run_version_probe,
     split_extra_args,
 )
-from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.models import (
+    AppSettings,
+    EngineCapability,
+    EngineStatus,
+    LaunchConfig,
+    LocalModel,
+    is_valid_wsl_distro,
+    is_valid_wsl_python,
+)
 from backend.services.model_scanner import (
     AUXILIARY_GGUF_ARCHS,
     AUXILIARY_GGUF_TYPES,
@@ -106,7 +114,13 @@ class VllmAdapter(BaseEngineAdapter):
 
         if native_ok and p is not None:
             version = run_version_probe([str(p), "--version"])
-        elif is_windows and settings.vllm_use_wsl and wsl_exe:
+        elif (
+            is_windows
+            and settings.vllm_use_wsl
+            and wsl_exe
+            and is_valid_wsl_distro(settings.vllm_wsl_distro)
+            and is_valid_wsl_python(settings.vllm_wsl_python)
+        ):
             cmd = [*_wsl_base_cmd(settings.vllm_wsl_distro)]
             vllm_bin = _resolve_wsl_bin(settings.vllm_wsl_python or "vllm", settings.vllm_wsl_distro)
             cmd.extend(["--exec", vllm_bin, "--version"])
@@ -196,6 +210,10 @@ class VllmAdapter(BaseEngineAdapter):
         vllm_args.extend(split_extra_args(config.extra_args))
 
         if use_wsl:
+            if not is_valid_wsl_distro(settings.vllm_wsl_distro):
+                raise ValueError("`vllm_wsl_distro` contiene caracteres no permitidos.")
+            if not is_valid_wsl_python(settings.vllm_wsl_python):
+                raise ValueError("`vllm_wsl_python` contiene caracteres o formato no permitido.")
             argv = [*_wsl_base_cmd(settings.vllm_wsl_distro)]
             vllm_bin = _resolve_wsl_bin(settings.vllm_wsl_python or "vllm", settings.vllm_wsl_distro)
             if vllm_bin.endswith("python") or vllm_bin.endswith("python3"):
@@ -374,14 +392,25 @@ class VllmAdapter(BaseEngineAdapter):
         )
         if py_bin is not None:
             probe_cmd = [str(py_bin), "-c", py_snippet, probe_target]
-        elif is_windows and settings.vllm_use_wsl and shutil.which("wsl"):
+        elif (
+            is_windows
+            and settings.vllm_use_wsl
+            and shutil.which("wsl")
+            and is_valid_wsl_distro(settings.vllm_wsl_distro)
+            and is_valid_wsl_python(settings.vllm_wsl_python)
+        ):
             wsl_target = windows_to_wsl_path(probe_target)
-            wsl_py = (settings.vllm_wsl_python or "python3").strip()
+            raw_wsl_py = (settings.vllm_wsl_python or "python3").strip()
+            wsl_py = _resolve_wsl_bin(raw_wsl_py, settings.vllm_wsl_distro)
             if wsl_py.endswith("python") or wsl_py.endswith("python3"):
-                probe_cmd = ["wsl"]
-                if settings.vllm_wsl_distro:
-                    probe_cmd.extend(["-d", settings.vllm_wsl_distro])
-                probe_cmd.extend(["--", wsl_py, "-c", py_snippet, wsl_target])
+                probe_cmd = [
+                    *_wsl_base_cmd(settings.vllm_wsl_distro),
+                    "--exec",
+                    wsl_py,
+                    "-c",
+                    py_snippet,
+                    wsl_target,
+                ]
 
         if probe_cmd is not None:
             try:

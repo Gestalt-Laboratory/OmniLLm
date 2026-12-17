@@ -5,6 +5,7 @@ before any third-party package or `micro_harness` submodule is imported.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import importlib
@@ -31,6 +32,194 @@ _VERSION_RE = re.compile(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']')
 _SAFE_VER_RE = re.compile(r"^[0-9A-Za-z._-]+$")
 _STARTUP_WARNING: Optional[str] = None
 _LOG = logging.getLogger(__name__)
+
+# Base64-encoded 32-byte Ed25519 public key matching MicroHarness release signing key.
+RELEASE_SIGNING_PUBLIC_KEY_B64 = "/hpqx/+oVHv/ZkrZUniLszFu/PhMhfm+GXIUq/mb8A8="
+
+# Pure-Python RFC 8032 Ed25519 verification constants (keeps harness_loader stdlib-only).
+_ED_Q = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x & 1:
+        x = _ED_Q - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_Q)
+
+
+def _ed_add(p: tuple[int, int, int, int], q: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _ED_Q
+    b = ((y1 + x1) * (y2 + x2)) % _ED_Q
+    c = (2 * t1 * t2 * _ED_D) % _ED_Q
+    d = (2 * z1 * z2) % _ED_Q
+    e = (b - a) % _ED_Q
+    f = (d - c) % _ED_Q
+    g = (d + c) % _ED_Q
+    h = (b + a) % _ED_Q
+    return ((e * f) % _ED_Q, (g * h) % _ED_Q, (f * g) % _ED_Q, (e * h) % _ED_Q)
+
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = p
+    while e > 0:
+        if e & 1:
+            acc = _ed_add(acc, cur)
+        cur = _ed_add(cur, cur)
+        e >>= 1
+    return acc
+
+
+def _ed_decode_point(raw: bytes) -> Optional[tuple[int, int, int, int]]:
+    if len(raw) != 32:
+        return None
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    sign = raw[31] >> 7
+    if y >= _ED_Q:
+        return None
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    if xx == 0:
+        if sign:
+            return None
+        x = 0
+    else:
+        x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+        if (x * x - xx) % _ED_Q != 0:
+            x = (x * _ED_I) % _ED_Q
+        if (x * x - xx) % _ED_Q != 0:
+            return None
+        if (x & 1) != sign:
+            x = _ED_Q - x
+    return (x, y, 1, (x * y) % _ED_Q)
+
+
+def verify_ed25519_signature(message: bytes, signature: bytes, public_key: bytes) -> bool:
+    """Verify an RFC 8032 Ed25519 signature using pure Python."""
+    if len(signature) != 64 or len(public_key) != 32:
+        return False
+    a_pt = _ed_decode_point(public_key)
+    r_bytes = signature[:32]
+    r_pt = _ed_decode_point(r_bytes)
+    s_int = int.from_bytes(signature[32:], "little")
+    if a_pt is None or r_pt is None or s_int >= _ED_L:
+        return False
+    h = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), "little") % _ED_L
+    lhs = _ed_scalarmult(_ED_B, s_int)
+    rhs = _ed_add(r_pt, _ed_scalarmult(a_pt, h))
+    x1, y1, z1, _ = lhs
+    x2, y2, z2, _ = rhs
+    return (x1 * z2 - x2 * z1) % _ED_Q == 0 and (y1 * z2 - y2 * z1) % _ED_Q == 0
+
+
+def _get_release_public_key_b64() -> str:
+    return os.environ.get("OMNILLM_UPDATE_PUBKEY", "").strip() or RELEASE_SIGNING_PUBLIC_KEY_B64
+
+
+def _decode_ed25519_signature(sig_raw: bytes) -> bytes:
+    if len(sig_raw) == 64:
+        return sig_raw
+    return base64.b64decode(sig_raw.decode("utf-8").strip())
+
+
+def _parse_sha256sums(content: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (content or "").splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", clean)
+        if m:
+            out[Path(m.group(2).strip()).name] = m.group(1).lower()
+    return out
+
+
+def _verify_signed_bundle(
+    sums_bytes: bytes,
+    sig_raw: bytes,
+    bundle_path: Path,
+    expected_version: str,
+) -> tuple[bool, str]:
+    """Verify Ed25519 signature of SHA256SUMS and confirm *bundle_path* hash matches."""
+    if not sums_bytes or not sig_raw:
+        return False, "Faltan SHA256SUMS o SHA256SUMS.sig para verificar el runtime."
+    try:
+        pk_bytes = base64.b64decode(_get_release_public_key_b64().strip())
+        sig_bytes = _decode_ed25519_signature(sig_raw)
+    except Exception:
+        return False, "Formato inválido en firma Ed25519 o clave pública."
+    if not verify_ed25519_signature(sums_bytes, sig_bytes, pk_bytes):
+        return False, "Firma Ed25519 inválida en SHA256SUMS.sig."
+
+    sums_map = _parse_sha256sums(sums_bytes.decode("utf-8", errors="replace"))
+    asset_name = f"MicroHarness-runtime-{expected_version}.tar.gz"
+    expected_hash = sums_map.get(asset_name, "")
+    if not expected_hash:
+        return False, f"SHA256SUMS firmado no contiene un hash para {asset_name}."
+
+    actual_hash = _compute_file_sha256(bundle_path)
+    if not hmac.compare_digest(actual_hash, expected_hash):
+        return False, f"El paquete {asset_name} no coincide con el hash firmado en SHA256SUMS."
+    return True, ""
+
+
+def _compute_tar_tree_hashes(tar_path: Path, expected_version: str, scratch_dest: Path) -> dict[str, str]:
+    """Return `{rel_posix: sha256}` from inside a verified runtime `.tar.gz` archive."""
+    hashes: dict[str, str] = {}
+    manifest_ver: Optional[str] = None
+    pkg_ver: Optional[str] = None
+
+    with tarfile.open(tar_path, "r:gz") as tar:
+        _validate_tar_members(tar, scratch_dest)
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            posix = PurePosixPath(member.name.replace("\\", "/"))
+            rel_key = posix.as_posix()
+            if rel_key in ("", "."):
+                continue
+            if _is_ignored_runtime_path(posix.parts):
+                continue
+            if rel_key in hashes:
+                raise ValueError(f"Entrada duplicada en paquete MicroHarness: {rel_key!r}")
+            fh = tar.extractfile(member)
+            if fh is None:
+                raise ValueError(f"No se pudo leer miembro del paquete: {rel_key!r}")
+            with fh:
+                data = fh.read()
+            hashes[rel_key] = hashlib.sha256(data).hexdigest().lower()
+            if rel_key == "manifest.json":
+                try:
+                    m_data = json.loads(data.decode("utf-8"))
+                    if isinstance(m_data, dict):
+                        manifest_ver = str(m_data.get("version") or "").strip().lstrip("vV") or None
+                except Exception:
+                    manifest_ver = None
+            elif rel_key == "micro_harness/version.py":
+                m_ver = _VERSION_RE.search(data.decode("utf-8", errors="replace"))
+                pkg_ver = m_ver.group(1).strip().lstrip("vV") if m_ver else None
+
+    if manifest_ver != expected_version:
+        raise ValueError(
+            f"La versión de manifest.json en el bundle ({manifest_ver}) no coincide con ({expected_version})."
+        )
+    if pkg_ver != expected_version:
+        raise ValueError(
+            f"La versión de version.py en el bundle ({pkg_ver}) no coincide con ({expected_version})."
+        )
+    return dict(sorted(hashes.items()))
 
 
 @dataclass(frozen=True)
@@ -256,13 +445,55 @@ def probe_overlay_import(overlay_root: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def verify_overlay_integrity(overlay_root: Path, meta: dict[str, Any]) -> tuple[bool, str]:
-    """Re-verify version identity, manifest, tree files, and SHA-256 checksums at startup."""
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_bytes(data)
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def verify_overlay_integrity(
+    overlay_root: Path,
+    meta: dict[str, Any],
+    runtime_dir: Optional[Path] = None,
+) -> tuple[bool, str]:
+    """Verify Ed25519 signature of SHA256SUMS, signed bundle hash, and extracted tree vs signed tar."""
     meta_ver = str(meta.get("version") or "").strip().lstrip("vV")
-    expected_files = meta.get("files")
-    expected_tree_sha = str(meta.get("tree_sha256") or "").strip().lower()
-    if not meta_ver or not isinstance(expected_files, dict) or not expected_files or not expected_tree_sha:
-        return False, "Metadatos de integridad incompletos o ausentes en active.json."
+    if not meta_ver or not is_compatible_harness_version(meta_ver):
+        return False, f"Versión de runtime inválida o incompatible en active.json: {meta_ver!r}."
+
+    base_runtime = (
+        runtime_dir.resolve()
+        if runtime_dir is not None
+        else (overlay_root.parent.parent if overlay_root.parent.name == "versions" else overlay_root.parent).resolve()
+    )
+    bundle_dir = (base_runtime / "bundles" / meta_ver).resolve()
+    bundle_name = f"MicroHarness-runtime-{meta_ver}.tar.gz"
+    bundle_path = bundle_dir / bundle_name
+    sums_path = bundle_dir / "SHA256SUMS"
+    sig_path = bundle_dir / "SHA256SUMS.sig"
+
+    for p in (bundle_dir, bundle_path, sums_path, sig_path):
+        if p.is_symlink() or not p.is_relative_to(base_runtime):
+            return False, f"Ruta de firma o bundle inválida o simbólica: {p.name}."
+    if not sums_path.is_file() or not sig_path.is_file():
+        return False, "Falta SHA256SUMS o SHA256SUMS.sig para verificar la firma del overlay."
+    if not bundle_path.is_file():
+        return False, f"Falta el bundle firmado {bundle_name}."
+
+    try:
+        sums_bytes = sums_path.read_bytes()
+        sig_raw = sig_path.read_bytes()
+    except OSError as exc:
+        return False, f"No se pudo leer la firma del overlay: {exc}"
+
+    ok_sig, sig_err = _verify_signed_bundle(sums_bytes, sig_raw, bundle_path, meta_ver)
+    if not ok_sig:
+        return False, sig_err
 
     pkg_ver = _read_version_from_package(overlay_root / "micro_harness").lstrip("vV")
     if pkg_ver != meta_ver:
@@ -273,18 +504,20 @@ def verify_overlay_integrity(overlay_root: Path, meta: dict[str, Any]) -> tuple[
         return False, f"manifest.json ausente o su versión ({manifest_ver}) no coincide con ({meta_ver})."
 
     try:
+        signed_files = _compute_tar_tree_hashes(bundle_path, meta_ver, overlay_root)
         actual_files = _compute_tree_hashes(overlay_root)
     except Exception as exc:
         return False, str(exc)
 
-    expected_norm = {str(k): str(v).lower() for k, v in expected_files.items()}
-    if set(actual_files.keys()) != set(expected_norm.keys()):
-        return False, "La lista de archivos del overlay difiere del manifiesto verificado."
-    for rel, exp_hash in expected_norm.items():
+    if set(actual_files.keys()) != set(signed_files.keys()):
+        return False, "La lista de archivos del overlay difiere del bundle firmado."
+    for rel, exp_hash in signed_files.items():
         if not hmac.compare_digest(actual_files[rel], exp_hash):
-            return False, f"Hash SHA-256 modificado en {rel}."
-    if not hmac.compare_digest(_compute_tree_digest(actual_files), expected_tree_sha):
-        return False, "Digest global del overlay modificado."
+            return False, f"Hash SHA-256 modificado respecto al bundle firmado en {rel}."
+
+    expected_tree_sha = str(meta.get("tree_sha256") or "").strip().lower()
+    if expected_tree_sha and not hmac.compare_digest(_compute_tree_digest(actual_files), expected_tree_sha):
+        return False, "Digest global del overlay modificado respecto a active.json."
     return True, ""
 
 
@@ -301,7 +534,8 @@ def _read_version_from_package(pkg_dir: Path) -> str:
 
 
 def resolve_harness_runtime(data_dir: Optional[Path] = None) -> HarnessRuntimeInfo:
-    """Resolve whether MicroHarness loads from a newer overlay, bundled frozen copy, or git submodule."""
+    """Resolve whether MicroHarness loads from a newer signed overlay, bundled copy, or submodule."""
+    global _STARTUP_WARNING
     target_data = Path(data_dir) if data_dir is not None else _default_data_dir()
     bundled_root = _bundle_root() / "micro_harness_bundled"
     if _is_frozen() and (bundled_root / "micro_harness" / "__init__.py").is_file():
@@ -322,39 +556,69 @@ def resolve_harness_runtime(data_dir: Optional[Path] = None) -> HarnessRuntimeIn
 
     runtime_dir = (target_data / "micro_harness_runtime").resolve()
     active_file = runtime_dir / "active.json"
-    if active_file.is_file():
+    rejection_reason = ""
+    rejected_ver = ""
+
+    if active_file.is_symlink():
+        rejection_reason = "active.json no puede ser un enlace simbólico."
+    elif active_file.is_file():
         try:
             meta = json.loads(active_file.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("active.json no contiene un objeto JSON válido.")
+            meta_ver = str(meta.get("version") or "").strip().lstrip("vV")
+            rejected_ver = meta_ver
             rel_dir = str(meta.get("dir") or "").strip()
-            if rel_dir:
+            expected_rel = f"versions/{meta_ver}" if meta_ver else ""
+            if not meta_ver or not rel_dir or rel_dir != expected_rel:
+                rejection_reason = "Ruta o versión inválida en active.json."
+            else:
                 overlay_root = (runtime_dir / rel_dir).resolve()
                 overlay_pkg = overlay_root / "micro_harness"
                 overlay_ui = overlay_root / "frontend" / "dist"
                 if (
-                    overlay_root.is_relative_to(runtime_dir)
-                    and not overlay_root.is_symlink()
-                    and not overlay_pkg.is_symlink()
-                    and (overlay_pkg / "__init__.py").is_file()
-                    and (overlay_pkg / "version.py").is_file()
-                    and (overlay_ui / "index.html").is_file()
+                    not overlay_root.is_relative_to(runtime_dir)
+                    or overlay_root.is_symlink()
+                    or overlay_pkg.is_symlink()
+                    or not (overlay_pkg / "__init__.py").is_file()
+                    or not (overlay_pkg / "version.py").is_file()
+                    or not (overlay_ui / "index.html").is_file()
                 ):
+                    rejection_reason = "Estructura del overlay inválida o con enlaces simbólicos."
+                else:
                     overlay_ver = _read_version_from_package(overlay_pkg)
-                    if (
-                        is_compatible_harness_version(overlay_ver)
-                        and not is_overlay_broken(target_data, overlay_ver)
-                        and verify_overlay_integrity(overlay_root, meta)[0]
-                        and parse_semver(overlay_ver) > parse_semver(base_ver)
-                    ):
-                        return HarnessRuntimeInfo(
-                            version=overlay_ver,
-                            source="overlay",
-                            root_dir=overlay_root,
-                            package_dir=overlay_pkg,
-                            ui_dir=overlay_ui,
-                            bundled_version=base_ver,
+                    rejected_ver = overlay_ver
+                    if not is_compatible_harness_version(overlay_ver):
+                        rejection_reason = f"Versión de overlay incompatible ({overlay_ver})."
+                    elif is_overlay_broken(target_data, overlay_ver):
+                        rejection_reason = f"Overlay v{overlay_ver} marcado como dañado."
+                    else:
+                        ok_integrity, integrity_err = verify_overlay_integrity(
+                            overlay_root, meta, runtime_dir=runtime_dir
                         )
-        except Exception:
-            pass
+                        if not ok_integrity:
+                            rejection_reason = integrity_err
+                        elif parse_semver(overlay_ver) > parse_semver(base_ver):
+                            _STARTUP_WARNING = None
+                            return HarnessRuntimeInfo(
+                                version=overlay_ver,
+                                source="overlay",
+                                root_dir=overlay_root,
+                                package_dir=overlay_pkg,
+                                ui_dir=overlay_ui,
+                                bundled_version=base_ver,
+                            )
+        except Exception as exc:
+            rejection_reason = f"Error leyendo o verificando active.json: {exc}"
+
+    if rejection_reason:
+        ver_label = f" v{rejected_ver}" if rejected_ver else ""
+        warning = (
+            f"Overlay de MicroHarness{ver_label} rechazado ({rejection_reason}); "
+            f"arrancando con copia {base_source} v{base_ver}."
+        )
+        _STARTUP_WARNING = warning
+        _LOG.warning("%s", warning)
 
     return HarnessRuntimeInfo(
         version=base_ver,
@@ -391,6 +655,7 @@ def load_micro_harness_with_fallback(
 ) -> tuple[HarnessRuntimeInfo, Optional[str]]:
     """Load `micro_harness` from active runtime, falling back to bundled/submodule if broken."""
     global _STARTUP_WARNING
+    _STARTUP_WARNING = None
     target_data = Path(data_dir) if data_dir is not None else _default_data_dir()
     info = bootstrap_micro_harness(data_dir=target_data)
     try:
@@ -436,7 +701,14 @@ def _validate_tar_members(tar: tarfile.TarFile, dest_dir: Path) -> None:
             raise ValueError(f"Ruta escapa del directorio de destino: {member.name!r}")
 
 
-def install_runtime_bundle(tar_path: Path, expected_version: str, data_dir: Path) -> tuple[bool, str]:
+def install_runtime_bundle(
+    tar_path: Path,
+    expected_version: str,
+    data_dir: Path,
+    *,
+    checksums_bytes: Optional[bytes] = None,
+    checksums_sig_bytes: Optional[bytes] = None,
+) -> tuple[bool, str]:
     """Verify and install a downloaded `MicroHarness-runtime-<ver>.tar.gz` overlay.
 
     Returns `(should_shutdown_app, status_message)` compatible with `UpdateManager.custom_installer`.
@@ -453,6 +725,8 @@ def install_runtime_bundle(tar_path: Path, expected_version: str, data_dir: Path
     runtime_dir = (Path(data_dir) / "micro_harness_runtime").resolve()
     versions_dir = runtime_dir / "versions"
     versions_dir.mkdir(parents=True, exist_ok=True)
+    bundles_dir = runtime_dir / "bundles"
+    bundles_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = runtime_dir / f".staging-{clean_ver}"
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
@@ -487,6 +761,14 @@ def install_runtime_bundle(tar_path: Path, expected_version: str, data_dir: Path
                 f"La versión de version.py ({actual_ver}) no coincide con el tag de la release ({clean_ver})."
             )
 
+        if not checksums_bytes or not checksums_sig_bytes:
+            raise ValueError(
+                "Se requieren SHA256SUMS y SHA256SUMS.sig firmados para instalar el runtime de MicroHarness."
+            )
+        ok_sig, sig_err = _verify_signed_bundle(checksums_bytes, checksums_sig_bytes, tar_path, actual_ver)
+        if not ok_sig:
+            raise ValueError(sig_err)
+
         ok_probe, probe_err = probe_overlay_import(staging_dir)
         if not ok_probe:
             raise ValueError(
@@ -501,6 +783,15 @@ def install_runtime_bundle(tar_path: Path, expected_version: str, data_dir: Path
             shutil.rmtree(target_dir)
         shutil.move(str(staging_dir), str(target_dir))
 
+        bundle_ver_dir = (bundles_dir / actual_ver).resolve()
+        if not bundle_ver_dir.is_relative_to(bundles_dir):
+            raise ValueError("Directorio de bundle fuera de bundles/")
+        bundle_ver_dir.mkdir(parents=True, exist_ok=True)
+        bundle_name = f"MicroHarness-runtime-{actual_ver}.tar.gz"
+        _write_private_bytes(bundle_ver_dir / bundle_name, Path(tar_path).read_bytes())
+        _write_private_bytes(bundle_ver_dir / "SHA256SUMS", checksums_bytes)
+        _write_private_bytes(bundle_ver_dir / "SHA256SUMS.sig", checksums_sig_bytes)
+
         files_map = _compute_tree_hashes(target_dir)
         tree_sha256 = _compute_tree_digest(files_map)
 
@@ -512,14 +803,10 @@ def install_runtime_bundle(tar_path: Path, expected_version: str, data_dir: Path
             "files": files_map,
             "installed_at": datetime.now(timezone.utc).isoformat(),
         }
-        tmp_active = runtime_dir / "active.json.tmp"
-        tmp_active.write_text(json.dumps(active_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        if os.name != "nt":
-            try:
-                os.chmod(tmp_active, 0o600)
-            except OSError:
-                pass
-        os.replace(tmp_active, runtime_dir / "active.json")
+        _write_private_bytes(
+            runtime_dir / "active.json",
+            json.dumps(active_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+        )
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
