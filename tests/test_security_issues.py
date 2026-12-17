@@ -741,6 +741,150 @@ def test_issue33_preview_and_start_reject_disallowed_extra_args(tmp_path: Path):
             assert start.status_code == 400
 
 
+# ── Issue #31: Client connector previews & remote LAN restriction ────────
+
+
+def test_issue31_connector_preview_excludes_other_provider_secrets(tmp_path: Path):
+    import yaml
+
+    from backend.services.client_connectors import (
+        configure_deepseek_harness,
+        configure_opencode,
+        strip_jsonc_comments,
+    )
+
+    ant_secret = "sk-ant-REALSECRET-1234"
+    oai_secret = "sk-openai-REALSECRET-5678"
+    dsh_other_secret = "sk-dsh-OTHERSECRET-4321"
+    dsh_custom_token = "tok-custom-secret-8765"
+    omnillm_secret = "sk-omnillm-9999"
+
+    oc_path = tmp_path / "opencode.jsonc"
+    oc_path.write_text(
+        json.dumps(
+            {
+                "provider": {"anthropic": {"options": {"apiKey": ant_secret}}},
+                "providers": {"openai": {"settings": {"apiKey": oai_secret}}},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    oc_res = configure_opencode(
+        api_url="http://127.0.0.1:8080",
+        model_id="qwen3",
+        engine="llamacpp",
+        api_key=omnillm_secret,
+        config_path=oc_path,
+    )
+    assert ant_secret not in oc_res["preview"]
+    assert oai_secret not in oc_res["preview"]
+    assert omnillm_secret not in oc_res["preview"]
+    assert "omnillm" in oc_res["preview"]
+    # Disk config still preserves the user's existing providers
+    written_oc = json.loads(strip_jsonc_comments(oc_path.read_text(encoding="utf-8")))
+    assert written_oc["provider"]["anthropic"]["options"]["apiKey"] == ant_secret
+    assert written_oc["providers"]["openai"]["settings"]["apiKey"] == oai_secret
+
+    dsh_path = tmp_path / "cordis.patch.yml"
+    dsh_path.write_text(
+        yaml.safe_dump(
+            [
+                {"id": "custom-secret-entry", "config": {"token": dsh_custom_token}},
+                {
+                    "id": "llm-pi-ai",
+                    "name": "@deepseek-ai/dsh-llm-pi-ai",
+                    "config": {
+                        "providers": {
+                            "anthropic": {
+                                "apiKey": ant_secret,
+                                "headers": {"Authorization": f"Bearer {dsh_other_secret}"},
+                            }
+                        }
+                    },
+                },
+            ],
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    dsh_res = configure_deepseek_harness(
+        api_url="http://127.0.0.1:8080",
+        model_id="qwen3",
+        engine="llamacpp",
+        api_key=omnillm_secret,
+        config_path=dsh_path,
+    )
+    assert ant_secret not in dsh_res["preview"]
+    assert dsh_other_secret not in dsh_res["preview"]
+    assert dsh_custom_token not in dsh_res["preview"]
+    assert omnillm_secret not in dsh_res["preview"]
+    assert "omnillm" in dsh_res["preview"]
+    written_dsh = yaml.safe_load(dsh_path.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in written_dsh}
+    assert by_id["custom-secret-entry"]["config"]["token"] == dsh_custom_token
+    assert by_id["llm-pi-ai"]["config"]["providers"]["anthropic"]["apiKey"] == ant_secret
+
+
+def test_issue31_client_connectors_blocked_from_remote_lan_client(tmp_path: Path, monkeypatch):
+    from backend.models import ServerState
+
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", "lan-secret-xyz")
+    monkeypatch.setenv("OMNILLM_ALLOWED_HOSTS", "192.168.1.50")
+    monkeypatch.setenv("OMNILLM_ALLOWED_ORIGINS", "http://192.168.1.50:7860")
+
+    oc_path = tmp_path / "opencode.jsonc"
+    dsh_path = tmp_path / "cordis.patch.yml"
+    ant_secret = "sk-ant-REALSECRET-remote"
+    oc_path.write_text(
+        json.dumps({"provider": {"anthropic": {"options": {"apiKey": ant_secret}}}}),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=tmp_path / "data")
+    app.state.client_paths = {"opencode": oc_path, "deepseek-harness": dsh_path}
+    running_state = ServerState(
+        status="running",
+        engine="llamacpp",
+        model_name="Demo-Q4",
+        model_path=str(tmp_path / "Demo.gguf"),
+        api_url="http://127.0.0.1:8088",
+        config=LaunchConfig(
+            engine="llamacpp",
+            model_path=str(tmp_path / "Demo.gguf"),
+            model_name="Demo-Q4",
+            api_key="sk-engine-local-9999",
+            port=8088,
+        ),
+    )
+    monkeypatch.setattr(app.state.proc_mgr, "get_state", lambda: running_state)
+    monkeypatch.setattr("backend.main.resolve_served_model_id", lambda url, fb, key="": "Demo-Q4")
+
+    with TestClient(
+        app,
+        base_url="http://192.168.1.50:7860",
+        client=("192.168.1.99", 54321),
+    ) as lan_client:
+        hdrs = {"Authorization": "Bearer lan-secret-xyz"}
+        assert lan_client.get("/api/clients/status", headers=hdrs).status_code == 403
+        assert lan_client.post("/api/clients/configure/opencode", headers=hdrs).status_code == 403
+        assert lan_client.post("/api/clients/configure/deepseek-harness", headers=hdrs).status_code == 403
+
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:7860",
+        client=("127.0.0.1", 50000),
+    ) as local_client:
+        hdrs = {"Authorization": "Bearer lan-secret-xyz"}
+        assert local_client.get("/api/clients/status", headers=hdrs).status_code == 200
+        res = local_client.post("/api/clients/configure/opencode", headers=hdrs)
+        assert res.status_code == 200
+        assert ant_secret not in res.json()["preview"]
+        assert "sk-engine-local-9999" not in res.json()["preview"]
+
+
 # ── Issue #30: Resolve preset secrets and reject masked API keys ─────────
 
 
