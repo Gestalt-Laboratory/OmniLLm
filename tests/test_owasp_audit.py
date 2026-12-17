@@ -204,9 +204,14 @@ def test_lan_token_origin_and_remote_locks(tmp_path: Path, monkeypatch):
         client=("192.168.1.99", 54321),
     ) as lan_client:
         assert lan_client.get("/api/engines").status_code == 401
+        assert lan_client.get("/?token=lan-secret-xyz", follow_redirects=False).status_code == 401
 
-        auth_res = lan_client.get("/?token=lan-secret-xyz", follow_redirects=False)
-        assert auth_res.status_code == 302
+        auth_res = lan_client.post(
+            "/_lan_auth",
+            data={"token": "lan-secret-xyz", "next": "/"},
+            follow_redirects=False,
+        )
+        assert auth_res.status_code == 303
         assert LAN_TOKEN_COOKIE in auth_res.headers.get("set-cookie", "")
 
         assert lan_client.get("/api/engines/status").status_code == 200
