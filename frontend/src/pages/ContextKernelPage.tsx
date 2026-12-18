@@ -358,11 +358,16 @@ export function ContextKernelPage() {
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
               Supervisión local de <span className="mono">ck-hub</span> y de los motores MCP normal y confidencial (NDA) sin exponer puertos fuera de loopback.
             </div>
+            {status?.managed_externally && (
+              <div style={{ fontSize: 12.5, color: 'var(--amber, #a66b00)', marginTop: 4 }}>
+                Los gestiona quien arrancó OmniLLm (la plataforma, variables <span className="mono">OMNILLM_CK_*</span>): OmniLLm no arranca los suyos.
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {!status?.any_running ? (
-              <button className="btn btn-primary" disabled={busy || !status?.installation.installed} onClick={handleStart}>
+              <button className="btn btn-primary" disabled={busy || !status?.installation.installed || !!status?.managed_externally} onClick={handleStart}>
                 <Play size={14} /> {busy ? 'Iniciando...' : 'Iniciar Context Kernel'}
               </button>
             ) : (

@@ -409,6 +409,8 @@ export interface GatewayContextSettings {
   normal_token: string
   confidential_token: string
   client_name: string
+  /** The engines come from OMNILLM_CK_* (e.g. the platform supervises them): read-only. */
+  managed_externally?: boolean
 }
 
 export interface GatewayContextTest {
@@ -682,6 +684,8 @@ export interface ContextKernelStatus {
     detail: string
   }
   hub_db_path: string
+  /** The platform (OMNILLM_CK_*) supervises ck-hub and the engines: OmniLLm starts none of its own. */
+  managed_externally?: boolean
   running: boolean
   any_running: boolean
   services: {

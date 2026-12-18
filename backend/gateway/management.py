@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
+from backend.gateway.ck_env import MANAGED_MESSAGE, ContextManagedExternally
 from backend.gateway.models import (
     SAME_ENGINE_MESSAGE,
     ActiveEngine,
@@ -107,6 +108,8 @@ def create_gateway_router(
             "normal_token": mask_secret(store.context_token("normal")),
             "confidential_token": mask_secret(store.context_token("confidencial")),
             "client_name": CLIENT_NAME,
+            # The platform (or whoever launched OmniLLm) gave the engines through OMNILLM_CK_*: read-only here.
+            "managed_externally": store.context_managed_externally,
         }
 
     @router.get("/context")
@@ -121,7 +124,10 @@ def create_gateway_router(
             raise HTTPException(400, str(exc)) from exc
         if settings.normal_url and same_engine_endpoint(settings.normal_url, settings.confidential_url):
             raise HTTPException(400, SAME_ENGINE_MESSAGE)
-        store.set_context_settings(settings, {"normal": body.normal_token, "confidencial": body.confidential_token})
+        try:
+            store.set_context_settings(settings, {"normal": body.normal_token, "confidencial": body.confidential_token})
+        except ContextManagedExternally as exc:
+            raise HTTPException(409, MANAGED_MESSAGE) from exc
         return context_view()
 
     @router.post("/context/test")

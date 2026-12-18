@@ -61,7 +61,7 @@ def create_ck_router(
                 await manager.start()
             except RuntimeError as exc:
                 raise HTTPException(409, str(exc)) from exc
-        elif config.enabled and not was_running:
+        elif config.enabled and not was_running and not manager.managed_externally:
             # Saving with enabled=True does not force-start unless user clicks Iniciar or restarts app;
             # keep URLs synced in GatewayStore when sync_gateway is active.
             manager.ensure_tokens()

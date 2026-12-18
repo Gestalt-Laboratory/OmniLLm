@@ -61,6 +61,7 @@ load_micro_harness_with_fallback()
 
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
+from micro_harness.ck_hub import create_context_kernel_router
 from micro_harness.router import create_agent_router
 from micro_harness.updater import UpdateManager, create_updates_router, select_runtime_bundle_asset
 from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
@@ -173,6 +174,14 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         on_complete=telemetry.record_generation_complete,
     )
 
+    # The embedded MicroHarness's «Context Kernel» page (`/api/ck`) talks to the hub OmniLLm already owns: the
+    # platform's (OMNILLM_CK_HUB_URL) or ck_manager's. It must never start a second one, so its HubService gets that
+    # URL and no autostart (it reads CK_HUB_URL/CK_HUB_AUTOSTART from this process; values given by whoever launched
+    # OmniLLm win). A hub port changed later in OmniLLm's settings applies after a restart.
+    os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
+    os.environ.setdefault("CK_HUB_AUTOSTART", "0")
+    ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
+
     def _can_auto_install_update() -> bool:
         st = proc_mgr.get_state()
         return st.status not in ("starting", "loading", "running")
@@ -211,7 +220,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         gw_cfg = gateway_store.get_config()
         if gw_cfg.enabled:
             await gateway_server.start(gw_cfg)
-        if ck_manager.get_config().enabled:
+        # With OMNILLM_CK_* (the platform supervises ck-hub and the engines) OmniLLm starts none of its own.
+        if ck_manager.get_config().enabled and not ck_manager.managed_externally:
             try:
                 await ck_manager.start()
             except RuntimeError:
@@ -219,6 +229,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         try:
             yield
         finally:
+            ck_hub_service.stop()
             await ck_manager.stop()
             await gateway_server.stop()
             await mh_updater.stop()
@@ -242,6 +253,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             "/api/dialogs/",
             "/api/gateway",
             "/api/context-kernel",
+            # The hub's projects, notes and chats (also NDA ones): only from this machine, like /api/context-kernel.
+            "/api/ck",
         ),
     )
 
@@ -265,6 +278,7 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
     app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
+    app.include_router(ck_api_router, prefix="/api/ck")
     app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────

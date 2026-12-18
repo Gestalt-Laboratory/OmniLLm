@@ -172,6 +172,12 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
             <span className="mono">CK_CONFIDENTIAL_CLIENTS={settings?.client_name || 'omnillm-router'}</span>) y
             solo a clientes NDA con backends privados.
           </p>
+          {settings?.managed_externally && (
+            <p className="section-subtitle" style={{ color: 'var(--amber, #a66b00)' }}>
+              Los motores los gestiona quien arrancó OmniLLm (la plataforma, con las variables{' '}
+              <span className="mono">OMNILLM_CK_*</span>): aquí sólo se muestran y se prueban.
+            </p>
+          )}
         </div>
       </div>
       <div className="two-col">
@@ -179,6 +185,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor normal (URL MCP)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8766/mcp"
             value={draft.normal_url}
             onChange={(e) => setDraft((d) => ({ ...d, normal_url: e.target.value }))}
@@ -188,6 +195,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor normal (CK_HTTP_TOKEN)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.normal_token}
@@ -198,6 +206,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor confidencial para proyectos NDA (URL MCP, opcional)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8767/mcp"
             value={draft.confidential_url}
             onChange={(e) => setDraft((d) => ({ ...d, confidential_url: e.target.value }))}
@@ -207,6 +216,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor confidencial</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.confidential_token}
@@ -215,7 +225,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
         </div>
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 10 }}>
-        <button className="btn btn-primary" type="button" disabled={saving} onClick={save}>
+        <button className="btn btn-primary" type="button" disabled={saving || !!settings?.managed_externally} onClick={save}>
           <Save size={14} /> Guardar motores
         </button>
         <div className="field" style={{ minWidth: 160 }}>

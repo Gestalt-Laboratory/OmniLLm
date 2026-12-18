@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from backend.gateway.ck_env import ContextManagedExternally, ExternalContext, load_external_context
 from backend.gateway.models import CkEngine, ContextSettings, GatewayBackend, GatewayClient, GatewayConfig, GatewayState
 from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
 
@@ -25,9 +26,20 @@ def hash_key(key: str) -> str:
 
 
 class GatewayStore:
-    def __init__(self, data_dir: Path, secrets_store: SecretStore) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        secrets_store: SecretStore,
+        external_context: Optional[ExternalContext] | bool = True,
+    ) -> None:
+        """``external_context``: the engines given through the environment (``ck_env``). ``True`` (default) reads
+        the process environment, ``None``/``False`` ignores it."""
         self.path = Path(data_dir) / "gateway.json"
         self._secrets = secrets_store
+        self.external_context: Optional[ExternalContext] = (
+            load_external_context() if external_context is True
+            else (external_context if isinstance(external_context, ExternalContext) else None)
+        )
         self._lock = threading.RLock()
         self._state = self._load()
 
@@ -69,14 +81,27 @@ class GatewayStore:
     _CK_TOKEN_KEYS = {"normal": "gateway_ck_normal", "confidencial": "gateway_ck_confidencial"}
 
     def get_context_settings(self) -> ContextSettings:
+        ext = self.external_context
+        if ext is not None:
+            return ContextSettings(normal_url=ext.normal_url, confidential_url=ext.confidential_url)
         with self._lock:
             return self._state.context.model_copy()
 
     def context_token(self, engine: str) -> str:
+        if self.external_context is not None:
+            return self.external_context.token(engine)
         return self._secrets.get_secret(self._CK_TOKEN_KEYS[engine])
 
+    @property
+    def context_managed_externally(self) -> bool:
+        return self.external_context is not None
+
     def set_context_settings(self, settings: ContextSettings, tokens: dict[str, Optional[str]]) -> ContextSettings:
-        """Save the engine URLs; a token given as None or masked keeps the stored one, "" deletes it."""
+        """Save the engine URLs; a token given as None or masked keeps the stored one, "" deletes it.
+
+        Refused (``ContextManagedExternally``) when the engines come from the environment."""
+        if self.external_context is not None:
+            raise ContextManagedExternally("context settings come from the environment")
         with self._lock:
             self._state.context = settings.model_copy()
             for engine, key in self._CK_TOKEN_KEYS.items():

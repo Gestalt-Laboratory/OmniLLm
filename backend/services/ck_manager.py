@@ -33,6 +33,7 @@ import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend.config_store import ROOT_DIR, bundle_root
+from backend.gateway.ck_env import MANAGED_MESSAGE
 from backend.gateway.models import ContextSettings
 from backend.gateway.store import GatewayStore
 from micro_harness.local_only import is_loopback_host
@@ -399,11 +400,21 @@ class ContextKernelManager:
         with self._lock:
             return self._config.model_copy()
 
+    @property
+    def managed_externally(self) -> bool:
+        """The engines and hub come from the environment (``OMNILLM_CK_*``, e.g. the platform): OmniLLm must not
+        start its own nor rewrite the gateway's engine settings."""
+        return self._gateway_store.context_managed_externally
+
+    def _refuse_if_external(self) -> None:
+        if self.managed_externally:
+            raise RuntimeError(MANAGED_MESSAGE)
+
     def set_config(self, cfg: ContextKernelConfig) -> ContextKernelConfig:
         with self._lock:
             self._config = cfg.model_copy()
             self._save_config()
-            if cfg.sync_gateway:
+            if cfg.sync_gateway and not self.managed_externally:
                 self._sync_gateway_urls_only(cfg)
             return self.get_config()
 
@@ -414,6 +425,9 @@ class ContextKernelManager:
         return (self.default_ck_dir / "hub.db").resolve()
 
     def hub_base_url(self, cfg: Optional[ContextKernelConfig] = None) -> str:
+        ext = self._gateway_store.external_context
+        if ext is not None and ext.hub_url:
+            return ext.hub_url
         c = cfg or self.get_config()
         host = f"[{c.host}]" if ":" in c.host and not c.host.startswith("[") else c.host
         return f"http://{host}:{c.hub_port}"
@@ -427,6 +441,7 @@ class ContextKernelManager:
     # ── tokens & gateway sync ────────────────────────────────────────────
     def ensure_tokens(self) -> tuple[str, str]:
         """Ensure both normal and confidential tokens exist in the keyring and return them."""
+        self._refuse_if_external()
         normal_tok = self._gateway_store.context_token("normal")
         conf_tok = self._gateway_store.context_token("confidencial")
         updates: dict[str, Optional[str]] = {}
@@ -459,6 +474,7 @@ class ContextKernelManager:
 
     async def rotate_tokens(self) -> dict[str, Any]:
         """Generate fresh tokens for both MCP engines, store in keyring, and restart engines if running."""
+        self._refuse_if_external()
         async with self._op_lock:
             cfg = self.get_config()
             new_normal = TOKEN_PREFIX + secrets.token_urlsafe(32)
@@ -656,6 +672,7 @@ class ContextKernelManager:
             return self._is_proc_running("hub")
 
     async def start(self) -> dict[str, Any]:
+        self._refuse_if_external()
         async with self._op_lock:
             await self._stop_unlocked()
             cfg = self.get_config()
@@ -816,6 +833,7 @@ class ContextKernelManager:
                     "detail": inst.detail,
                 },
                 "hub_db_path": str(hub_db),
+                "managed_externally": self.managed_externally,
                 "running": all_running,
                 "any_running": any(s["running"] for s in services.values()),
                 "services": services,

@@ -133,6 +133,8 @@ flowchart TD
   3. Crear la pestaña `OmniLLm/frontend/src/pages/ContextKernelPage.tsx` y registrarla en `OmniLLm/frontend/src/App.tsx` (reemplazando la necesidad de abrir `ck-web-panel` en `dsh`).
 - **Verificación y criterios de salida:**
   - Tests de integración en `OmniLLm/tests/` que verifiquen arranque/parada limpia de procesos, auto-configuración de `ContextSettings` en el router y rechazo `403` si un cliente no NDA intenta usar un proyecto confidencial.
+- **Dentro de la Plataforma (2026-12-18):** quien arranca OmniLLm puede darle el hub y los motores por el entorno (`backend/gateway/ck_env.py`): `OMNILLM_CK_ENGINE_URL`/`OMNILLM_CK_ENGINE_TOKEN`, `OMNILLM_CK_CONFIDENTIAL_ENGINE_URL`/`OMNILLM_CK_CONFIDENTIAL_ENGINE_TOKEN` y `OMNILLM_CK_HUB_URL`. Con cualquiera de ellas el router usa esos motores (y ese hub para saber qué proyectos son NDA) en lugar de los guardados en `ContextSettings` y el keyring; `ck_manager` no arranca nada ni reescribe esos ajustes, la API los rechaza con `409` y la UI los muestra de sólo lectura. Un motor confidencial fuera de este equipo o de una red privada se descarta: sin él, los proyectos NDA se rechazan. Es lo que hace la Plataforma, que supervisa el hub y los motores. Sin esas variables nada cambia.
+- **Página «Context Kernel» de `MicroHarness` embebido (`/api/ck`, 2026-12-18):** OmniLLm monta el router de `micro_harness.ck_hub` (submódulo `external/MicroHarness` en `3862b55`, que lo trae), apuntado al hub que ya gestiona OmniLLm (el de la Plataforma o el de `ck_manager`; `CK_HUB_URL`, y `CK_HUB_AUTOSTART=0` para no arrancar un segundo hub, salvo que quien lanza OmniLLm los dé). Como `/api/context-kernel`, sólo se atiende desde este equipo cuando la UI se abre a la red local.
 
 ---
 
