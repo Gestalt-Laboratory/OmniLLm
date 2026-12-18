@@ -139,6 +139,8 @@ duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca e
 - **Persona**: un campo de cada clave (`person`, en Clientes); una persona puede tener varias claves.
 - **Proyecto**: el `ck_project` de la clave o, si no tiene, el que el agente indique en la cabecera
   `X-OmniLLm-Project` (un id simple: letras, dígitos y `._:/-`, hasta 80 caracteres).
+  MicroHarness la envía en cada turno con el proyecto del chat (el elegido en él, si es uno, o el del hub cuyo
+  repositorio contiene su workspace), y solo a los routers de OmniLLm: una API externa nunca recibe el nombre.
 - **Tokens**: los que informa el backend, en su formato (OpenAI: `usage`, también en el último trozo de un stream con
   `stream_options.include_usage`; Anthropic: `message_start` y `message_delta`). Un stream sin uso cuenta sus trozos
   como tokens de salida y estima la entrada (~4 caracteres por token); esas filas van marcadas `estimated`.
