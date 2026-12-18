@@ -310,7 +310,7 @@ function PersonCell({
   )
 }
 
-export const RouterPage: React.FC = () => {
+export const RouterPage: React.FC<{ showUsage?: boolean }> = ({ showUsage = true }) => {
   const [status, setStatus] = useState<GatewayStatus | null>(null)
   const [port, setPort] = useState(7870)
   const [lan, setLan] = useState(false)
@@ -1046,7 +1046,7 @@ export const RouterPage: React.FC = () => {
         </div>
       </div>
 
-      <UsageCard onError={setError} />
+      {showUsage && <UsageCard onError={setError} />}
     </>
   )
 }

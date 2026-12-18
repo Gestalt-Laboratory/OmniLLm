@@ -23,6 +23,7 @@ import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
 import { ModelsPage } from './pages/ModelsPage'
 import { RouterPage } from './pages/RouterPage'
+import { UsageCard } from './pages/RouterUsage'
 import { SettingsPage } from './pages/SettingsPage'
 import { currentBase, withBase } from './base'
 import {
@@ -40,13 +41,25 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'context-kernel' | 'chat' | 'settings'
+type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'usage' | 'context-kernel' | 'chat' | 'settings'
 
 // Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
 // owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
 const PARAMS = new URLSearchParams(window.location.search)
 const EMBEDDED = PARAMS.get('embedded') === '1'
-const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'settings']
+// `usage` (the router's ledger on its own) only embedded: the Plataforma gives it its own section.
+const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'usage', 'settings']
+
+/** The usage ledger on its own (the Plataforma's «Consumo» section). */
+function UsagePage() {
+  const [error, setError] = useState('')
+  return (
+    <>
+      {error && <div className="alert-banner" style={{ marginBottom: 12 }}>{error}</div>}
+      <UsageCard onError={setError} />
+    </>
+  )
+}
 
 function embeddableTab(value: unknown): TabId | null {
   return EMBEDDABLE_TABS.includes(value as TabId) ? (value as TabId) : null
@@ -553,7 +566,8 @@ export function App() {
             />
           )}
 
-          {tab === 'router' && <RouterPage />}
+          {tab === 'router' && <RouterPage showUsage={!EMBEDDED} />}
+          {tab === 'usage' && <UsagePage />}
           {tab === 'context-kernel' && <ContextKernelPage />}
 
           {tab === 'settings' && (
