@@ -52,9 +52,10 @@ import {
   UpdateState,
   WorkspaceTrustInfo,
 } from './types'
+import { withBase } from './base'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(withBase(url), {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   })
@@ -469,5 +470,5 @@ export function formatCompactNumber(n: number): string {
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}${path}`
+  return `${proto}//${window.location.host}${withBase(path)}`
 }

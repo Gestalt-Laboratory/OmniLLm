@@ -24,6 +24,7 @@ import { LauncherPage } from './pages/LauncherPage'
 import { ModelsPage } from './pages/ModelsPage'
 import { RouterPage } from './pages/RouterPage'
 import { SettingsPage } from './pages/SettingsPage'
+import { currentBase, withBase } from './base'
 import {
   AppSettings,
   ClientConfigResult,
@@ -73,8 +74,9 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
-  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there.
-  const [serviceMode, setServiceMode] = useState(false)
+  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there. `null`
+  // until /api/app/mode answers, so nothing asks the embedded MicroHarness before knowing it exists.
+  const [serviceMode, setServiceMode] = useState<boolean | null>(null)
   const [appVersion, setAppVersion] = useState('')
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
@@ -161,7 +163,10 @@ export function App() {
         setMhVersion(res.micro_harness_version || '')
         setMhSource(res.micro_harness_source || '')
       })
-      .catch(() => setAppMode('omnillm'))
+      .catch(() => {
+        setAppMode('omnillm')
+        setServiceMode(false)
+      })
   }, [])
 
   useEffect(() => {
@@ -305,7 +310,7 @@ export function App() {
       {EMBEDDED ? null : (
       <aside className="sidebar">
         <div className="brand">
-          <img src="/logo-icon.png" alt="OmniLLm" className="brand-logo" />
+          <img src={withBase('/logo-icon.png')} alt="OmniLLm" className="brand-logo" />
           <div>
             <div className="brand-title">OmniLLm</div>
             <div className="brand-sub">Local Multi-Engine Inference</div>
@@ -468,7 +473,7 @@ export function App() {
         {EMBEDDED ? null : (
           <>
             <UpdateBanner />
-            <UpdateBanner endpointPrefix="/api/updates/microharness" />
+            {serviceMode === false ? <UpdateBanner endpointPrefix="/api/updates/microharness" /> : null}
           </>
         )}
 
@@ -527,10 +532,10 @@ export function App() {
             />
           )}
 
-          {tab === 'chat' && !serviceMode && (
+          {tab === 'chat' && serviceMode === false && (
             <iframe
               ref={mhFrameRef}
-              src="/micro-harness/?embedded=1"
+              src={withBase(`/micro-harness/?embedded=1&api_base=${encodeURIComponent(currentBase() || '/')}`)}
               title="MicroHarness"
               style={{
                 width: '100%',
@@ -554,6 +559,7 @@ export function App() {
           {tab === 'settings' && (
             <SettingsPage
               settings={settings}
+              serviceMode={serviceMode}
               platformSystem={systemInfo?.platform_system || 'windows'}
               onSave={async (s) => {
                 const updated = await api.saveSettings(s)

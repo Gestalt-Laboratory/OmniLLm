@@ -9,6 +9,9 @@ interface SettingsPageProps {
   platformSystem?: 'windows' | 'darwin' | 'linux'
   onSave: (s: AppSettings) => Promise<void>
   onAutodetect: () => Promise<void>
+  /** OmniLLm as a service of the Plataforma: no embedded MicroHarness, so no MicroHarness updates either (`null`:
+   * not known yet). */
+  serviceMode?: boolean | null
 }
 
 function getEngineLabels(platformSystem: 'windows' | 'darwin' | 'linux') {
@@ -44,6 +47,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   platformSystem = 'windows',
   onSave,
   onAutodetect,
+  serviceMode = false,
 }) => {
   const isWindows = platformSystem === 'windows'
   const engineLabels = getEngineLabels(platformSystem)
@@ -74,8 +78,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
     api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
     api.getUpdateStatus().then(setUpdateState).catch(() => {})
-    api.getUpdateStatus('/api/updates/microharness').then(setMhUpdateState).catch(() => {})
-  }, [])
+    if (serviceMode === false) api.getUpdateStatus('/api/updates/microharness').then(setMhUpdateState).catch(() => {})
+  }, [serviceMode])
 
   const hasRunningInstall = installJobs.some((j) => j.status === 'running')
 
@@ -421,95 +425,97 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </div>
 
-      <div className="card" style={{ marginTop: 16 }}>
-        <div className="card-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Download size={16} color="var(--violet)" />
-            <h3 className="card-title">Actualizaciones de MicroHarness integrado</h3>
-            {mhUpdateState && (
-              <span className="pill info mono" style={{ fontSize: 11.5 }}>
-                v{mhUpdateState.current_version}
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              className="btn"
-              type="button"
-              disabled={checkingMhUpdate || mhUpdateState?.status === 'downloading' || mhUpdateState?.status === 'installing'}
-              onClick={async () => {
-                setCheckingMhUpdate(true)
-                try {
-                  setMhUpdateState(await api.checkUpdates('/api/updates/microharness'))
-                } finally {
-                  setCheckingMhUpdate(false)
-                }
-              }}
-            >
-              <RefreshCw size={14} className={checkingMhUpdate ? 'spin' : ''} /> Buscar ahora
-            </button>
-            {mhUpdateState?.update_available && (
+      {serviceMode !== false ? null : (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Download size={16} color="var(--violet)" />
+              <h3 className="card-title">Actualizaciones de MicroHarness integrado</h3>
+              {mhUpdateState && (
+                <span className="pill info mono" style={{ fontSize: 11.5 }}>
+                  v{mhUpdateState.current_version}
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
-                className="btn btn-primary"
+                className="btn"
                 type="button"
-                disabled={mhUpdateState.status === 'downloading' || mhUpdateState.status === 'installing'}
+                disabled={checkingMhUpdate || mhUpdateState?.status === 'downloading' || mhUpdateState?.status === 'installing'}
                 onClick={async () => {
-                  setMhUpdateState(await api.applyUpdate('/api/updates/microharness'))
+                  setCheckingMhUpdate(true)
+                  try {
+                    setMhUpdateState(await api.checkUpdates('/api/updates/microharness'))
+                  } finally {
+                    setCheckingMhUpdate(false)
+                  }
                 }}
               >
-                <Download size={14} /> Instalar v{mhUpdateState.latest_version}
+                <RefreshCw size={14} className={checkingMhUpdate ? 'spin' : ''} /> Buscar ahora
               </button>
-            )}
-            {mhUpdateState?.release_url && (
-              <a
-                className="btn"
-                href={mhUpdateState.release_url}
-                target="_blank"
-                rel="noreferrer"
-                style={{ textDecoration: 'none' }}
-              >
-                <ExternalLink size={14} /> GitHub Releases
-              </a>
+              {mhUpdateState?.update_available && (
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  disabled={mhUpdateState.status === 'downloading' || mhUpdateState.status === 'installing'}
+                  onClick={async () => {
+                    setMhUpdateState(await api.applyUpdate('/api/updates/microharness'))
+                  }}
+                >
+                  <Download size={14} /> Instalar v{mhUpdateState.latest_version}
+                </button>
+              )}
+              {mhUpdateState?.release_url && (
+                <a
+                  className="btn"
+                  href={mhUpdateState.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <ExternalLink size={14} /> GitHub Releases
+                </a>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <label className="toggle-row">
+              <span>Buscar actualizaciones de MicroHarness automáticamente al iniciar</span>
+              <input
+                type="checkbox"
+                checked={mhUpdateState?.auto_check_updates ?? true}
+                onChange={async (e) => {
+                  const next = await api.saveUpdatePrefs(
+                    { auto_check_updates: e.target.checked },
+                    '/api/updates/microharness',
+                  )
+                  setMhUpdateState(next)
+                }}
+              />
+            </label>
+            <label className="toggle-row">
+              <span>Descargar e instalar automáticamente actualizaciones del runtime MicroHarness</span>
+              <input
+                type="checkbox"
+                checked={mhUpdateState?.auto_install_updates ?? false}
+                onChange={async (e) => {
+                  const next = await api.saveUpdatePrefs(
+                    { auto_install_updates: e.target.checked },
+                    '/api/updates/microharness',
+                  )
+                  setMhUpdateState(next)
+                }}
+              />
+            </label>
+            {mhUpdateState?.message && (
+              <div className="mono" style={{ fontSize: 12, color: mhUpdateState.error ? 'var(--rose)' : 'var(--text-secondary)' }}>
+                {mhUpdateState.message}
+              </div>
             )}
           </div>
         </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <label className="toggle-row">
-            <span>Buscar actualizaciones de MicroHarness automáticamente al iniciar</span>
-            <input
-              type="checkbox"
-              checked={mhUpdateState?.auto_check_updates ?? true}
-              onChange={async (e) => {
-                const next = await api.saveUpdatePrefs(
-                  { auto_check_updates: e.target.checked },
-                  '/api/updates/microharness',
-                )
-                setMhUpdateState(next)
-              }}
-            />
-          </label>
-          <label className="toggle-row">
-            <span>Descargar e instalar automáticamente actualizaciones del runtime MicroHarness</span>
-            <input
-              type="checkbox"
-              checked={mhUpdateState?.auto_install_updates ?? false}
-              onChange={async (e) => {
-                const next = await api.saveUpdatePrefs(
-                  { auto_install_updates: e.target.checked },
-                  '/api/updates/microharness',
-                )
-                setMhUpdateState(next)
-              }}
-            />
-          </label>
-          {mhUpdateState?.message && (
-            <div className="mono" style={{ fontSize: 12, color: mhUpdateState.error ? 'var(--rose)' : 'var(--text-secondary)' }}>
-              {mhUpdateState.message}
-            </div>
-          )}
-        </div>
-      </div>
+      )}
 
       <FileBrowserModal
         open={browserState.open}
