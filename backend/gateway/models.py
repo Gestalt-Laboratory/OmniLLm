@@ -130,11 +130,40 @@ class GatewayClient(BaseModel):
 
 
 class GatewayConfig(BaseModel):
-    """Listening settings of the gateway."""
+    """Listening settings of the gateway.
+
+    ``host`` is loopback (this machine only), every interface (``0.0.0.0``/``::``) or a private IP of this machine,
+    so agents on other company machines can use it (``management.listen_host_error``). Then ``allowed_hosts`` are the
+    names those agents call it by (its IP, its host name): any other ``Host`` is refused (DNS rebinding).
+    """
 
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = Field(default=7870, ge=1, le=65535)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str) -> str:
+        return (v or "").strip().strip("[]").lower() or "127.0.0.1"
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _clean_allowed(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v or []:
+            name = str(raw or "").strip().lower().rstrip(".").strip("[]")
+            if not name:
+                continue
+            if any(ch in name for ch in "/@ ?#") or not all(ch.isalnum() or ch in ".-:_" for ch in name):
+                raise ValueError(f"«{raw}» no es un nombre de host (sin esquema, puerto ni ruta: 192.168.1.10, servidor.lan).")
+            if name not in out:
+                out.append(name)
+        return out
+
+    @property
+    def listens_beyond_loopback(self) -> bool:
+        return self.host not in ("127.0.0.1", "localhost", "::1") and not self.host.startswith("127.")
 
 
 class ContextSettings(BaseModel):

@@ -5,6 +5,8 @@ remote LAN clients cannot use: only this machine configures the router.
 """
 from __future__ import annotations
 
+import ipaddress
+
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -26,7 +28,7 @@ from backend.gateway.store import GatewayStore
 from micro_harness.local_only import is_loopback_host
 from micro_harness.secrets import mask_secret
 from backend.gateway.catalog import provider_catalog
-from backend.gateway.privacy import NOT_PRIVATE_HOST_MESSAGE, is_private_url, url_host
+from backend.gateway.privacy import NOT_PRIVATE_HOST_MESSAGE, is_private_host, is_private_url, url_host
 
 
 class ClientCreate(BaseModel):
@@ -56,6 +58,23 @@ class ContextTest(BaseModel):
     project: str
 
 
+
+def listen_host_error(host: str) -> str:
+    """Why the router can't listen on *host*, or "": loopback, every interface or a private IP of this machine.
+
+    Never a public address: confidential (NDA) requests travel to it, and they must not leave the company's
+    machines. Clients still need their key (``omk_…``) and must call it by one of ``allowed_hosts``."""
+    clean = (host or "").strip().strip("[]").lower()
+    if is_loopback_host(clean) or clean in ("0.0.0.0", "::"):
+        return ""
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return "El router escucha en loopback, en todas las interfaces (0.0.0.0) o en una IP privada de este equipo."
+    if not is_private_host(str(ip)) or ip.is_unspecified:
+        return f"{clean} no es una dirección privada: el router no escucha en una IP pública."
+    return ""
+
 def create_gateway_router(
     store: GatewayStore,
     server: GatewayServer,
@@ -67,10 +86,14 @@ def create_gateway_router(
         cfg = store.get_config()
         listening = server.listening
         engine = active_engine()
+        shown = ""
+        if listening:
+            name = listening.host if listening.host not in ("0.0.0.0", "::") else next(iter(listening.allowed_hosts), "")
+            shown = f"http://{name or '127.0.0.1'}:{listening.port}/v1"
         return {
             "config": cfg.model_dump(),
             "running": server.running,
-            "url": f"http://{listening.host}:{listening.port}/v1" if listening else "",
+            "url": shown,
             "error": server.error,
             "local_engine": {"running": engine is not None, "model": engine.model if engine else ""},
             "backends": len(store.list_backends()),
@@ -83,9 +106,9 @@ def create_gateway_router(
 
     @router.put("/config")
     async def put_config(config: GatewayConfig) -> dict[str, Any]:
-        if not is_loopback_host(config.host):
-            # Serving other machines comes with the shared-models network (issue #24).
-            raise HTTPException(400, "Por ahora el router solo escucha en loopback (127.0.0.1 / localhost).")
+        err = listen_host_error(config.host)
+        if err:
+            raise HTTPException(400, err)
         store.set_config(config)
         if config.enabled:
             await server.start(config)

@@ -331,6 +331,8 @@ export interface GatewayConfig {
   enabled: boolean
   host: string
   port: number
+  // Names other machines call it by when it listens beyond loopback
+  allowed_hosts?: string[]
 }
 
 export interface GatewayStatus {

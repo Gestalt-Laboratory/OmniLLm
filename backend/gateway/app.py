@@ -201,7 +201,10 @@ def create_gateway_app(
     ``confidential_project`` asks ck-hub whether a project is NDA (see ``ContextStage``).
     """
     app = FastAPI(title="OmniLLm Router", docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(GatewayGuardMiddleware, allowed_hosts=lambda: [store.get_config().host])
+    app.add_middleware(
+        GatewayGuardMiddleware,
+        allowed_hosts=lambda: [store.get_config().host, *store.get_config().allowed_hosts],
+    )
     recent: Deque[dict[str, Any]] = deque(maxlen=200)
     app.state.recent = recent
 
@@ -264,6 +267,15 @@ def create_gateway_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/v1/omnillm/client")
+    async def whoami(request: Request) -> Any:
+        """Who this key is: an agent on another machine checks it is an NDA client (``nda``: only private backends,
+        whatever it asks) before sending confidential material."""
+        client = authenticate(request)
+        if isinstance(client, JSONResponse):
+            return client
+        return {"object": "omnillm.client", "id": client.id, "nda": bool(client.nda)}
 
     @app.get("/v1/models")
     async def models(request: Request) -> Any:
