@@ -221,10 +221,12 @@ class GatewayStore:
             client, key = self.create_client(
                 client_id, name or (existing.name if existing else ""), nda, existing.person if existing else ""
             )
-            if existing and (existing.ck_project or existing.ck_engine != "normal" or not existing.ck_specs):
-                # Keep its Context Kernel project across key rotations.
+            if existing and (existing.ck_project or existing.ck_engine != "normal" or not existing.ck_specs
+                             or existing.ck_projects):
+                # Keep its Context Kernel projects across key rotations.
                 client = self.update_client(
-                    client_id, ck_project=existing.ck_project, ck_engine=existing.ck_engine, ck_specs=existing.ck_specs
+                    client_id, ck_project=existing.ck_project, ck_engine=existing.ck_engine, ck_specs=existing.ck_specs,
+                    ck_projects=existing.ck_projects,
                 ) or client
             return client, key
 
@@ -238,6 +240,7 @@ class GatewayStore:
         ck_engine: Optional[CkEngine] = None,
         ck_specs: Optional[bool] = None,
         person: Optional[str] = None,
+        ck_projects: Optional[list[str]] = None,
     ) -> Optional[GatewayClient]:
         """Update a client. An NDA project (confidential engine) needs an ``nda`` client: ValueError."""
         with self._lock:
@@ -256,6 +259,8 @@ class GatewayStore:
                         updated.ck_specs = ck_specs
                     if person is not None:
                         updated.person = person.strip()
+                    if ck_projects is not None:
+                        updated = GatewayClient.model_validate({**updated.model_dump(), "ck_projects": ck_projects})
                     if updated.ck_engine == "confidencial" and not updated.nda:
                         raise ValueError("Un proyecto confidencial (NDA) solo puede asociarse a un cliente marcado NDA.")
                     c.__dict__.update(updated.__dict__)

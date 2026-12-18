@@ -273,6 +273,7 @@ export const api = {
       ck_engine?: GatewayCkEngine
       ck_specs?: boolean
       person?: string
+      ck_projects?: string[]
     },
   ) =>
     request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),

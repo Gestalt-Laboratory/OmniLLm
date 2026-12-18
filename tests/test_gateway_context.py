@@ -253,7 +253,7 @@ def test_router_adds_context_on_the_users_turn(tmp_path: Path) -> None:
     sent = json.loads(upstream[-1].content)
     assert sent["messages"][0] == {"role": "system", "content": "S"}
     assert sent["messages"][1]["content"].startswith('<contexto-del-proyecto proyecto="demo"')
-    assert app.state.recent[-1]["context"] == "ok · 1 notas"
+    assert app.state.recent[-1]["context"] == "ok · 1 notas · estricto"
     get_ctx = next(a for n, a in eng.calls if n == "get_context")
     assert get_ctx["token_budget"] == 3932  # 12 % of the local engine's 32k window
 
@@ -283,3 +283,215 @@ def test_management_masks_tokens_and_tests_the_engine(tmp_path: Path) -> None:
         assert c.put("/api/gateway/context", json={"normal_url": "ftp://x"}).status_code == 400
         c.post("/api/gateway/clients", json={"id": "cli"})
         assert c.patch("/api/gateway/clients/cli", json={"ck_project": "nda", "ck_engine": "confidencial"}).status_code == 400
+
+
+# ── project chosen per request (X-OmniLLm-Project), the server's single context ──────────────────────
+def stage_with_hub(eng: FakeEngine, nda_eng: FakeEngine | None, nda_projects: set[str], hub_down: bool = False) -> ContextStage:
+    normal = ContextKernelClient("http://ck/mcp", "tok", transport=httpx.MockTransport(eng))
+    conf = ContextKernelClient("http://ck-nda/mcp", "tok", transport=httpx.MockTransport(nda_eng)) if nda_eng else None
+
+    async def is_nda(project: str) -> bool:
+        if hub_down:
+            raise RuntimeError("hub caído")
+        return project in nda_projects
+
+    return ContextStage(lambda engine: conf if engine == "confidencial" else normal, confidential_project=is_nda)
+
+
+def free_client(**kw) -> GatewayClient:
+    return GatewayClient(id="dev", **kw)
+
+
+def test_a_requested_project_needs_the_keys_permission() -> None:
+    eng = FakeEngine()
+    st = stage_with_hub(eng, None, set())
+    body = {"messages": [{"role": "user", "content": "¿pagos?"}]}
+    assert run(st.apply(body, "openai", free_client(), target(), requested="demo")).status == "no-permitido"
+    assert run(st.apply(body, "openai", free_client(ck_projects=["otro"]), target(), requested="demo")).status == "no-permitido"
+    assert run(st.apply(body, "openai", free_client(ck_projects=["demo"]), target(), requested="")).status == "desactivado"
+    assert eng.calls == []
+    ok = run(st.apply(body, "openai", free_client(ck_projects=["demo"]), target(), requested="demo"))
+    assert ok.status == "ok" and ok.body["messages"][0]["content"].startswith('<contexto-del-proyecto proyecto="demo"')
+    star = run(st.apply({"messages": [{"role": "user", "content": "otra"}]}, "openai", free_client(ck_projects=["*"]), target(),
+                        requested="cualquiera"))
+    assert star.status == "ok"
+    assert [a["projects"] for n, a in eng.calls if n == "get_context"] == [["demo"], ["cualquiera"]]
+
+
+def test_the_keys_fixed_project_wins_over_the_request() -> None:
+    eng = FakeEngine()
+    st = stage_with_hub(eng, None, set())
+    r = run(st.apply({"messages": [{"role": "user", "content": "x"}]}, "openai", client(ck_projects=["*"]), target(),
+                     requested="otro"))
+    assert r.status == "ok" and [a["projects"] for n, a in eng.calls if n == "get_context"] == [["demo"]]
+
+
+def test_the_hub_decides_the_engine_of_a_requested_project() -> None:
+    eng, nda_eng = FakeEngine(), FakeEngine()
+    st = stage_with_hub(eng, nda_eng, {"secreto"})
+    body = {"messages": [{"role": "user", "content": "x"}]}
+    # An NDA project: only an nda key and a private backend, checked before asking anything.
+    for c, t in ((free_client(ck_projects=["*"]), target()), (free_client(ck_projects=["*"], nda=True), target("publico"))):
+        with pytest.raises(StageRefusal):
+            run(st.apply(body, "openai", c, t, requested="secreto"))
+    assert eng.calls == [] and nda_eng.calls == []
+    ok = run(st.apply(body, "openai", free_client(ck_projects=["*"], nda=True), target(), requested="secreto"))
+    assert ok.status == "ok" and nda_eng.calls and not eng.calls
+    normal = run(st.apply({"messages": [{"role": "user", "content": "y"}]}, "openai", free_client(ck_projects=["*"]),
+                          target("publico"), requested="demo"))
+    assert normal.status == "ok" and eng.calls
+
+
+def test_without_the_hub_a_requested_project_is_refused() -> None:
+    eng = FakeEngine()
+    st = stage_with_hub(eng, None, set(), hub_down=True)
+    with pytest.raises(StageRefusal, match=r"\[confidencial\]"):
+        run(st.apply({"messages": [{"role": "user", "content": "x"}]}, "openai", free_client(ck_projects=["*"]), target(),
+                     requested="demo"))
+    assert eng.calls == []
+    # No hub callback at all: refused too.
+    bare = stage_with(eng)
+    with pytest.raises(StageRefusal):
+        run(bare.apply({"messages": [{"role": "user", "content": "x"}]}, "openai", free_client(ck_projects=["*"]), target(),
+                       requested="demo"))
+
+
+def test_project_ids_in_the_allowlist_are_checked() -> None:
+    assert GatewayClient(id="a", ck_projects=[" demo ", "demo", "", "*"]).ck_projects == ["demo", "*"]
+    with pytest.raises(ValueError):
+        GatewayClient(id="a", ck_projects=["=mal"])
+
+
+def test_router_injects_the_requested_project_and_tells_the_client(tmp_path: Path) -> None:
+    s = _store(tmp_path)
+    s.set_context_settings(ContextSettings(normal_url="http://ck/mcp"), {"normal": "tok"})
+    _, key = s.create_client("dev", person="Ana")
+    s.update_client("dev", ck_projects=["demo"])
+    eng = FakeEngine()
+    upstream: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "ck":
+            return eng(request)
+        upstream.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    async def is_nda(project: str) -> bool:
+        return False
+
+    engine = ActiveEngine(base_url="http://127.0.0.1:8080", model="qwen4", context_window=32_768)
+    app = create_gateway_app(s, lambda: engine, transport=httpx.MockTransport(transport), confidential_project=is_nda)
+    c = TestClient(app, base_url="http://127.0.0.1:7870")
+    auth = {"Authorization": f"Bearer {key}"}
+    who = c.get("/v1/omnillm/client", headers=auth).json()
+    assert who["context_projects"] == ["demo"] and who["nda"] is False
+    body = {"model": "omnillm", "messages": [{"role": "user", "content": "¿pagos?"}]}
+    r = c.post("/v1/chat/completions", json=body, headers=auth | {"X-OmniLLm-Project": "demo"})
+    assert r.headers["x-omnillm-contexto"].startswith("ok")
+    assert json.loads(upstream[-1].content)["messages"][0]["content"].startswith('<contexto-del-proyecto proyecto="demo"')
+    # The client may opt out for one request.
+    r = c.post("/v1/chat/completions", json=body, headers=auth | {"X-OmniLLm-Project": "demo", "X-OmniLLm-Context": "off"})
+    assert r.headers["x-omnillm-contexto"] == "desactivado"
+    assert json.loads(upstream[-1].content)["messages"][0]["content"] == "¿pagos?"
+    # A project the key may not ask for: no context, the request goes on.
+    r = c.post("/v1/chat/completions", json=body, headers=auth | {"X-OmniLLm-Project": "ajeno"})
+    assert r.status_code == 200 and r.headers["x-omnillm-contexto"] == "no-permitido"
+    assert json.loads(upstream[-1].content)["messages"][0]["content"] == "¿pagos?"
+
+
+
+# ── context mode: chosen by the client, fixed by the project ─────────────────────────────────────────
+def stage_with_modes(eng: FakeEngine, modes: dict[str, str], hub_down: bool = False) -> ContextStage:
+    normal = ContextKernelClient("http://ck/mcp", "tok", transport=httpx.MockTransport(eng))
+
+    async def is_nda(project: str) -> bool:
+        return False
+
+    async def mode_of(project: str) -> str:
+        if hub_down:
+            raise RuntimeError("hub caído")
+        return modes.get(project, "libre")
+
+    return ContextStage(lambda engine: normal, confidential_project=is_nda, project_mode=mode_of)
+
+
+def _turn(text: str) -> dict:
+    return {"messages": [{"role": "user", "content": text}]}
+
+
+def test_light_mode_sends_only_the_package_and_strict_adds_the_specs() -> None:
+    eng = FakeEngine()
+    st = stage_with_modes(eng, {})
+    c = free_client(ck_projects=["*"])
+    light = run(st.apply(_turn("a"), "openai", c, target(), requested="demo", mode="ligero"))
+    assert light.mode == "ligero" and "Prohibido (no-print)" not in light.body["messages"][0]["content"]
+    strict = run(st.apply(_turn("b"), "openai", c, target(), requested="demo", mode="estricto"))
+    assert strict.mode == "estricto" and "Prohibido (no-print)" in strict.body["messages"][0]["content"]
+    # Without a mode, the key's ck_specs decides (the old behaviour).
+    assert run(st.apply(_turn("c"), "openai", free_client(ck_projects=["*"], ck_specs=False), target(),
+                        requested="demo")).mode == "ligero"
+    assert run(st.apply(_turn("d"), "openai", c, target(), requested="demo", mode="off")).status == "desactivado"
+    # Each mode gets its own cached block for the same turn.
+    again = run(st.apply(_turn("a"), "openai", c, target(), requested="demo", mode="estricto"))
+    assert again.status == "ok" and again.mode == "estricto"
+
+
+def test_a_project_that_fixes_its_mode_wins_even_over_off() -> None:
+    eng = FakeEngine()
+    st = stage_with_modes(eng, {"equipo": "estricto", "rapido": "ligero"})
+    c = free_client(ck_projects=["*"])
+    for asked in ("ligero", "off", ""):
+        r = run(st.apply(_turn(f"x{asked}"), "openai", c, target(), requested="equipo", mode=asked))
+        assert r.status == "ok" and r.mode == "estricto"
+    assert run(st.apply(_turn("y"), "openai", c, target(), requested="rapido", mode="estricto")).mode == "ligero"
+    # The key's fixed project follows its project's mode too.
+    fixed = GatewayClient(id="k", ck_project="equipo", ck_specs=False)
+    assert run(st.apply(_turn("z"), "openai", fixed, target(), mode="off")).mode == "estricto"
+
+
+def test_an_unreadable_hub_fixes_no_mode() -> None:
+    eng = FakeEngine()
+    st = stage_with_modes(eng, {"equipo": "estricto"}, hub_down=True)
+    r = run(st.apply(_turn("x"), "openai", GatewayClient(id="k", ck_project="equipo"), target(), mode="ligero"))
+    assert r.status == "ok" and r.mode == "ligero"
+
+
+def test_hub_flags_read_the_context_mode() -> None:
+    from backend.gateway.ck_projects import HubProjectFlags
+
+    def hub(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [
+            {"project_id": "a", "confidential": False, "context_mode": "estricto"},
+            {"project_id": "b", "confidential": False},
+            {"project_id": "c", "confidential": False, "context_mode": "otro"},
+        ]})
+
+    flags = HubProjectFlags(lambda: "http://hub", transport=httpx.MockTransport(hub))
+    assert [run(flags.context_mode(p)) for p in ("a", "b", "c", "x")] == ["estricto", "libre", "libre", "libre"]
+
+
+def test_the_router_tells_the_client_which_notes_it_injected(tmp_path: Path) -> None:
+    s = _store(tmp_path)
+    s.set_context_settings(ContextSettings(normal_url="http://ck/mcp"), {"normal": "tok"})
+    _, key = s.create_client("dev")
+    s.update_client("dev", ck_projects=["*"])
+    eng = FakeEngine()
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "ck":
+            return eng(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    async def is_nda(project: str) -> bool:
+        return False
+
+    app = create_gateway_app(s, lambda: ActiveEngine(base_url="http://127.0.0.1:8080", model="q"),
+                             transport=httpx.MockTransport(transport), confidential_project=is_nda)
+    c = TestClient(app, base_url="http://127.0.0.1:7870")
+    headers = {"Authorization": f"Bearer {key}", "X-OmniLLm-Project": "demo", "X-OmniLLm-Context": "ligero"}
+    body = {"model": "omnillm", "messages": [{"role": "user", "content": "¿pagos?"}]}
+    first = c.post("/v1/chat/completions", json=body, headers=headers)
+    expected = ",".join(i["note_id"] for i in PACKAGE["items"])
+    assert first.headers["x-omnillm-context-notes"] == expected and first.headers["x-omnillm-contexto"].endswith("ligero")
+    again = c.post("/v1/chat/completions", json=body, headers=headers)  # from the turn cache: the same notes
+    assert again.headers["x-omnillm-context-notes"] == expected and again.headers["x-omnillm-contexto"].startswith("cache")

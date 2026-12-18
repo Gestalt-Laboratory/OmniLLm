@@ -59,17 +59,28 @@ function ClientContextCell({
 }: {
   client: GatewayClient
   busy: boolean
-  onSave: (body: { ck_project: string; ck_engine: GatewayCkEngine; ck_specs: boolean }) => void
+  onSave: (body: { ck_project: string; ck_engine: GatewayCkEngine; ck_specs: boolean; ck_projects: string[] }) => void
 }) {
+  const allowedText = (client.ck_projects || []).join(', ')
   const [project, setProject] = useState(client.ck_project)
   const [engine, setEngine] = useState<GatewayCkEngine>(client.ck_engine)
   const [specs, setSpecs] = useState(client.ck_specs)
+  const [allowed, setAllowed] = useState(allowedText)
   useEffect(() => {
     setProject(client.ck_project)
     setEngine(client.ck_engine)
     setSpecs(client.ck_specs)
-  }, [client.ck_project, client.ck_engine, client.ck_specs])
-  const dirty = project !== client.ck_project || engine !== client.ck_engine || specs !== client.ck_specs
+    setAllowed(allowedText)
+  }, [client.ck_project, client.ck_engine, client.ck_specs, allowedText])
+  const allowedList = allowed
+    .split(/[,\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+  const dirty =
+    project !== client.ck_project ||
+    engine !== client.ck_engine ||
+    specs !== client.ck_specs ||
+    allowedList.join(', ') !== allowedText
   return (
     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
       <input
@@ -90,15 +101,26 @@ function ClientContextCell({
         <option value="normal">normal</option>
         <option value="confidencial">NDA</option>
       </select>
-      <label style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 12 }} title="Añadir requisitos y perfil técnico">
+      <label
+        style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 12 }}
+        title="Modo por defecto si el cliente no lo dice: con specs = estricto (requisitos y perfil técnico), sin = ligero"
+      >
         <input type="checkbox" checked={specs} onChange={(e) => setSpecs(e.target.checked)} /> specs
       </label>
+      <input
+        className="input mono"
+        style={{ width: 170, padding: '4px 8px', fontSize: 12 }}
+        placeholder="proyectos que puede pedir"
+        value={allowed}
+        onChange={(e) => setAllowed(e.target.value)}
+        title="Proyectos que esta clave puede elegir en cada petición (X-OmniLLm-Project), separados por comas; * = todos. El router inyecta su contexto desde el servidor."
+      />
       {dirty && (
         <button
           className="btn btn-sm"
           type="button"
           disabled={busy}
-          onClick={() => onSave({ ck_project: project.trim(), ck_engine: engine, ck_specs: specs })}
+          onClick={() => onSave({ ck_project: project.trim(), ck_engine: engine, ck_specs: specs, ck_projects: allowedList })}
         >
           <Save size={12} />
         </button>

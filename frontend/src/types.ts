@@ -451,6 +451,8 @@ export interface GatewayClient {
   ck_project: string
   ck_engine: GatewayCkEngine
   ck_specs: boolean
+  /** Projects this key may ask for per request (X-OmniLLm-Project); "*" = all. */
+  ck_projects?: string[]
 }
 
 export interface GatewayContextSettings {

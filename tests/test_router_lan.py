@@ -52,7 +52,8 @@ def test_other_machines_call_it_by_its_allowed_names(tmp_path: Path) -> None:
 def test_a_key_says_whether_it_is_an_nda_client(tmp_path: Path) -> None:
     app, normal, nda = _app(tmp_path, GatewayConfig())
     c = TestClient(app, base_url="http://127.0.0.1:7870")
-    assert c.get("/v1/omnillm/client", headers=_auth(nda)).json() == {"object": "omnillm.client", "id": "portatil-nda", "nda": True}
+    assert c.get("/v1/omnillm/client", headers=_auth(nda)).json() == {"object": "omnillm.client", "id": "portatil-nda", "nda": True,
+                                                                    "context_projects": []}
     assert c.get("/v1/omnillm/client", headers=_auth(normal)).json()["nda"] is False
     assert c.get("/v1/omnillm/client").status_code == 401
     assert c.get("/v1/omnillm/client", headers=_auth("omk_falsa")).status_code == 401

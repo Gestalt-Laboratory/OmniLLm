@@ -37,10 +37,10 @@ class HubProjectFlags:
         self._transport = transport
         self._ttl_s = ttl_s
         self._clock = clock
-        self._cache: Optional[tuple[float, str, dict[str, bool]]] = None
+        self._cache: Optional[tuple[float, str, dict[str, tuple[bool, str]]]] = None
         self._lock = asyncio.Lock()
 
-    async def _fetch(self, base: str) -> dict[str, bool]:
+    async def _fetch(self, base: str) -> dict[str, tuple[bool, str]]:
         try:
             async with httpx.AsyncClient(timeout=_TIMEOUT, transport=self._transport, follow_redirects=False) as http:
                 headers = {"Accept": "application/json"}
@@ -59,15 +59,18 @@ class HubProjectFlags:
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             raise HubUnavailable("ck-hub devolvió una lista de proyectos inesperada.")
-        flags: dict[str, bool] = {}
+        flags: dict[str, tuple[bool, str]] = {}
         for item in items:
             if isinstance(item, dict) and isinstance(item.get("project_id"), str):
                 # Anything but an explicit False counts as confidential.
-                flags[item["project_id"]] = item.get("confidential") is not False
+                mode = item.get("context_mode")
+                flags[item["project_id"]] = (
+                    item.get("confidential") is not False,
+                    mode if mode in ("ligero", "estricto") else "libre",
+                )
         return flags
 
-    async def is_confidential(self, project: str) -> bool:
-        """True if ``project`` is confidential; :class:`HubUnavailable` if the hub can't say."""
+    async def _projects(self) -> dict[str, tuple[bool, str]]:
         base = (self._hub_url() or "").strip()
         if not base:
             raise HubUnavailable("No hay ck-hub configurado para comprobar el proyecto.")
@@ -75,5 +78,12 @@ class HubProjectFlags:
             now = self._clock()
             if self._cache is None or self._cache[0] <= now or self._cache[1] != base:
                 self._cache = (now + self._ttl_s, base, await self._fetch(base))
-            flags = self._cache[2]
-        return flags.get(project, False)
+            return self._cache[2]
+
+    async def is_confidential(self, project: str) -> bool:
+        """True if ``project`` is confidential; :class:`HubUnavailable` if the hub can't say."""
+        return (await self._projects()).get(project, (False, "libre"))[0]
+
+    async def context_mode(self, project: str) -> str:
+        """The mode ``project`` fixes for its turns (``ligero``/``estricto``), or ``libre``; HubUnavailable if unknown."""
+        return (await self._projects()).get(project, (False, "libre"))[1]

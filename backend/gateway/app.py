@@ -41,6 +41,10 @@ from backend.gateway.omniroute.openai_to_claude_response import (
 )
 from backend.gateway.translate import ANTHROPIC_VERSION, StreamTranslator, anthropic_messages_url, estimate_input_tokens
 from backend.gateway.usage import PROJECT_HEADER, TokenCounter, UsageLedger, clean_project
+
+#: The client's context mode for one request: `ligero`, `estricto` or `off` (a project may fix it in the hub).
+CONTEXT_HEADER = "x-omnillm-context"
+CONTEXT_NOTES_HEADER = "X-OmniLLm-Context-Notes"
 from micro_harness.local_only import host_name, is_loopback_host
 
 logger = logging.getLogger("omnillm.gateway")
@@ -195,6 +199,7 @@ def create_gateway_app(
     context_stage: Optional[ContextStage] = None,
     confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
     usage: Optional[UsageLedger] = None,
+    project_mode: Optional[Callable[[str], Awaitable[str]]] = None,
 ) -> FastAPI:
     """Build the gateway app.
 
@@ -229,7 +234,7 @@ def create_gateway_app(
             ck_clients[engine] = (ident, ContextKernelClient(url, ident[1], transport=transport))
         return ck_clients[engine][1]
 
-    stage = context_stage or ContextStage(ck_client, confidential_project=confidential_project)
+    stage = context_stage or ContextStage(ck_client, confidential_project=confidential_project, project_mode=project_mode)
     app.state.context_stage = stage
     app.state.ck_client = ck_client
 
@@ -301,7 +306,10 @@ def create_gateway_app(
         client = authenticate(request)
         if isinstance(client, JSONResponse):
             return client
-        return {"object": "omnillm.client", "id": client.id, "nda": bool(client.nda)}
+        projects = ([client.ck_project] if client.ck_project else []) + [p for p in client.ck_projects if p != client.ck_project]
+        # `context_projects`: the projects whose context this router adds to the client's turns (its agent then
+        # doesn't add it too). "*" = any project the client names.
+        return {"object": "omnillm.client", "id": client.id, "nda": bool(client.nda), "context_projects": projects}
 
     @app.get("/v1/models")
     async def models(request: Request) -> Any:
@@ -361,14 +369,22 @@ def create_gateway_app(
 
         # Context Kernel: the project's context and specs on the user's turn (contract v0.1).
         ctx_note = ""
-        if client.ck_project and path in ("chat/completions", "messages"):
+        ctx_note_ids = ""
+        if (client.ck_project or project) and path in ("chat/completions", "messages"):
             try:
-                staged = await stage.apply(body, inbound, client, target)
+                staged = await stage.apply(
+                    body, inbound, client, target, requested=project, mode=request.headers.get(CONTEXT_HEADER, "")
+                )
             except StageRefusal as exc:
                 record(client, target, model, confidential, 403, t0, inbound, context="rechazado", project=project)
                 return fail(inbound, 403, "confidential_violation", str(exc))
             body = staged.body
-            ctx_note = staged.status + (f" · {staged.notes} notas" if staged.status in ("ok", "cache") else "")
+            ctx_note_ids = ",".join(
+                n for n in staged.note_ids if n.isascii() and "," not in n and n.isprintable()
+            )[:4000]
+            ctx_note = staged.status + (
+                f" · {staged.notes} notas · {staged.mode}" if staged.status in ("ok", "cache") else ""
+            )
             if staged.detail:
                 logger.warning("gateway context: %s", staged.detail)
 
@@ -436,6 +452,9 @@ def create_gateway_app(
         resp_headers = {"X-OmniLLm-Backend": target.backend_id, "X-OmniLLm-Privacy": target.privacy}
         if ctx_note:
             resp_headers["X-OmniLLm-Contexto"] = ctx_note.replace("·", "-")
+        if ctx_note_ids:
+            # The notes the client's agent may cite (its strict mode only accepts citations of delivered notes).
+            resp_headers[CONTEXT_NOTES_HEADER] = ctx_note_ids
         translated = inbound != outbound
         ok = upstream.status_code < 400
         streaming = stream and ok

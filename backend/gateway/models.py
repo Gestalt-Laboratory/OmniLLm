@@ -128,6 +128,26 @@ class GatewayClient(BaseModel):
     ck_project: str = ""
     ck_engine: CkEngine = "normal"
     ck_specs: bool = True
+    #: Projects this key may ask for per request (`X-OmniLLm-Project`) when it has no fixed `ck_project`; "*" = all.
+    #: The hub's registry decides each one's engine (an NDA project: confidential engine, nda key, private backend).
+    ck_projects: list[str] = Field(default_factory=list)
+
+    @field_validator("ck_projects")
+    @classmethod
+    def _check_projects(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if name != "*" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$", name):
+                raise ValueError(f"«{raw}» no es un id de proyecto.")
+            if name not in out:
+                out.append(name)
+        return out
+
+    def allows_project(self, project: str) -> bool:
+        return bool(project) and ("*" in self.ck_projects or project in self.ck_projects or project == self.ck_project)
 
     @field_validator("id")
     @classmethod

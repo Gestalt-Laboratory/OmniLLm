@@ -48,6 +48,7 @@ class ClientUpdate(BaseModel):
     ck_engine: Optional[CkEngine] = None
     ck_specs: Optional[bool] = None
     person: Optional[str] = None
+    ck_projects: Optional[list[str]] = None
 
 
 class ContextUpdate(BaseModel):
@@ -223,6 +224,7 @@ def create_gateway_router(
             client = store.update_client(
                 client_id, name=body.name, nda=body.nda, ck_project=body.ck_project, ck_engine=body.ck_engine,
                 ck_specs=body.ck_specs, person=body.person[:80] if body.person is not None else None,
+                ck_projects=body.ck_projects,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

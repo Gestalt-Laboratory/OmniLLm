@@ -190,6 +190,7 @@ def create_app(
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
             confidential_project=ck_project_flags.is_confidential,
+            project_mode=ck_project_flags.context_mode,
             usage=open_ledger(store.data_dir),
         )
     )
