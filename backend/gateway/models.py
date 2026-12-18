@@ -12,8 +12,10 @@ requests are only ever routed to ``privado`` backends: there is no fallback.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -152,6 +154,40 @@ class ContextSettings(BaseModel):
         if clean and not clean.startswith(("http://", "https://")):
             raise ValueError("La URL del motor de contexto debe empezar por http:// o https:// (p. ej. http://127.0.0.1:8766/mcp).")
         return clean
+
+
+def _endpoint_key(url: str) -> Optional[tuple[str, str, int, str]]:
+    try:
+        parts = urlsplit((url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").rstrip(".")
+    if not host:
+        return None
+    scheme = parts.scheme.lower()
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            host = "loopback"
+    except ValueError:
+        if host == "localhost":
+            host = "loopback"
+    return scheme, host, port or (443 if scheme == "https" else 80), parts.path.rstrip("/") or "/"
+
+
+def same_engine_endpoint(a: str, b: str) -> bool:
+    """True if two engine URLs reach the same server (``localhost`` and ``127.0.0.1`` alike)."""
+    ka, kb = _endpoint_key(a), _endpoint_key(b)
+    return ka is not None and ka == kb
+
+
+SAME_ENGINE_MESSAGE = (
+    "El motor normal y el confidencial no pueden ser el mismo: un proyecto NDA solo se sirve desde un motor "
+    "arrancado en modo confidencial (CK_CONFIDENTIAL=1) en su propio puerto."
+)
 
 
 class GatewayState(BaseModel):

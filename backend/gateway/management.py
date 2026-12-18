@@ -11,12 +11,21 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
-from backend.gateway.models import ActiveEngine, CkEngine, ContextSettings, GatewayBackend, GatewayConfig
+from backend.gateway.models import (
+    SAME_ENGINE_MESSAGE,
+    ActiveEngine,
+    CkEngine,
+    ContextSettings,
+    GatewayBackend,
+    GatewayConfig,
+    same_engine_endpoint,
+)
 from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
 from micro_harness.local_only import is_loopback_host
 from micro_harness.secrets import mask_secret
 from backend.gateway.catalog import provider_catalog
+from backend.gateway.privacy import NOT_PRIVATE_HOST_MESSAGE, is_private_url, url_host
 
 
 class ClientCreate(BaseModel):
@@ -110,6 +119,8 @@ def create_gateway_router(
             settings = ContextSettings(normal_url=body.normal_url, confidential_url=body.confidential_url)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if settings.normal_url and same_engine_endpoint(settings.normal_url, settings.confidential_url):
+            raise HTTPException(400, SAME_ENGINE_MESSAGE)
         store.set_context_settings(settings, {"normal": body.normal_token, "confidencial": body.confidential_token})
         return context_view()
 
@@ -147,6 +158,9 @@ def create_gateway_router(
     async def put_backend(backend_id: str, backend: GatewayBackend) -> GatewayBackend:
         if backend.id != backend_id.strip().lower():
             raise HTTPException(400, "El id de la ruta y el del cuerpo no coinciden.")
+        if backend.privacy == "privado" and not is_private_url(backend.base_url):
+            # Privacy is where the server is, not a label: NDA requests trust it.
+            raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=url_host(backend.base_url) or backend.base_url))
         saved = store.upsert_backend(backend)
         return next(b for b in store.list_backends(mask=True) if b.id == saved.id)
 

@@ -13,6 +13,7 @@ Follows ``context-kernel/spec/ecosistema.md`` §3–§4:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import secrets
@@ -26,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -39,7 +41,11 @@ from micro_harness.secrets import ensure_private_dir, mask_secret, redact_secret
 ServiceId = Literal["hub", "normal_engine", "confidential_engine"]
 SERVICE_IDS: tuple[ServiceId, ...] = ("hub", "normal_engine", "confidential_engine")
 
-DEFAULT_CONFIDENTIAL_CLIENTS = "omnillm-router,micro-harness,opencode,dsh-mcp-client"
+# `micro-harness` is deliberately absent: it can use cloud models and the engine can't tell which one it
+# uses, so it is added by hand only where its model is verified local (spec ecosistema.md §3.2).
+DEFAULT_CONFIDENTIAL_CLIENTS = "omnillm-router,opencode,dsh-mcp-client"
+# Earlier default that listed micro-harness; a config still holding it unchanged is migrated on load.
+_LEGACY_DEFAULT_CONFIDENTIAL_CLIENTS = "omnillm-router,micro-harness,opencode,dsh-mcp-client"
 TOKEN_PREFIX = "ck_"
 _MAX_LOG_LINES = 300
 
@@ -56,7 +62,8 @@ _SCRUBBED_CK_VARS = (
     "CK_HTTP_ALLOWED_HOSTS",
 )
 
-# Cloud provider credentials removed from the confidential (NDA) engine process environment.
+# Cloud provider credentials. None reaches the confidential (NDA) engine; the others keep only the ones
+# Context Kernel itself uses for normal projects (it refuses them for confidential ones on its own).
 _CLOUD_SECRET_VARS = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
@@ -64,8 +71,28 @@ _CLOUD_SECRET_VARS = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
     "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "XAI_API_KEY",
+    "COHERE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
 )
+# Embedding providers of the normal engine (`CK_EMBEDDING_PROVIDER` auto|gemini|openrouter|openai): a normal
+# project indexed with them needs the key to embed each query.
+_ENGINE_EMBEDDING_VARS = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+# ck-hub also runs normal projects' reindex (embeddings) and `ck-ingest --llm` (OPENAI_API_KEY/DEEPSEEK_API_KEY).
+_HUB_CLOUD_VARS = (*_ENGINE_EMBEDDING_VARS, "DEEPSEEK_API_KEY")
+# OmniLLm's own settings and secrets (OMNILLM_LAN_TOKEN…) never reach a Context Kernel process.
+_OMNILLM_PREFIX = "OMNILLM_"
 
 
 if sys.platform == "win32":
@@ -357,9 +384,12 @@ class ContextKernelManager:
         if not self.config_path.exists():
             return ContextKernelConfig()
         try:
-            return ContextKernelConfig.model_validate(json.loads(self.config_path.read_text(encoding="utf-8")))
+            cfg = ContextKernelConfig.model_validate(json.loads(self.config_path.read_text(encoding="utf-8")))
         except Exception:
             return ContextKernelConfig()
+        if cfg.confidential_clients.replace(" ", "") == _LEGACY_DEFAULT_CONFIDENTIAL_CLIENTS:
+            cfg.confidential_clients = DEFAULT_CONFIDENTIAL_CLIENTS
+        return cfg
 
     def _save_config(self) -> None:
         ensure_private_dir(self.data_dir)
@@ -451,8 +481,9 @@ class ContextKernelManager:
 
     # ── environment builders ─────────────────────────────────────────────
     @staticmethod
-    def _base_child_env(extra_bin_dirs: list[Path]) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_CK_VARS}
+    def _base_child_env(extra_bin_dirs: list[Path], keep_cloud: tuple[str, ...] = ()) -> dict[str, str]:
+        drop = set(_SCRUBBED_CK_VARS) | (set(_CLOUD_SECRET_VARS) - set(keep_cloud))
+        env = {k: v for k, v in os.environ.items() if k not in drop and not k.upper().startswith(_OMNILLM_PREFIX)}
         env["OTEL_SDK_DISABLED"] = "true"
         env["PYTHONUNBUFFERED"] = "1"
         if extra_bin_dirs:
@@ -461,13 +492,30 @@ class ContextKernelManager:
             env["PATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
         return env
 
+    def _points_at_router(self, url: str) -> bool:
+        """True if ``url`` is OmniLLm's own router (which may forward to a public backend)."""
+        try:
+            parts = urlparse(url.strip())
+            port = parts.port
+        except ValueError:
+            return False
+        host = (parts.hostname or "").lower()
+        router = self._gateway_store.get_config()
+        if port is None or port != router.port:
+            return False
+        return host == router.host.lower() or _is_loopback_literal(host)
+
     def _build_hub_env(self, inst: DetectedCkInstallation) -> dict[str, str]:
-        env = self._base_child_env(inst.extra_bin_dirs)
+        env = self._base_child_env(inst.extra_bin_dirs, keep_cloud=_HUB_CLOUD_VARS)
         # Never set CK_CONFIDENTIAL on ck-hub: each project child decides its own confidential mode.
-        if self._local_llm_url_provider is not None and not env.get("CK_LLM_BASE_URL", "").strip():
-            local_url = self._local_llm_url_provider()
-            if local_url:
-                env["CK_LLM_BASE_URL"] = local_url
+        local_url = self._local_llm_url_provider() if self._local_llm_url_provider is not None else None
+        if local_url:
+            # The engine OmniLLm runs wins over an inherited value (which may be the router itself).
+            env["CK_LLM_BASE_URL"] = local_url
+        elif self._points_at_router(env.get("CK_LLM_BASE_URL", "")):
+            # The router is on loopback but may route to a public backend: no ingest LLM rather than that.
+            env.pop("CK_LLM_BASE_URL", None)
+            env.pop("CK_LLM_API_KEY", None)
         return env
 
     def _build_engine_env(
@@ -479,12 +527,10 @@ class ContextKernelManager:
         confidential: bool,
         confidential_clients: str,
     ) -> dict[str, str]:
-        env = self._base_child_env(inst.extra_bin_dirs)
+        env = self._base_child_env(inst.extra_bin_dirs, keep_cloud=() if confidential else _ENGINE_EMBEDDING_VARS)
         env["CK_HUB_DB_PATH"] = str(hub_db)
         env["CK_HTTP_TOKEN"] = token
         if confidential:
-            for key in _CLOUD_SECRET_VARS:
-                env.pop(key, None)
             env["CK_CONFIDENTIAL"] = "1"
             clients = ",".join(
                 dict.fromkeys(
@@ -784,6 +830,20 @@ class ContextKernelManager:
                     "confidential_token": mask_secret(self._gateway_store.context_token("confidencial")),
                 },
             }
+
+
+def _is_loopback_literal(host: str) -> bool:
+    """``localhost`` or a loopback IP literal; no DNS (``127.evil.example`` is not loopback)."""
+    clean = host.strip().lower().rstrip(".").strip("[]")
+    if clean == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
 
 
 # Type alias used in __init__ annotation without importing Coroutine boilerplate.

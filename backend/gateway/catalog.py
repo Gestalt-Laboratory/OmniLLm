@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.gateway.privacy import is_private_url
 from micro_harness.providers import get_provider_catalog
 
 DATA_FILE = Path(__file__).resolve().parent / "omniroute" / "providers.json"
@@ -32,15 +33,17 @@ def _local_servers() -> list[dict[str, Any]]:
         # `omnillm` is the router itself (its `local` backend).
         if p.category != "local" or p.id == "omnillm":
             continue
+        base_url = p.default_base_url.rstrip("/")
         out.append(
             {
                 "provider": p.id,
                 "name": p.name,
                 "api_format": p.api_format,
-                "base_url": p.default_base_url.rstrip("/"),
+                "base_url": base_url,
                 "auth": "bearer",
                 "requires_api_key": p.requires_api_key,
-                "privacy": "privado",
+                # Private only if its default URL is on this machine or the LAN.
+                "privacy": "privado" if is_private_url(base_url) else "publico",
                 "category": "local",
                 "extra_headers": dict(p.extra_headers),
                 "default_context_length": None,
@@ -62,6 +65,7 @@ def _context_window(entry: dict[str, Any]) -> Optional[int]:
 
 
 def provider_catalog() -> list[dict[str, Any]]:
-    remote = [{**p, "context_window": _context_window(p)} for p in _omniroute()]
+    # Remote providers are third-party APIs: never private, whatever the registry file says.
+    remote = [{**p, "privacy": "publico", "context_window": _context_window(p)} for p in _omniroute()]
     seen = {p["provider"] for p in remote}
     return [p for p in _local_servers() if p["provider"] not in seen] + remote

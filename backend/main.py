@@ -71,6 +71,7 @@ from urllib.parse import urlparse  # noqa: E402
 from backend.ck_router import create_ck_router  # noqa: E402
 from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
 from backend.services.ck_manager import ContextKernelManager  # noqa: E402
+from backend.gateway.ck_projects import HubProjectFlags  # noqa: E402
 from micro_harness.local_only import is_loopback_host  # noqa: E402
 
 def resolve_frontend_dist() -> Path:
@@ -138,12 +139,15 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         )
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
+    # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
+    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url())
     gateway_server = GatewayServer(
         create_gateway_app(
             gateway_store,
             gateway_active_engine,
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
+            confidential_project=ck_project_flags.is_confidential,
         )
     )
 

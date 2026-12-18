@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -31,7 +31,9 @@ def _validate_hub_subpath(subpath: str) -> str:
         raise HTTPException(400, "Ruta de ck-hub no permitida.")
     if parts[0] not in _ALLOWED_HUB_SEGMENTS:
         raise HTTPException(400, f"Prefijo de API de ck-hub no permitido: '{parts[0]}'.")
-    return "/".join(parts)
+    # Checks above run on the decoded segments; each one is re-encoded so a decoded "?", "#", "%" or
+    # "/" (from %3F, %23, %25, %2F) stays inside its segment instead of changing the upstream URL.
+    return "/".join(quote(p, safe="") for p in parts)
 
 
 def create_ck_router(

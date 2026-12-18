@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Any, AsyncIterator, Callable, Deque, Iterable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Iterable, Optional
 
 import httpx
 from fastapi import FastAPI, Request
@@ -20,7 +20,15 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.gateway.ck_client import ContextKernelClient
 from backend.gateway.context_stage import ContextStage, StageRefusal
-from backend.gateway.models import LOCAL_BACKEND_ID, ActiveEngine, ApiFormat, GatewayClient, RouteError, RouteTarget
+from backend.gateway.models import (
+    LOCAL_BACKEND_ID,
+    ActiveEngine,
+    ApiFormat,
+    GatewayClient,
+    RouteError,
+    RouteTarget,
+    same_engine_endpoint,
+)
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
 from backend.gateway.omniroute.claude_to_openai import ToolHistoryError, claude_to_openai_request
@@ -184,11 +192,13 @@ def create_gateway_app(
     on_local_progress: Optional[ProgressFn] = None,
     on_local_complete: Optional[CompleteFn] = None,
     context_stage: Optional[ContextStage] = None,
+    confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
 ) -> FastAPI:
     """Build the gateway app.
 
     ``transport`` lets tests replace the upstream network; ``on_local_*`` feed
-    OmniLLm's telemetry with the requests served by the local engine.
+    OmniLLm's telemetry with the requests served by the local engine;
+    ``confidential_project`` asks ck-hub whether a project is NDA (see ``ContextStage``).
     """
     app = FastAPI(title="OmniLLm Router", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(GatewayGuardMiddleware, allowed_hosts=lambda: [store.get_config().host])
@@ -203,13 +213,16 @@ def create_gateway_app(
         url = settings.confidential_url if engine == "confidencial" else settings.normal_url
         if not url:
             return None
+        if engine == "confidencial" and same_engine_endpoint(url, settings.normal_url):
+            # Stored before the check in the management API: the normal engine is no NDA engine.
+            return None
         ident = (url, store.context_token(engine))
         cached = ck_clients.get(engine)
         if cached is None or cached[0] != ident:
             ck_clients[engine] = (ident, ContextKernelClient(url, ident[1], transport=transport))
         return ck_clients[engine][1]
 
-    stage = context_stage or ContextStage(ck_client)
+    stage = context_stage or ContextStage(ck_client, confidential_project=confidential_project)
     app.state.context_stage = stage
     app.state.ck_client = ck_client
 

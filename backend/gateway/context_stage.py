@@ -15,8 +15,12 @@ Contract: Context Kernel's ``spec/ecosistema.md`` §2–§3 (v0.1).
   its warning. Requirements are summarised; invalid specs are said, not hidden.
 * **NDA**: an NDA project is served by the confidential engine, only to an
   ``nda`` client and a ``privado`` backend, checked before asking anything. Any
-  ``[confidencial]`` answer is a refusal, never "no context, carry on". Other
-  engine failures let the request through without context, marked in the log.
+  ``[confidencial]`` answer is a refusal, never "no context, carry on", and so is
+  any failure of the confidential engine. A normal-engine project headed for a
+  backend that is not private is first checked against ck-hub's registry
+  (``confidential_project``): confidential, or the hub can't be read, is a
+  refusal. Other normal-engine failures let the request through without
+  context, marked in the log.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ import hashlib
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from backend.gateway.ck_client import ContextEngineError, ContextKernelClient
 from backend.gateway.models import ApiFormat, GatewayClient, RouteTarget
@@ -41,6 +45,16 @@ MAX_REQUIREMENT_LINES = 60
 NDA_CLIENT_REFUSAL = (
     "[confidencial] El proyecto «{project}» es confidencial (NDA): su contexto solo se envía a clientes "
     "marcados NDA y a backends privados. Esta petición no cumple esas condiciones."
+)
+
+
+HUB_UNREADABLE_REFUSAL = (
+    "[confidencial] No se pudo comprobar en ck-hub si el proyecto «{project}» es confidencial (NDA), y el backend "
+    "pedido no es privado: no se envía su contexto. {detail}"
+)
+CONFIDENTIAL_ENGINE_FAILED = (
+    "[confidencial] El motor de contexto confidencial no respondió para el proyecto «{project}»: la petición se "
+    "detiene en lugar de seguir sin contexto. {detail}"
 )
 
 
@@ -183,10 +197,21 @@ def format_specs(project: str, reqs: Optional[dict[str, Any]], stds: Optional[di
 
 
 class ContextStage:
-    def __init__(self, clients: Callable[[str], Optional[ContextKernelClient]], clock: Callable[[], float] = time.monotonic) -> None:
-        """``clients(engine)`` gives the MCP client of the ``normal`` or ``confidencial`` engine, or None."""
+    def __init__(
+        self,
+        clients: Callable[[str], Optional[ContextKernelClient]],
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ) -> None:
+        """``clients(engine)`` gives the MCP client of the ``normal`` or ``confidencial`` engine, or None.
+
+        ``confidential_project(project)`` says whether ck-hub marks the project NDA, raising
+        ``ck_projects.HubUnavailable`` when it can't tell (``HubProjectFlags.is_confidential``).
+        """
         self._clients = clients
         self._clock = clock
+        self._confidential_project = confidential_project
         self._blocks: "OrderedDict[str, tuple[float, str, int]]" = OrderedDict()
         self._specs: dict[tuple[str, str], tuple[float, str]] = {}
 
@@ -228,6 +253,14 @@ class ContextStage:
         if engine == "confidencial" and (not client.nda or target.privacy != "privado"):
             # Checked before asking the engine anything.
             raise StageRefusal(NDA_CLIENT_REFUSAL.format(project=project))
+        if engine == "normal" and target.privacy != "privado" and self._confidential_project is not None:
+            # The client's engine is configuration, not a guarantee: ask the hub (fail closed).
+            try:
+                nda = await self._confidential_project(project)
+            except Exception as exc:  # HubUnavailable or anything unexpected: fail closed
+                raise StageRefusal(HUB_UNREADABLE_REFUSAL.format(project=project, detail=exc).strip()) from exc
+            if nda:
+                raise StageRefusal(NDA_CLIENT_REFUSAL.format(project=project))
         turn = find_user_turn(body, fmt)
         if turn is None:
             return StageResult(body, "sin-turno")
@@ -258,6 +291,9 @@ class ContextStage:
         except ContextEngineError as exc:
             if exc.confidential:
                 raise StageRefusal(str(exc)) from exc
+            if engine == "confidencial":
+                # Fail closed: an NDA project never goes on without its engine's answer.
+                raise StageRefusal(CONFIDENTIAL_ENGINE_FAILED.format(project=project, detail=exc).strip()) from exc
             return StageResult(body, "error", detail=str(exc))
         block = "\n\n".join(parts)
         self._cache_put(key, block, notes)
