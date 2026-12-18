@@ -121,7 +121,17 @@ def _resolve_launch_config(config: LaunchConfig, store: ConfigStore) -> LaunchCo
     return config
 
 
-def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = ()) -> FastAPI:
+def service_mode_from_env() -> bool:
+    """`OMNILLM_SERVICE=1`: OmniLLm as one service among others (the Plataforma). MicroHarness runs as its own
+    process there, so OmniLLm doesn't host the agent, its «Context Kernel» page or its updater, and doesn't update
+    itself at startup (the Plataforma pins the versions that were tested together)."""
+    return os.environ.get("OMNILLM_SERVICE", "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def create_app(
+    data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (), service: Optional[bool] = None
+) -> FastAPI:
+    service = service_mode_from_env() if service is None else service
     store = ConfigStore(data_dir=data_dir)
     proc_mgr = ProcessManager(runtime_dir=store.runtime_dir)
 
@@ -197,20 +207,24 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         local_llm_url_provider=local_llm_url_provider,
     )
 
-    agent_harness = AgentHarness(
-        agent_dir=store.data_dir / "agent",
-        default_workspace=ROOT_DIR,
-        on_progress=telemetry.record_generation_progress,
-        on_complete=telemetry.record_generation_complete,
-    )
+    agent_harness: Optional[AgentHarness] = None
+    ck_api_router = None
+    ck_hub_service = None
+    if not service:
+        agent_harness = AgentHarness(
+            agent_dir=store.data_dir / "agent",
+            default_workspace=ROOT_DIR,
+            on_progress=telemetry.record_generation_progress,
+            on_complete=telemetry.record_generation_complete,
+        )
 
-    # The embedded MicroHarness's «Context Kernel» page (`/api/ck`) talks to the hub OmniLLm already owns: the
-    # platform's (OMNILLM_CK_HUB_URL) or ck_manager's. It must never start a second one, so its HubService gets that
-    # URL and no autostart (it reads CK_HUB_URL/CK_HUB_AUTOSTART from this process; values given by whoever launched
-    # OmniLLm win). A hub port changed later in OmniLLm's settings applies after a restart.
-    os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
-    os.environ.setdefault("CK_HUB_AUTOSTART", "0")
-    ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
+        # The embedded MicroHarness's «Context Kernel» page (`/api/ck`) talks to the hub OmniLLm already owns: the
+        # platform's (OMNILLM_CK_HUB_URL) or ck_manager's. It must never start a second one, so its HubService gets
+        # that URL and no autostart (it reads CK_HUB_URL/CK_HUB_AUTOSTART from this process; values given by whoever
+        # launched OmniLLm win). A hub port changed later in OmniLLm's settings applies after a restart.
+        os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
+        os.environ.setdefault("CK_HUB_AUTOSTART", "0")
+        ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
 
     def _can_auto_install_update() -> bool:
         st = proc_mgr.get_state()
@@ -283,8 +297,9 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         loop = asyncio.get_running_loop()
         proc_mgr.bind_loop(loop)
         telemetry.start()
-        updater.startup_check_and_maybe_update()
-        mh_updater.startup_check_and_maybe_update()
+        if not service:
+            updater.startup_check_and_maybe_update()
+            mh_updater.startup_check_and_maybe_update()
         gw_cfg = gateway_store.get_config()
         if gw_cfg.enabled:
             await gateway_server.start(gw_cfg)
@@ -297,7 +312,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         try:
             yield
         finally:
-            ck_hub_service.stop()
+            if ck_hub_service is not None:
+                ck_hub_service.stop()
             await ck_manager.stop()
             await gateway_server.stop()
             await mh_updater.stop()
@@ -337,23 +353,28 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.gateway_server = gateway_server
     app.state.ck_manager = ck_manager
 
-    app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
+    app.state.service_mode = service
+    if agent_harness is not None:
+        app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
     app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
-    app.include_router(ck_api_router, prefix="/api/ck")
-    app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
+    if ck_api_router is not None:
+        app.include_router(ck_api_router, prefix="/api/ck")
+        app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────
     @app.get("/api/app/mode")
-    async def app_mode() -> dict[str, str]:
+    async def app_mode() -> dict[str, Any]:
         return {
             "mode": "omnillm",
             "name": APP_NAME,
             "version": APP_VERSION,
-            "micro_harness_version": MH_APP_VERSION,
-            "micro_harness_source": harness_info.source,
-            "micro_harness_warning": get_harness_startup_warning() or "",
+            # In service mode there is no embedded MicroHarness: it runs as its own service.
+            "service": service,
+            "micro_harness_version": "" if service else MH_APP_VERSION,
+            "micro_harness_source": "" if service else harness_info.source,
+            "micro_harness_warning": "" if service else (get_harness_startup_warning() or ""),
         }
 
     @app.get("/api/system/info")
@@ -989,13 +1010,17 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         finally:
             proc_mgr.unsubscribe_logs(q)
 
-    # ── Embedded MicroHarness UI ──────────────────────────────────────────
-    @app.get("/micro-harness")
+    # ── Embedded MicroHarness UI (not in service mode) ────────────────────
+    @app.get("/micro-harness", include_in_schema=not service)
     async def redirect_micro_harness():
+        if service:
+            raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url="/micro-harness/", status_code=307)
 
-    @app.get("/micro-harness/{full_path:path}")
+    @app.get("/micro-harness/{full_path:path}", include_in_schema=not service)
     async def serve_micro_harness_ui(full_path: str):
+        if service:
+            raise HTTPException(status_code=404, detail="Not found")
         ui_root = resolve_harness_runtime(store.data_dir).ui_dir.resolve()
         if not ui_root.exists():
             raise HTTPException(status_code=503, detail="UI de MicroHarness no compilada")

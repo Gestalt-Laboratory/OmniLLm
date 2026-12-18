@@ -519,6 +519,8 @@ export interface AppModeInfo {
   name: string
   version: string
   micro_harness_version?: string
+  /** OmniLLm as a service of the Plataforma: no embedded MicroHarness. */
+  service?: boolean
   micro_harness_source?: string
 }
 

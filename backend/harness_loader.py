@@ -243,6 +243,10 @@ def _bundle_root() -> Path:
 
 
 def _default_data_dir() -> Path:
+    # Where the Plataforma (or anyone embedding OmniLLm) keeps its data; it wins over every default.
+    override = os.environ.get("OMNILLM_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
     if _is_frozen():
         if sys.platform == "win32":
             local_app = Path(os.environ.get("LOCALAPPDATA", Path.home()))

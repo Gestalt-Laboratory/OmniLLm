@@ -16,6 +16,7 @@ def test_find_free_port_skips_occupied():
 
 
 def test_config_store_dev_vs_frozen_paths(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("OMNILLM_DATA_DIR", raising=False)
     # Dev mode
     monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.delattr(sys, "_MEIPASS", raising=False)
@@ -30,3 +31,17 @@ def test_config_store_dev_vs_frozen_paths(monkeypatch, tmp_path: Path):
     assert config_store.is_frozen() is True
     assert config_store.bundle_root() == tmp_path / "meipass"
     assert config_store.default_data_dir() == tmp_path / "LocalAppData" / "OmniLLm" / "data"
+
+
+def test_data_dir_override_from_environment(monkeypatch, tmp_path: Path):
+    """The Plataforma keeps OmniLLm's data in its own folder (`OMNILLM_DATA_DIR`), also over the frozen default."""
+    from backend import harness_loader
+
+    monkeypatch.setenv("OMNILLM_DATA_DIR", str(tmp_path / "plataforma" / "omnillm"))
+    assert config_store.default_data_dir() == tmp_path / "plataforma" / "omnillm"
+    assert harness_loader._default_data_dir() == tmp_path / "plataforma" / "omnillm"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert config_store.default_data_dir() == tmp_path / "plataforma" / "omnillm"
+    monkeypatch.setenv("OMNILLM_DATA_DIR", "  ")
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert config_store.default_data_dir() == config_store.ROOT_DIR / "data"

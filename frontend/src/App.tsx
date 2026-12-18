@@ -73,6 +73,8 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
+  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there.
+  const [serviceMode, setServiceMode] = useState(false)
   const [appVersion, setAppVersion] = useState('')
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
@@ -155,6 +157,7 @@ export function App() {
       .then((res) => {
         setAppMode(res.mode)
         setAppVersion(res.version || '')
+        setServiceMode(Boolean(res.service))
         setMhVersion(res.micro_harness_version || '')
         setMhSource(res.micro_harness_source || '')
       })
@@ -335,10 +338,12 @@ export function App() {
             <Database size={17} />
             Context Kernel
           </button>
-          <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-            <Bot size={17} />
-            MicroHarness
-          </button>
+          {serviceMode ? null : (
+            <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
+              <Bot size={17} />
+              MicroHarness
+            </button>
+          )}
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <SettingsIcon size={17} />
             Ajustes
@@ -522,7 +527,7 @@ export function App() {
             />
           )}
 
-          {tab === 'chat' && (
+          {tab === 'chat' && !serviceMode && (
             <iframe
               ref={mhFrameRef}
               src="/micro-harness/?embedded=1"
