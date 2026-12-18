@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Optional
 
 from backend.gateway.ck_env import ContextManagedExternally, ExternalContext, load_external_context
-from backend.gateway.models import CkEngine, ContextSettings, GatewayBackend, GatewayClient, GatewayConfig, GatewayState
+from backend.gateway.models import (
+    LOCAL_BACKEND_ID,
+    CkEngine,
+    ContextSettings,
+    GatewayBackend,
+    GatewayClient,
+    GatewayConfig,
+    GatewayState,
+)
+from backend.gateway.usage import Tariff, UsageSettings
 from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
 
 KEY_PREFIX = "omk_"
@@ -76,6 +85,24 @@ class GatewayStore:
             self._state.config = config.model_copy()
             self._save()
             return self.get_config()
+
+    # ── usage ledger ─────────────────────────────────────────────────────
+    def get_usage_settings(self) -> UsageSettings:
+        with self._lock:
+            return self._state.usage.model_copy(deep=True)
+
+    def set_usage_settings(self, settings: UsageSettings) -> UsageSettings:
+        with self._lock:
+            self._state.usage = settings.model_copy(deep=True)
+            self._save()
+            return self.get_usage_settings()
+
+    def tariff_for(self, backend_id: str) -> Tariff:
+        """The tariff a request to ``backend_id`` is charged at: the local engine's, or the backend's own."""
+        if backend_id == LOCAL_BACKEND_ID:
+            return self.get_usage_settings().local
+        backend = self.get_backend(backend_id)
+        return backend.tariff.model_copy() if backend else Tariff()
 
     # ── Context Kernel engines ───────────────────────────────────────────
     _CK_TOKEN_KEYS = {"normal": "gateway_ck_normal", "confidencial": "gateway_ck_confidencial"}
@@ -138,6 +165,8 @@ class GatewayStore:
             incoming = backend.model_copy(deep=True)
             if is_masked_or_empty(incoming.api_key):
                 incoming.api_key = existing.api_key if existing else ""
+            if existing and "tariff" not in backend.model_fields_set:
+                incoming.tariff = existing.tariff.model_copy()  # an older UI that doesn't send it keeps the price
             if incoming.api_key:
                 self._secrets.set_secret(self._secret_key(incoming.id), incoming.api_key)
             else:
@@ -161,13 +190,16 @@ class GatewayStore:
         with self._lock:
             return [c.model_copy() for c in self._state.clients]
 
-    def create_client(self, client_id: str, name: str = "", nda: bool = False) -> tuple[GatewayClient, str]:
+    def create_client(
+        self, client_id: str, name: str = "", nda: bool = False, person: str = ""
+    ) -> tuple[GatewayClient, str]:
         """Create a client and return it with its key, which is never retrievable again."""
         key = KEY_PREFIX + secrets.token_urlsafe(32)
         client = GatewayClient(
             id=client_id,
             name=name,
             nda=nda,
+            person=person.strip(),
             key_hash=hash_key(key),
             key_hint=f"{KEY_PREFIX}…{key[-4:]}",
             created_at=time.time(),
@@ -186,7 +218,9 @@ class GatewayStore:
             nda = existing.nda if existing else nda_default
             if existing:
                 self._state.clients = [c for c in self._state.clients if c.id != client_id]
-            client, key = self.create_client(client_id, name or (existing.name if existing else ""), nda)
+            client, key = self.create_client(
+                client_id, name or (existing.name if existing else ""), nda, existing.person if existing else ""
+            )
             if existing and (existing.ck_project or existing.ck_engine != "normal" or not existing.ck_specs):
                 # Keep its Context Kernel project across key rotations.
                 client = self.update_client(
@@ -203,6 +237,7 @@ class GatewayStore:
         ck_project: Optional[str] = None,
         ck_engine: Optional[CkEngine] = None,
         ck_specs: Optional[bool] = None,
+        person: Optional[str] = None,
     ) -> Optional[GatewayClient]:
         """Update a client. An NDA project (confidential engine) needs an ``nda`` client: ValueError."""
         with self._lock:
@@ -219,6 +254,8 @@ class GatewayStore:
                         updated.ck_engine = ck_engine
                     if ck_specs is not None:
                         updated.ck_specs = ck_specs
+                    if person is not None:
+                        updated.person = person.strip()
                     if updated.ck_engine == "confidencial" and not updated.nda:
                         raise ValueError("Un proyecto confidencial (NDA) solo puede asociarse a un cliente marcado NDA.")
                     c.__dict__.update(updated.__dict__)

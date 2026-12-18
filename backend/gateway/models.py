@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
+from backend.gateway.usage import Tariff, UsageSettings
+
 Privacy = Literal["privado", "publico"]
 #: Wire protocol of a backend (and of a client request).
 ApiFormat = Literal["openai", "anthropic"]
@@ -67,6 +69,8 @@ class GatewayBackend(BaseModel):
     #: Thinking-mode APIs (DeepSeek, Kimi…) answer 400 when a previous assistant turn
     #: lacks `reasoning_content`; the router then adds a placeholder (catalog flag).
     reasoning_content_echo: bool = False
+    #: Its price, for the usage ledger (``backend.gateway.usage``); all zero = free.
+    tariff: Tariff = Field(default_factory=Tariff)
     enabled: bool = True
 
     @field_validator("id")
@@ -119,6 +123,8 @@ class GatewayClient(BaseModel):
     key_hash: str = ""
     key_hint: str = ""
     created_at: float = 0.0
+    #: Who this key belongs to (a person or a team), for the usage ledger; "" = the client itself.
+    person: str = Field(default="", max_length=80)
     ck_project: str = ""
     ck_engine: CkEngine = "normal"
     ck_specs: bool = True
@@ -226,6 +232,7 @@ class GatewayState(BaseModel):
     context: ContextSettings = Field(default_factory=ContextSettings)
     backends: list[GatewayBackend] = Field(default_factory=list)
     clients: list[GatewayClient] = Field(default_factory=list)
+    usage: UsageSettings = Field(default_factory=UsageSettings)
 
 
 class ActiveEngine(BaseModel):

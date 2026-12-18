@@ -37,6 +37,9 @@ import {
   GatewayContextTest,
   GatewayRecentEntry,
   GatewayStatus,
+  GatewayUsageGroup,
+  GatewayUsageSettings,
+  GatewayUsageSummary,
   FSBrowseResponse,
   HFQuantOption,
   HFSearchResult,
@@ -53,6 +56,23 @@ import {
   WorkspaceTrustInfo,
 } from './types'
 import { withBase } from './base'
+
+/** Filters of the usage ledger (dates as YYYY-MM-DD, both included). */
+export interface UsageFilters {
+  since?: string
+  until?: string
+  person?: string
+  project?: string
+  client?: string
+  model?: string
+  backend?: string
+}
+
+function usageQuery(params: UsageFilters & { group_by?: string }): string {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, v)
+  return q.toString()
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(withBase(url), {
@@ -233,7 +253,7 @@ export const api = {
   deleteGatewayBackend: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
-  createGatewayClient: (body: { id: string; name: string; nda: boolean }) =>
+  createGatewayClient: (body: { id: string; name: string; nda: boolean; person?: string }) =>
     request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),
   getGatewayContext: () => request<GatewayContextSettings>('/api/gateway/context'),
   saveGatewayContext: (body: {
@@ -246,12 +266,25 @@ export const api = {
     request<GatewayContextTest>('/api/gateway/context/test', { method: 'POST', body: JSON.stringify({ engine, project }) }),
   updateGatewayClient: (
     id: string,
-    body: { name?: string; nda?: boolean; ck_project?: string; ck_engine?: GatewayCkEngine; ck_specs?: boolean },
+    body: {
+      name?: string
+      nda?: boolean
+      ck_project?: string
+      ck_engine?: GatewayCkEngine
+      ck_specs?: boolean
+      person?: string
+    },
   ) =>
     request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteGatewayClient: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayRecent: () => request<GatewayRecentEntry[]>('/api/gateway/recent'),
+  getGatewayUsage: (groupBy: GatewayUsageGroup[], filters: UsageFilters = {}) =>
+    request<GatewayUsageSummary>(`/api/gateway/usage?${usageQuery({ ...filters, group_by: groupBy.join(',') })}`),
+  gatewayUsageCsvUrl: (filters: UsageFilters = {}) => withBase(`/api/gateway/usage.csv?${usageQuery(filters)}`),
+  getGatewayUsageSettings: () => request<GatewayUsageSettings>('/api/gateway/usage/settings'),
+  setGatewayUsageSettings: (s: GatewayUsageSettings) =>
+    request<GatewayUsageSettings>('/api/gateway/usage/settings', { method: 'PUT', body: JSON.stringify(s) }),
   configureClient: (client: ExternalClientId) =>
     request<ClientConfigResult>(`/api/clients/configure/${client}`, { method: 'POST' }),
 

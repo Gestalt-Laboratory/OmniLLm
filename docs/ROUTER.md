@@ -130,13 +130,36 @@ En la tarjeta «Contexto del proyecto» de la página Router:
 comprueba antes de consultar nada. Cualquier respuesta `[confidencial]` del motor es un rechazo, nunca «seguimos
 sin contexto».
 
+## Consumo: tokens y coste por persona y proyecto
+
+Cada petición que atiende el router deja una fila en `gateway_usage.db` (SQLite, en la carpeta de datos de OmniLLm):
+la clave, la **persona** a la que pertenece, el **proyecto**, el modelo, el backend, su privacidad, el estado, la
+duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca el texto.
+
+- **Persona**: un campo de cada clave (`person`, en Clientes); una persona puede tener varias claves.
+- **Proyecto**: el `ck_project` de la clave o, si no tiene, el que el agente indique en la cabecera
+  `X-OmniLLm-Project` (un id simple: letras, dígitos y `._:/-`, hasta 80 caracteres).
+- **Tokens**: los que informa el backend, en su formato (OpenAI: `usage`, también en el último trozo de un stream con
+  `stream_options.include_usage`; Anthropic: `message_start` y `message_delta`). Un stream sin uso cuenta sus trozos
+  como tokens de salida y estima la entrada (~4 caracteres por token); esas filas van marcadas `estimated`.
+- **Coste**: con la tarifa del backend en ese momento (`tariff`: por millón de tokens de entrada, de caché y de
+  salida, y por hora de uso). Un backend externo lleva su precio de lista; el motor local, una tarifa interna
+  (`PUT /api/gateway/usage/settings`: la hora de su GPU o un precio por token) para comparar su uso con el de pago.
+  Cambiar una tarifa no recalcula las filas pasadas. Una petición rechazada o fallida no cuesta nada.
+- `GET /api/gateway/usage?group_by=person,project&since=AAAA-MM-DD&until=AAAA-MM-DD` agrupa por persona, proyecto,
+  clave, modelo, backend, día o mes (filtros `person`, `project`, `client`, `model`, `backend`), y
+  `GET /api/gateway/usage.csv` exporta una fila por petición. Las dos viven en la API de gestión, que sólo atiende a
+  este equipo. La página Router lo muestra en «Consumo».
+- Un fallo al escribir el registro nunca hace fallar la petición: queda en el log.
+
 ## Lo que guarda y lo que no
 
 - `gateway.json` (en la carpeta de datos de OmniLLm) guarda la configuración, los backends y los clientes, sin
   ninguna clave.
 - Las claves de los backends y los tokens de Context Kernel van al almacén de secretos del sistema.
-- La actividad reciente solo guarda metadatos: cliente, modelo, backend, privacidad, contexto, estado y duración.
-  **Nunca** guarda el contenido de los prompts ni de las respuestas.
+- La actividad reciente (en memoria, las últimas 200) y el registro de consumo (`gateway_usage.db`) solo guardan
+  metadatos: cliente, persona, proyecto, modelo, backend, privacidad, contexto, estado, duración, tokens y coste.
+  **Nunca** guardan el contenido de los prompts ni de las respuestas.
 
 ## Limitaciones actuales
 

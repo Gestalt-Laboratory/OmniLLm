@@ -40,6 +40,7 @@ from backend.gateway.omniroute.openai_to_claude_response import (
     openai_to_claude_response,
 )
 from backend.gateway.translate import ANTHROPIC_VERSION, StreamTranslator, anthropic_messages_url, estimate_input_tokens
+from backend.gateway.usage import PROJECT_HEADER, TokenCounter, UsageLedger, clean_project
 from micro_harness.local_only import host_name, is_loopback_host
 
 logger = logging.getLogger("omnillm.gateway")
@@ -193,12 +194,14 @@ def create_gateway_app(
     on_local_complete: Optional[CompleteFn] = None,
     context_stage: Optional[ContextStage] = None,
     confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
+    usage: Optional[UsageLedger] = None,
 ) -> FastAPI:
     """Build the gateway app.
 
     ``transport`` lets tests replace the upstream network; ``on_local_*`` feed
     OmniLLm's telemetry with the requests served by the local engine;
-    ``confidential_project`` asks ck-hub whether a project is NDA (see ``ContextStage``).
+    ``confidential_project`` asks ck-hub whether a project is NDA (see ``ContextStage``);
+    ``usage`` keeps one row per request (tokens and cost, never the text: ``backend.gateway.usage``).
     """
     app = FastAPI(title="OmniLLm Router", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
@@ -207,6 +210,7 @@ def create_gateway_app(
     )
     recent: Deque[dict[str, Any]] = deque(maxlen=200)
     app.state.recent = recent
+    app.state.usage = usage
 
     # One MCP client (and session) per configured engine, rebuilt when its URL or token changes.
     ck_clients: dict[str, tuple[tuple[str, str], ContextKernelClient]] = {}
@@ -247,22 +251,44 @@ def create_gateway_app(
         t0: float,
         inbound: ApiFormat = "openai",
         context: str = "",
+        counter: Optional[TokenCounter] = None,
+        project: str = "",
+        estimate_body: Optional[dict[str, Any]] = None,
     ) -> None:
         # Metadata only: prompts and answers are never logged.
+        prompt, cached, output, estimated = counter.totals() if counter else (0, 0, 0, False)
+        if estimated and not prompt and estimate_body is not None:
+            prompt = estimate_input_tokens(estimate_body)  # a stream without usage: ~4 characters per token
+        ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        settings = store.get_usage_settings()
+        cost = store.tariff_for(target.backend_id).cost(prompt, cached, output, ms) if target and status < 400 else 0.0
         entry = {
             "ts": time.time(),
             "client": client.id,
+            "person": client.person,
+            "project": project,
             "model": model,
             "backend": target.backend_id if target else "",
             "privacy": target.privacy if target else "",
             "confidential": confidential,
             "status": status,
-            "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "ms": ms,
             "api": inbound if not target or target.api_format == inbound else f"{inbound}→{target.api_format}",
             "context": context,
+            "prompt_tokens": prompt,
+            "output_tokens": output,
+            "cache_read_tokens": cached,
+            "estimated": estimated,
+            "cost": cost,
+            "currency": settings.currency,
         }
         recent.append(entry)
         logger.info("gateway %s", json.dumps(entry, ensure_ascii=False))
+        if usage is not None:
+            try:
+                usage.add({**entry, "client_id": client.id, "client_name": client.name})
+            except Exception:  # noqa: BLE001 - the ledger never fails a request
+                logger.exception("gateway: no se pudo registrar el uso")
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -317,10 +343,12 @@ def create_gateway_app(
         if isinstance(client, JSONResponse):
             return client
         confidential = is_confidential(client.nda, request.headers.get(CONFIDENTIAL_HEADER))
+        # The key's project wins; otherwise the one the client names (its agent's workspace, say).
+        project = client.ck_project or clean_project(request.headers.get(PROJECT_HEADER, ""))
 
         parsed = await read_json(request)
         if isinstance(parsed, tuple):
-            record(client, None, "", confidential, parsed[0], t0, inbound)
+            record(client, None, "", confidential, parsed[0], t0, inbound, project=project)
             return fail(inbound, *parsed)
         body = parsed
 
@@ -328,7 +356,7 @@ def create_gateway_app(
         try:
             target = resolve_route(model, confidential=confidential, backends=store.list_backends(), engine=active_engine())
         except RouteError as exc:
-            record(client, None, model, confidential, exc.status, t0, inbound)
+            record(client, None, model, confidential, exc.status, t0, inbound, project=project)
             return fail(inbound, exc.status, exc.code, exc.message)
 
         # Context Kernel: the project's context and specs on the user's turn (contract v0.1).
@@ -337,7 +365,7 @@ def create_gateway_app(
             try:
                 staged = await stage.apply(body, inbound, client, target)
             except StageRefusal as exc:
-                record(client, target, model, confidential, 403, t0, inbound, context="rechazado")
+                record(client, target, model, confidential, 403, t0, inbound, context="rechazado", project=project)
                 return fail(inbound, 403, "confidential_violation", str(exc))
             body = staged.body
             ctx_note = staged.status + (f" · {staged.notes} notas" if staged.status in ("ok", "cache") else "")
@@ -353,7 +381,7 @@ def create_gateway_app(
         tool_name_map: Optional[dict[str, str]] = None
         if outbound == "anthropic":
             if inbound == "openai" and path != "chat/completions":
-                record(client, target, model, confidential, 400, t0, inbound, ctx_note)
+                record(client, target, model, confidential, 400, t0, inbound, ctx_note, project=project)
                 return fail(inbound, 400, "unsupported_endpoint", f"El backend '{target.backend_name}' (Anthropic) no ofrece /v1/{path}.")
             url = anthropic_messages_url(target.base_url)
             if target.api_key:
@@ -389,7 +417,7 @@ def create_gateway_app(
                         options={"drop_server_web_search": True, "reasoning_content_echo": target.reasoning_content_echo},
                     )
                 except ToolHistoryError as exc:
-                    record(client, target, model, confidential, 400, t0, inbound, ctx_note)
+                    record(client, target, model, confidential, 400, t0, inbound, ctx_note, project=project)
                     return fail(inbound, 400, "invalid_request", str(exc))
                 if stream:
                     upstream_body["stream_options"] = {"include_usage": True}
@@ -402,7 +430,7 @@ def create_gateway_app(
             upstream = await http.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
             await http.aclose()
-            record(client, target, model, confidential, 502, t0, inbound, ctx_note)
+            record(client, target, model, confidential, 502, t0, inbound, ctx_note, project=project)
             return fail(inbound, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(exc).__name__}.")
 
         resp_headers = {"X-OmniLLm-Backend": target.backend_id, "X-OmniLLm-Privacy": target.privacy}
@@ -420,6 +448,8 @@ def create_gateway_app(
             "provider": target.backend_id,
         }
 
+        # Tokens as the backend reports them, in its own format, for the usage ledger (every backend).
+        counter = TokenCounter(outbound) if ok else None
         meter: Optional[UsageMeter] = None
         if target.backend_id == LOCAL_BACKEND_ID and path != "embeddings" and ok:
             meter = UsageMeter(on_local_progress, on_local_complete)
@@ -450,6 +480,8 @@ def create_gateway_app(
                 async for chunk in upstream.aiter_bytes():  # decoded: content-encoding is not forwarded
                     if meter is not None:
                         meter.feed(chunk)
+                    if counter is not None:
+                        counter.feed(chunk)
                     if translator is not None:
                         out = translator.feed(chunk)
                         if out:
@@ -463,7 +495,8 @@ def create_gateway_app(
                 if meter is not None:
                     meter.finish()
                 # Recorded at the end, so `ms` is the whole answer and not just the headers.
-                record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note)
+                record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note,
+                       counter=counter, project=project, estimate_body=upstream_body)
 
             media_type = "text/event-stream" if translated else upstream.headers.get("content-type", "text/event-stream")
             return StreamingResponse(
@@ -479,7 +512,10 @@ def create_gateway_app(
         finally:
             await upstream.aclose()
             await http.aclose()
-        record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note)
+        if counter is not None:
+            counter.json_answer(content)
+        record(client, target, model, confidential, upstream.status_code, t0, inbound, ctx_note,
+               counter=counter, project=project, estimate_body=upstream_body)
         if meter is not None:
             meter.json_answer(content)
             meter.finish()

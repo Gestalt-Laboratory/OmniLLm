@@ -346,6 +346,50 @@ export interface GatewayStatus {
   clients: number
 }
 
+/** Price of a backend in the router's currency (per million tokens, and per hour of use). All zero = free. */
+export interface GatewayTariff {
+  input_mtok: number
+  /** null = same as input_mtok */
+  cached_mtok: number | null
+  output_mtok: number
+  hour: number
+}
+
+export interface GatewayUsageSettings {
+  currency: string
+  /** Internal rate of the engine OmniLLm runs (its GPU hour, or per token). */
+  local: GatewayTariff
+}
+
+export type GatewayUsageGroup = 'person' | 'project' | 'client' | 'model' | 'backend' | 'day' | 'month'
+
+export interface GatewayUsageRow {
+  person?: string
+  project?: string
+  client?: string
+  model?: string
+  backend?: string
+  day?: string
+  month?: string
+  requests: number
+  errors: number
+  prompt_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  /** Requests whose tokens the backend didn't report (estimated). */
+  estimated: number
+  cost: number
+  seconds: number
+  currencies: string[]
+}
+
+export interface GatewayUsageSummary {
+  currency: string
+  group_by: GatewayUsageGroup[]
+  rows: GatewayUsageRow[]
+  totals: Omit<GatewayUsageRow, GatewayUsageGroup | 'currencies'>
+}
+
 export interface GatewayBackend {
   id: string
   name: string
@@ -360,6 +404,8 @@ export interface GatewayBackend {
   context_window: number | null
   /** Thinking-mode APIs that need `reasoning_content` echoed back (DeepSeek, Kimi…). */
   reasoning_content_echo: boolean
+  /** Its price, for the usage ledger (missing on older servers). */
+  tariff?: GatewayTariff
   enabled: boolean
 }
 
@@ -399,6 +445,8 @@ export interface GatewayClient {
   nda: boolean
   key_hint: string
   created_at: number
+  /** Who this key belongs to, for the usage ledger. */
+  person?: string
   /** Context Kernel project whose context and specs the router adds to each user turn. */
   ck_project: string
   ck_engine: GatewayCkEngine
@@ -444,6 +492,15 @@ export interface GatewayRecentEntry {
   api?: string
   /** Context Kernel stage: ok/cache with notes, error, rechazado… */
   context?: string
+  person?: string
+  project?: string
+  prompt_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  /** The backend reported no usage: tokens are an estimate. */
+  estimated?: boolean
+  cost?: number
+  currency?: string
 }
 
 export interface StrataPreset {

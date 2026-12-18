@@ -76,6 +76,7 @@ from backend.ck_router import create_ck_router  # noqa: E402
 from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
 from backend.services.ck_manager import ContextKernelManager  # noqa: E402
 from backend.gateway.ck_projects import HubProjectFlags  # noqa: E402
+from backend.gateway.usage import open_ledger  # noqa: E402
 from micro_harness.local_only import is_loopback_host  # noqa: E402
 
 def resolve_frontend_dist() -> Path:
@@ -189,6 +190,7 @@ def create_app(
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
             confidential_project=ck_project_flags.is_confidential,
+            usage=open_ledger(store.data_dir),
         )
     )
 

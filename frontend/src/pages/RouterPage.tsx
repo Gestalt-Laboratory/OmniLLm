@@ -14,6 +14,7 @@ import {
   GatewayRecentEntry,
   GatewayStatus,
 } from '../types'
+import { EMPTY_TARIFF, TariffFields, UsageCard, formatCost } from './RouterUsage'
 
 const EMPTY_BACKEND: GatewayBackend = {
   id: '',
@@ -27,6 +28,7 @@ const EMPTY_BACKEND: GatewayBackend = {
   provider: '',
   context_window: null,
   reasoning_content_echo: false,
+  tariff: EMPTY_TARIFF,
   enabled: true,
 }
 
@@ -255,6 +257,37 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
   )
 }
 
+function PersonCell({
+  client,
+  busy,
+  onSave,
+}: {
+  client: GatewayClient
+  busy: boolean
+  onSave: (person: string) => void
+}) {
+  const [person, setPerson] = useState(client.person || '')
+  useEffect(() => setPerson(client.person || ''), [client.person])
+  const dirty = person.trim() !== (client.person || '')
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+      <input
+        className="input"
+        style={{ minWidth: 120 }}
+        placeholder="(la clave)"
+        maxLength={80}
+        value={person}
+        onChange={(e) => setPerson(e.target.value)}
+      />
+      {dirty && (
+        <button className="btn btn-sm" type="button" disabled={busy} onClick={() => onSave(person.trim())}>
+          <Save size={12} />
+        </button>
+      )}
+    </div>
+  )
+}
+
 export const RouterPage: React.FC = () => {
   const [status, setStatus] = useState<GatewayStatus | null>(null)
   const [port, setPort] = useState(7870)
@@ -273,7 +306,8 @@ export const RouterPage: React.FC = () => {
   const [draftModels, setDraftModels] = useState('')
   const [editing, setEditing] = useState(false)
 
-  const [newClient, setNewClient] = useState({ id: '', name: '', nda: false })
+  const [newClient, setNewClient] = useState({ id: '', name: '', nda: false, person: '' })
+  const [currency, setCurrency] = useState('EUR')
   const [createdKey, setCreatedKey] = useState<GatewayClientCreated | null>(null)
 
   const refresh = useCallback(async () => {
@@ -299,6 +333,10 @@ export const RouterPage: React.FC = () => {
   useEffect(() => {
     refresh()
     api.getGatewayCatalog().then(setCatalog).catch(() => {})
+    api
+      .getGatewayUsageSettings()
+      .then((s) => setCurrency(s.currency))
+      .catch(() => {})
   }, [refresh])
 
   const applyTemplate = (provider: string) => {
@@ -377,7 +415,7 @@ export const RouterPage: React.FC = () => {
     })
 
   const editBackend = (b: GatewayBackend) => {
-    setDraft(b)
+    setDraft({ ...b, tariff: b.tariff ?? EMPTY_TARIFF })
     setDraftModels(b.models.join(', '))
     setEditing(true)
   }
@@ -386,7 +424,7 @@ export const RouterPage: React.FC = () => {
     run(async () => {
       const created = await api.createGatewayClient({ ...newClient, id: newClient.id.trim().toLowerCase() })
       setCreatedKey(created)
-      setNewClient({ id: '', name: '', nda: false })
+      setNewClient({ id: '', name: '', nda: false, person: '' })
     })
 
   const routerUrl = status?.url || `http://127.0.0.1:${port}/v1`
@@ -714,6 +752,16 @@ export const RouterPage: React.FC = () => {
             </select>
           </div>
         </div>
+        <div style={{ marginTop: 10 }}>
+          <div className="section-subtitle" style={{ marginBottom: 6 }}>
+            Tarifa, para el registro de consumo (su precio de lista; todo a 0 = gratis)
+          </div>
+          <TariffFields
+            tariff={draft.tariff ?? EMPTY_TARIFF}
+            currency={currency}
+            onChange={(tariff) => setDraft((d) => ({ ...d, tariff }))}
+          />
+        </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
           <label
             className="toggle-row"
@@ -808,6 +856,7 @@ export const RouterPage: React.FC = () => {
               <tr>
                 <th>Id</th>
                 <th>Nombre</th>
+                <th>Persona</th>
                 <th>Clave</th>
                 <th>NDA</th>
                 <th>Proyecto (contexto)</th>
@@ -817,7 +866,7 @@ export const RouterPage: React.FC = () => {
             <tbody>
               {clients.length === 0 && (
                 <tr>
-                  <td colSpan={6} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={7} style={{ color: 'var(--text-muted)' }}>
                     Ningún cliente todavía: sin clave, el router rechaza todas las peticiones.
                   </td>
                 </tr>
@@ -826,6 +875,9 @@ export const RouterPage: React.FC = () => {
                 <tr key={c.id}>
                   <td className="mono">{c.id}</td>
                   <td>{c.name || '—'}</td>
+                  <td>
+                    <PersonCell client={c} busy={busy} onSave={(person) => run(() => api.updateGatewayClient(c.id, { person }))} />
+                  </td>
                   <td className="mono" style={{ fontSize: 12 }}>{c.key_hint}</td>
                   <td>
                     <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
@@ -878,6 +930,15 @@ export const RouterPage: React.FC = () => {
               onChange={(e) => setNewClient((c) => ({ ...c, name: e.target.value }))}
             />
           </div>
+          <div className="field" style={{ minWidth: 160 }} title="A quién se atribuye su consumo">
+            <label>Persona</label>
+            <input
+              className="input"
+              maxLength={80}
+              value={newClient.person}
+              onChange={(e) => setNewClient((c) => ({ ...c, person: e.target.value }))}
+            />
+          </div>
           <label className="toggle-row" style={{ gap: 10 }}>
             <span>NDA (solo backends privados)</span>
             <input
@@ -898,7 +959,8 @@ export const RouterPage: React.FC = () => {
           <div>
             <h3 className="card-title">Actividad reciente</h3>
             <p className="section-subtitle">
-              Últimas 200 peticiones: solo metadatos. El contenido de los prompts y las respuestas nunca se guarda.
+              Últimas 200 peticiones: solo metadatos, tokens y coste. El contenido de los prompts y las respuestas nunca
+              se guarda.
             </p>
           </div>
         </div>
@@ -915,12 +977,14 @@ export const RouterPage: React.FC = () => {
                 <th>NDA</th>
                 <th>Estado</th>
                 <th style={{ textAlign: 'right' }}>ms</th>
+                <th style={{ textAlign: 'right' }}>Tokens (entrada / salida)</th>
+                <th style={{ textAlign: 'right' }}>Coste</th>
               </tr>
             </thead>
             <tbody>
               {recent.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={11} style={{ color: 'var(--text-muted)' }}>
                     Sin peticiones todavía.
                   </td>
                 </tr>
@@ -943,12 +1007,24 @@ export const RouterPage: React.FC = () => {
                     </span>
                   </td>
                   <td className="mono" style={{ textAlign: 'right', fontSize: 12 }}>{r.ms}</td>
+                  <td
+                    className="mono"
+                    style={{ textAlign: 'right', fontSize: 12 }}
+                    title={r.estimated ? 'El backend no informó del uso: estimado' : undefined}
+                  >
+                    {r.prompt_tokens || r.output_tokens ? `${r.prompt_tokens ?? 0} / ${r.output_tokens ?? 0}${r.estimated ? ' ~' : ''}` : '—'}
+                  </td>
+                  <td className="mono" style={{ textAlign: 'right', fontSize: 12 }}>
+                    {formatCost(r.cost, r.currency || currency)}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </div>
+
+      <UsageCard onError={setError} />
     </>
   )
 }

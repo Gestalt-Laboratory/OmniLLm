@@ -5,11 +5,13 @@ remote LAN clients cannot use: only this machine configures the router.
 """
 from __future__ import annotations
 
+import datetime as dt
 import ipaddress
 
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
@@ -25,6 +27,7 @@ from backend.gateway.models import (
 )
 from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
+from backend.gateway.usage import GROUP_COLUMNS, UsageLedger, UsageSettings
 from micro_harness.local_only import is_loopback_host
 from micro_harness.secrets import mask_secret
 from backend.gateway.catalog import provider_catalog
@@ -35,6 +38,7 @@ class ClientCreate(BaseModel):
     id: str
     name: str = ""
     nda: bool = False
+    person: str = ""
 
 
 class ClientUpdate(BaseModel):
@@ -43,6 +47,7 @@ class ClientUpdate(BaseModel):
     ck_project: Optional[str] = None
     ck_engine: Optional[CkEngine] = None
     ck_specs: Optional[bool] = None
+    person: Optional[str] = None
 
 
 class ContextUpdate(BaseModel):
@@ -207,7 +212,7 @@ def create_gateway_router(
     @router.post("/clients")
     async def create_client(body: ClientCreate) -> dict[str, Any]:
         try:
-            client, key = store.create_client(body.id, body.name, body.nda)
+            client, key = store.create_client(body.id, body.name, body.nda, body.person[:80])
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {**client.model_dump(exclude={"key_hash"}), "key": key, "note": "Guarda la clave: no se volverá a mostrar."}
@@ -216,7 +221,8 @@ def create_gateway_router(
     async def update_client(client_id: str, body: ClientUpdate) -> dict[str, Any]:
         try:
             client = store.update_client(
-                client_id, name=body.name, nda=body.nda, ck_project=body.ck_project, ck_engine=body.ck_engine, ck_specs=body.ck_specs
+                client_id, name=body.name, nda=body.nda, ck_project=body.ck_project, ck_engine=body.ck_engine,
+                ck_specs=body.ck_specs, person=body.person[:80] if body.person is not None else None,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -229,5 +235,81 @@ def create_gateway_router(
         if not store.delete_client(client_id):
             raise HTTPException(404, "Cliente no encontrado.")
         return {"deleted": True}
+
+    # ── usage ledger ─────────────────────────────────────────────────────
+    def ledger() -> UsageLedger:
+        led = getattr(server.app.state, "usage", None)
+        if led is None:
+            raise HTTPException(404, "El registro de uso no está activo.")
+        return led
+
+    def window(since: str, until: str) -> tuple[Optional[float], Optional[float]]:
+        """``since``/``until`` as dates (YYYY-MM-DD, both included, local time)."""
+        try:
+            start = dt.datetime.fromisoformat(since).timestamp() if since else None
+            end = (dt.datetime.fromisoformat(until) + dt.timedelta(days=1)).timestamp() if until else None
+        except ValueError as exc:
+            raise HTTPException(400, "Fechas en formato AAAA-MM-DD.") from exc
+        return start, end
+
+    def filters(person: Optional[str], project: Optional[str], client: Optional[str], model: Optional[str],
+                backend: Optional[str]) -> dict[str, str]:
+        given = {"person": person, "project": project, "client": client, "model": model, "backend": backend}
+        return {k: v for k, v in given.items() if v is not None}
+
+    @router.get("/usage/settings")
+    async def get_usage_settings() -> UsageSettings:
+        return store.get_usage_settings()
+
+    @router.put("/usage/settings")
+    async def put_usage_settings(settings: UsageSettings) -> UsageSettings:
+        return store.set_usage_settings(settings)
+
+    @router.get("/usage")
+    async def usage_summary(
+        group_by: str = "person",
+        since: str = "",
+        until: str = "",
+        person: Optional[str] = Query(None),
+        project: Optional[str] = Query(None),
+        client: Optional[str] = Query(None),
+        model: Optional[str] = Query(None),
+        backend: Optional[str] = Query(None),
+    ) -> dict[str, Any]:
+        keys = [k.strip() for k in group_by.split(",") if k.strip()]
+        unknown = [k for k in keys if k not in GROUP_COLUMNS]
+        if unknown or not keys:
+            raise HTTPException(400, f"group_by admite: {', '.join(GROUP_COLUMNS)}.")
+        start, end = window(since, until)
+        led = ledger()
+        flt = filters(person, project, client, model, backend)
+        rows = led.summary(keys, start, end, flt)
+        total = led.summary(["month"], start, end, flt)
+        totals = {
+            k: sum(r[k] or 0 for r in total)
+            for k in ("requests", "errors", "prompt_tokens", "output_tokens", "cache_read_tokens", "estimated", "cost", "seconds")
+        }
+        totals["cost"] = round(totals["cost"], 6)
+        return {
+            "currency": store.get_usage_settings().currency, "group_by": keys, "rows": rows, "totals": totals,
+            "location": str(led.path),
+        }
+
+    @router.get("/usage.csv")
+    async def usage_csv(
+        since: str = "",
+        until: str = "",
+        person: Optional[str] = Query(None),
+        project: Optional[str] = Query(None),
+        client: Optional[str] = Query(None),
+        model: Optional[str] = Query(None),
+        backend: Optional[str] = Query(None),
+    ) -> Response:
+        start, end = window(since, until)
+        body = ledger().csv(start, end, filters(person, project, client, model, backend))
+        return Response(
+            content=body, media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="omnillm-uso.csv"'},
+        )
 
     return router
