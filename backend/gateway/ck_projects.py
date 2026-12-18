@@ -27,11 +27,13 @@ class HubProjectFlags:
         self,
         hub_url: Callable[[], str],
         *,
+        hub_token: Callable[[], str] = lambda: "",
         transport: Optional[httpx.AsyncBaseTransport] = None,
         ttl_s: float = PROJECTS_TTL_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._hub_url = hub_url
+        self._hub_token = hub_token
         self._transport = transport
         self._ttl_s = ttl_s
         self._clock = clock
@@ -41,7 +43,11 @@ class HubProjectFlags:
     async def _fetch(self, base: str) -> dict[str, bool]:
         try:
             async with httpx.AsyncClient(timeout=_TIMEOUT, transport=self._transport, follow_redirects=False) as http:
-                resp = await http.get(f"{base.rstrip('/')}/api/projects", headers={"Accept": "application/json"})
+                headers = {"Accept": "application/json"}
+                token = (self._hub_token() or "").strip()
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                resp = await http.get(f"{base.rstrip('/')}/api/projects", headers=headers)
         except httpx.HTTPError as exc:
             raise HubUnavailable(f"No se pudo contactar con ck-hub ({type(exc).__name__}).") from exc
         if resp.status_code != 200:

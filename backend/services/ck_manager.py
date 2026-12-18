@@ -432,6 +432,11 @@ class ContextKernelManager:
         host = f"[{c.host}]" if ":" in c.host and not c.host.startswith("[") else c.host
         return f"http://{host}:{c.hub_port}"
 
+    def hub_token(self) -> str:
+        """The bearer token of the hub given through the environment (``OMNILLM_CK_HUB_TOKEN``); none for its own."""
+        ext = self._gateway_store.external_context
+        return ext.hub_token if ext is not None and ext.hub_url else ""
+
     def engine_mcp_url(self, kind: Literal["normal", "confidencial"], cfg: Optional[ContextKernelConfig] = None) -> str:
         c = cfg or self.get_config()
         host = f"[{c.host}]" if ":" in c.host and not c.host.startswith("[") else c.host

@@ -60,3 +60,34 @@ def test_standalone_keeps_the_embedded_microharness(make_client):
 def test_service_mode_from_environment(monkeypatch, value: str, expected: bool):
     monkeypatch.setenv("OMNILLM_SERVICE", value)
     assert backend_main.service_mode_from_env() is expected
+
+
+def test_internal_token_is_required_when_set(make_client, monkeypatch):
+    """`OMNILLM_INTERNAL_TOKEN` (the Plataforma's): every request needs `X-Internal-Token`, from loopback too."""
+    monkeypatch.setenv("OMNILLM_INTERNAL_TOKEN", "token-interno")
+    client = make_client(service=True)
+    assert client.get("/api/app/mode").status_code == 401
+    assert client.get("/api/app/mode", headers={"X-Internal-Token": "otro"}).status_code == 401
+    assert client.get("/api/app/mode", headers={"X-Internal-Token": "token-interno"}).json()["service"] is True
+
+
+def test_hub_flags_send_the_hub_token():
+    import asyncio
+
+    import httpx
+
+    from backend.gateway.ck_env import load_external_context
+    from backend.gateway.ck_projects import HubProjectFlags
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"items": [{"project_id": "p", "confidential": False}]})
+
+    flags = HubProjectFlags(lambda: "http://127.0.0.1:8765", hub_token=lambda: "token-hub",
+                            transport=httpx.MockTransport(handler))
+    assert asyncio.run(flags.is_confidential("p")) is False
+    assert seen[0].headers["authorization"] == "Bearer token-hub"
+    ext = load_external_context({"OMNILLM_CK_HUB_URL": "http://127.0.0.1:8765", "OMNILLM_CK_HUB_TOKEN": " t "})
+    assert ext is not None and ext.hub_token == "t"

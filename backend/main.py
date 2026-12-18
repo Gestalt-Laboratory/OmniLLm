@@ -181,7 +181,7 @@ def create_app(
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
     # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
-    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url())
+    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url(), hub_token=lambda: ck_manager.hub_token())
     gateway_server = GatewayServer(
         create_gateway_app(
             gateway_store,
@@ -332,6 +332,8 @@ def create_app(
         env_var="OMNILLM_ALLOWED_HOSTS",
         origins_env_var="OMNILLM_ALLOWED_ORIGINS",
         auth_token_env_var="OMNILLM_LAN_TOKEN",
+        # Set by a host that supervises OmniLLm (the Plataforma): only it may call this service.
+        internal_token_env_var="OMNILLM_INTERNAL_TOKEN",
         # RemoteLanAllowlistMiddleware supersedes the legacy prefix denylist with a strict
         # allowlist and full IPv4-mapped IPv6 loopback handling.
         lan_restricted_prefixes=(),
