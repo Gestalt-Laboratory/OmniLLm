@@ -651,3 +651,230 @@ export interface UpdateState {
   can_self_update: boolean
   is_frozen: boolean
 }
+
+export interface ContextKernelConfig {
+  enabled: boolean
+  repo_path: string
+  hub_db_path: string
+  host: string
+  hub_port: number
+  normal_port: number
+  confidential_port: number
+  sync_gateway: boolean
+  confidential_clients: string
+  sync_interval: number
+}
+
+export interface ContextKernelServiceState {
+  running: boolean
+  pid: number | null
+  url: string
+  started_at: number | null
+  error: string
+}
+
+export interface ContextKernelStatus {
+  config: ContextKernelConfig
+  installation: {
+    installed: boolean
+    source: string
+    repo_root: string
+    detail: string
+  }
+  hub_db_path: string
+  running: boolean
+  any_running: boolean
+  services: {
+    hub: ContextKernelServiceState
+    normal_engine: ContextKernelServiceState
+    confidential_engine: ContextKernelServiceState
+  }
+  gateway_sync: {
+    synced: boolean
+    normal_url: string
+    confidential_url: string
+    normal_token: string
+    confidential_token: string
+  }
+}
+
+export type CkEmbeddingProvider = 'auto' | 'gemini' | 'openrouter' | 'openai' | 'local' | 'hash'
+
+export interface CkProjectSummary {
+  project_id: string
+  name: string
+  repo_path: string
+  vault_path: string
+  domain: string
+  index_db_path: string
+  embeddings: CkEmbeddingProvider
+  description: string
+  confidential: boolean
+  session_count: number
+  vault_exists: boolean
+  vault_notes: number
+  index_exists: boolean
+  last_sync: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CkJobInfo {
+  job_id: string
+  project_id: string
+  action: string
+  status: 'running' | 'ok' | 'error'
+  returncode: number | null
+  started_at: string
+  finished_at: string | null
+  output: string[]
+}
+
+export interface CkVaultNoteEntry {
+  id: string
+  title: string
+  type: string
+  domain: string
+  provenance: string
+  volatility: string
+  status: string
+  pinned: boolean
+  rel_path: string
+  updated_at?: string
+}
+
+export interface CkVaultInspect {
+  configured: boolean
+  path: string | null
+  total_notes: number
+  pinned_count: number
+  sessions_materialized: number
+  domains: Record<string, number>
+  statuses: Record<string, number>
+  provenances: Record<string, number>
+  has_review_queue_file: boolean
+  review_queue: CkVaultNoteEntry[]
+  notes: CkVaultNoteEntry[]
+}
+
+export interface CkVaultNoteDetail {
+  id: string
+  title: string
+  rel_path: string
+  frontmatter: Record<string, unknown>
+  body: string
+}
+
+export interface CkGovernanceInfo {
+  rules: {
+    available: boolean
+    standards_path: string
+    in_sync: boolean
+    updated: string[]
+    unchanged: string[]
+    drifted: string[]
+    profile?: {
+      status: string
+      reviewed_by: string
+      reviewed_at: string
+      components: Array<{
+        id: string
+        path: string
+        language: string
+        version: string
+        runtime: string
+        package_manager: string
+        naming: Record<string, string>
+        checks: string[]
+      }>
+      rules: Array<{
+        id: string
+        description: string
+        pattern: string
+        paths: string[]
+      }>
+      error?: string
+    }
+  }
+  bridge: {
+    exists: boolean
+    path: string
+    data: Record<string, unknown> | null
+    error?: string
+  }
+}
+
+export interface CkRequirementsOverview {
+  available: boolean
+  dir: string
+  status: 'vigente' | 'no-valido' | 'ausente'
+  digest: string
+  errors: string[]
+  count: number
+  capabilities: Array<{
+    id: string
+    description?: string
+    always?: boolean
+    requirements: Array<{
+      id: string
+      name: string
+      text: string
+      scenarios: Array<{
+        name: string
+        checks: string[]
+        unknown_checks?: string[]
+      }>
+    }>
+  }>
+  changes: Array<{
+    id: string
+    why: string
+    what: string
+    tasks: { done: number; total: number }
+    errors: string[]
+    approvable: boolean
+  }>
+  archived: Array<{
+    id: string
+    approved_by: string
+    approved_at: string
+  }>
+}
+
+export interface CkSessionItem {
+  session_id: string
+  agent: string
+  title: string
+  workspace: string
+  phase?: string | null
+  updated_at: string
+  message_count?: number
+  files_touched?: string[]
+  snippet?: string
+}
+
+export interface CkProjectContextStatus {
+  index?: {
+    exists?: boolean
+    indexed_notes?: number
+    unindexed_count?: number
+    changed_count?: number
+    deleted_count?: number
+    invalid_count?: number
+  }
+  vault?: {
+    total_notes?: number
+  }
+  sessions?: {
+    hub_sessions?: number
+    missing_notes_count?: number
+    last_sync?: string | null
+  }
+  running_job?: CkJobInfo | null
+  project?: {
+    project_id: string
+    embeddings: string
+    confidential: boolean
+    paid_embeddings: boolean
+  }
+}

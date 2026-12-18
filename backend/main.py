@@ -66,7 +66,12 @@ from micro_harness.updater import UpdateManager, create_updates_router, select_r
 from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
 
 # The router imports micro_harness modules: only after the verified runtime is loaded above.
+from urllib.parse import urlparse  # noqa: E402
+
+from backend.ck_router import create_ck_router  # noqa: E402
 from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
+from backend.services.ck_manager import ContextKernelManager  # noqa: E402
+from micro_harness.local_only import is_loopback_host  # noqa: E402
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -142,6 +147,21 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         )
     )
 
+    def local_llm_url_provider() -> Optional[str]:
+        st = proc_mgr.get_state()
+        if st.status != "running" or not st.api_url:
+            return None
+        host = urlparse(st.api_url).hostname or ""
+        if not is_loopback_host(host):
+            return None
+        return f"{st.api_url.rstrip('/')}/v1"
+
+    ck_manager = ContextKernelManager(
+        store.data_dir,
+        gateway_store,
+        local_llm_url_provider=local_llm_url_provider,
+    )
+
     agent_harness = AgentHarness(
         agent_dir=store.data_dir / "agent",
         default_workspace=ROOT_DIR,
@@ -187,9 +207,15 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         gw_cfg = gateway_store.get_config()
         if gw_cfg.enabled:
             await gateway_server.start(gw_cfg)
+        if ck_manager.get_config().enabled:
+            try:
+                await ck_manager.start()
+            except RuntimeError:
+                pass
         try:
             yield
         finally:
+            await ck_manager.stop()
             await gateway_server.stop()
             await mh_updater.stop()
             await updater.stop()
@@ -205,7 +231,14 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         env_var="OMNILLM_ALLOWED_HOSTS",
         origins_env_var="OMNILLM_ALLOWED_ORIGINS",
         auth_token_env_var="OMNILLM_LAN_TOKEN",
-        lan_restricted_prefixes=("/api/agent/mcp", "/api/hf/download", "/api/fs/browse", "/api/dialogs/", "/api/gateway"),
+        lan_restricted_prefixes=(
+            "/api/agent/mcp",
+            "/api/hf/download",
+            "/api/fs/browse",
+            "/api/dialogs/",
+            "/api/gateway",
+            "/api/context-kernel",
+        ),
     )
 
     # Store references on app.state for tests/introspection
@@ -222,10 +255,12 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.client_paths = {}
     app.state.gateway_store = gateway_store
     app.state.gateway_server = gateway_server
+    app.state.ck_manager = ck_manager
 
     app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
+    app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
     app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────

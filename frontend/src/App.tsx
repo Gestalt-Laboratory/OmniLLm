@@ -5,6 +5,7 @@ import {
   CloudDownload,
   Copy,
   Cpu,
+  Database,
   FolderKanban,
   Globe,
   Lock,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
 import { UpdateBanner } from './components/UpdateBanner'
+import { ContextKernelPage } from './pages/ContextKernelPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
@@ -37,7 +39,17 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'chat' | 'settings'
+type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'context-kernel' | 'chat' | 'settings'
+
+// Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
+// owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
+const PARAMS = new URLSearchParams(window.location.search)
+const EMBEDDED = PARAMS.get('embedded') === '1'
+const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'settings']
+
+function embeddableTab(value: unknown): TabId | null {
+  return EMBEDDABLE_TABS.includes(value as TabId) ? (value as TabId) : null
+}
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   timestamp: 0,
@@ -65,7 +77,7 @@ export function App() {
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
   const mhFrameRef = useRef<HTMLIFrameElement>(null)
-  const [tab, setTab] = useState<TabId>('monitor')
+  const [tab, setTab] = useState<TabId>(() => (EMBEDDED && embeddableTab(PARAMS.get('tab'))) || 'monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
   const [presets, setPresets] = useState<ModelPreset[]>([])
@@ -123,6 +135,18 @@ export function App() {
       setHistory(hist)
       setLatest(hist[hist.length - 1])
     }
+  }, [])
+
+  useEffect(() => {
+    if (!EMBEDDED) return
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return
+      const payload = ev.data as { type?: string; tab?: string } | null
+      const next = payload?.type === 'plataforma:set-tab' ? embeddableTab(payload.tab) : null
+      if (next) setTab(next)
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
   }, [])
 
   useEffect(() => {
@@ -274,7 +298,8 @@ export function App() {
   const gpu0 = latest.gpus[0]
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" style={EMBEDDED ? { gridTemplateColumns: '1fr' } : undefined}>
+      {EMBEDDED ? null : (
       <aside className="sidebar">
         <div className="brand">
           <img src="/logo-icon.png" alt="OmniLLm" className="brand-logo" />
@@ -305,6 +330,10 @@ export function App() {
           <button className={`nav-item ${tab === 'router' ? 'active' : ''}`} onClick={() => setTab('router')}>
             <Network size={17} />
             Router
+          </button>
+          <button className={`nav-item ${tab === 'context-kernel' ? 'active' : ''}`} onClick={() => setTab('context-kernel')}>
+            <Database size={17} />
+            Context Kernel
           </button>
           <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
             <Bot size={17} />
@@ -346,6 +375,7 @@ export function App() {
           )}
         </div>
       </aside>
+      )}
 
       <div className="main-area">
         <header className="topbar">
@@ -430,8 +460,12 @@ export function App() {
           </div>
         </header>
 
-        <UpdateBanner />
-        <UpdateBanner endpointPrefix="/api/updates/microharness" />
+        {EMBEDDED ? null : (
+          <>
+            <UpdateBanner />
+            <UpdateBanner endpointPrefix="/api/updates/microharness" />
+          </>
+        )}
 
         <main className="content-scroll">
           {tab === 'monitor' && (
@@ -510,6 +544,7 @@ export function App() {
           )}
 
           {tab === 'router' && <RouterPage />}
+          {tab === 'context-kernel' && <ContextKernelPage />}
 
           {tab === 'settings' && (
             <SettingsPage
