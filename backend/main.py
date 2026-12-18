@@ -63,13 +63,20 @@ load_micro_harness_with_fallback()
 
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware
+from micro_harness.ck_hub import create_context_kernel_router
 from micro_harness.router import create_agent_router
 from micro_harness.secrets import is_masked_or_empty
 from micro_harness.updater import UpdateManager, create_updates_router, select_runtime_bundle_asset
 from micro_harness.version import APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
 
 # The router imports micro_harness modules: only after the verified runtime is loaded above.
+from urllib.parse import urlparse  # noqa: E402
+
+from backend.ck_router import create_ck_router  # noqa: E402
 from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
+from backend.services.ck_manager import ContextKernelManager  # noqa: E402
+from backend.gateway.ck_projects import HubProjectFlags  # noqa: E402
+from micro_harness.local_only import is_loopback_host  # noqa: E402
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -163,13 +170,31 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         )
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
+    # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
+    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url())
     gateway_server = GatewayServer(
         create_gateway_app(
             gateway_store,
             gateway_active_engine,
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
+            confidential_project=ck_project_flags.is_confidential,
         )
+    )
+
+    def local_llm_url_provider() -> Optional[str]:
+        st = proc_mgr.get_state()
+        if st.status != "running" or not st.api_url:
+            return None
+        host = urlparse(st.api_url).hostname or ""
+        if not is_loopback_host(host):
+            return None
+        return f"{st.api_url.rstrip('/')}/v1"
+
+    ck_manager = ContextKernelManager(
+        store.data_dir,
+        gateway_store,
+        local_llm_url_provider=local_llm_url_provider,
     )
 
     agent_harness = AgentHarness(
@@ -178,6 +203,14 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         on_progress=telemetry.record_generation_progress,
         on_complete=telemetry.record_generation_complete,
     )
+
+    # The embedded MicroHarness's «Context Kernel» page (`/api/ck`) talks to the hub OmniLLm already owns: the
+    # platform's (OMNILLM_CK_HUB_URL) or ck_manager's. It must never start a second one, so its HubService gets that
+    # URL and no autostart (it reads CK_HUB_URL/CK_HUB_AUTOSTART from this process; values given by whoever launched
+    # OmniLLm win). A hub port changed later in OmniLLm's settings applies after a restart.
+    os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
+    os.environ.setdefault("CK_HUB_AUTOSTART", "0")
+    ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
 
     def _can_auto_install_update() -> bool:
         st = proc_mgr.get_state()
@@ -255,9 +288,17 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         gw_cfg = gateway_store.get_config()
         if gw_cfg.enabled:
             await gateway_server.start(gw_cfg)
+        # With OMNILLM_CK_* (the platform supervises ck-hub and the engines) OmniLLm starts none of its own.
+        if ck_manager.get_config().enabled and not ck_manager.managed_externally:
+            try:
+                await ck_manager.start()
+            except RuntimeError:
+                pass
         try:
             yield
         finally:
+            ck_hub_service.stop()
+            await ck_manager.stop()
             await gateway_server.stop()
             await mh_updater.stop()
             await updater.stop()
@@ -294,10 +335,13 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     app.state.client_paths = {}
     app.state.gateway_store = gateway_store
     app.state.gateway_server = gateway_server
+    app.state.ck_manager = ck_manager
 
     app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
+    app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
+    app.include_router(ck_api_router, prefix="/api/ck")
     app.include_router(create_updates_router(mh_updater), prefix="/api/updates/microharness")
 
     # ── System & Telemetry ────────────────────────────────────────────────

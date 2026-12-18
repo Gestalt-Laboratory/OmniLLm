@@ -9,6 +9,16 @@ import {
   AppSettings,
   ClientConfigResult,
   ClientsStatus,
+  CkGovernanceInfo,
+  CkJobInfo,
+  CkProjectContextStatus,
+  CkProjectSummary,
+  CkRequirementsOverview,
+  CkSessionItem,
+  CkVaultInspect,
+  CkVaultNoteDetail,
+  ContextKernelConfig,
+  ContextKernelStatus,
   DownloadTask,
   EngineCompatibleModelsResponse,
   EngineId,
@@ -343,6 +353,99 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(prefs),
     }),
+
+  // Context Kernel (managed services + ck-hub proxy)
+  getCkStatus: () => request<ContextKernelStatus>('/api/context-kernel/status'),
+  saveCkConfig: (cfg: ContextKernelConfig) =>
+    request<ContextKernelStatus>('/api/context-kernel/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  startCk: () => request<ContextKernelStatus>('/api/context-kernel/start', { method: 'POST' }),
+  stopCk: () => request<ContextKernelStatus>('/api/context-kernel/stop', { method: 'POST' }),
+  rotateCkTokens: () => request<ContextKernelStatus>('/api/context-kernel/rotate-tokens', { method: 'POST' }),
+  getCkLogs: () =>
+    request<{ hub: string[]; normal_engine: string[]; confidential_engine: string[] }>('/api/context-kernel/logs'),
+  listCkProjects: () => request<{ items: CkProjectSummary[]; count: number }>('/api/context-kernel/hub/projects'),
+  createCkProject: (body: {
+    name: string
+    repo_path: string
+    vault_path?: string
+    domain?: string
+    embeddings?: string
+    confidential?: boolean
+    description?: string
+  }) =>
+    request<CkProjectSummary>('/api/context-kernel/hub/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteCkProject: (projectId: string) =>
+    request<{ deleted: boolean; project_id: string }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}`,
+      { method: 'DELETE' },
+    ),
+  getCkProjectStatus: (projectId: string) =>
+    request<CkProjectContextStatus>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/status`),
+  startCkIngest: (projectId: string, action: 'scan' | 'drift' | 'queue', llm = false) =>
+    request<CkJobInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/ingest`, {
+      method: 'POST',
+      body: JSON.stringify({ action, llm }),
+    }),
+  startCkReindex: (projectId: string, confirm = false) =>
+    request<CkJobInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/index`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm }),
+    }),
+  getCkJob: (jobId: string) => request<CkJobInfo>(`/api/context-kernel/hub/jobs/${encodeURIComponent(jobId)}`),
+  getCkProjectVault: (projectId: string) =>
+    request<CkVaultInspect>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/vault`),
+  getCkProjectVaultNote: (projectId: string, noteId: string) =>
+    request<CkVaultNoteDetail>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/vault/note/${encodeURIComponent(noteId)}`,
+    ),
+  getCkProjectGovernance: (projectId: string) =>
+    request<CkGovernanceInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/governance`),
+  syncCkProjectRules: (projectId: string, checkOnly = false) =>
+    request<{ in_sync: boolean; updated: string[]; drifted: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/rules/sync`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ check_only: checkOnly }),
+      },
+    ),
+  getCkProjectRequirements: (projectId: string) =>
+    request<CkRequirementsOverview>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/requirements`),
+  approveCkRequirementsChange: (projectId: string, changeId: string, approvedBy: string) =>
+    request<{ requirements: CkRequirementsOverview }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/requirements/changes/${encodeURIComponent(changeId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved_by: approvedBy }),
+      },
+    ),
+  listCkProjectSessions: (projectId: string, q = '') => {
+    const params = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''
+    return request<{ items: CkSessionItem[]; count: number }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions${params}`,
+    )
+  },
+  syncCkProjectSessions: (projectId: string) =>
+    request<{ session_ids: string[]; errors: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions/sync`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ materialize: true }),
+      },
+    ),
+  createCkSessionHandoff: (projectId: string, sessionId: string, targetAgent = 'opencode', tokenBudget = 2000) =>
+    request<{ prompt_briefing?: string; governance?: Record<string, unknown>; files_touched?: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/handoff`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ target_agent: targetAgent, token_budget: tokenBudget }),
+      },
+    ),
 }
 
 export function formatBytes(bytes: number): string {

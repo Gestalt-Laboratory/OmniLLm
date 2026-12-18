@@ -172,6 +172,12 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
             <span className="mono">CK_CONFIDENTIAL_CLIENTS={settings?.client_name || 'omnillm-router'}</span>) y
             solo a clientes NDA con backends privados.
           </p>
+          {settings?.managed_externally && (
+            <p className="section-subtitle" style={{ color: 'var(--amber, #a66b00)' }}>
+              Los motores los gestiona quien arrancó OmniLLm (la plataforma, con las variables{' '}
+              <span className="mono">OMNILLM_CK_*</span>): aquí sólo se muestran y se prueban.
+            </p>
+          )}
         </div>
       </div>
       <div className="two-col">
@@ -179,6 +185,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor normal (URL MCP)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8766/mcp"
             value={draft.normal_url}
             onChange={(e) => setDraft((d) => ({ ...d, normal_url: e.target.value }))}
@@ -188,6 +195,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor normal (CK_HTTP_TOKEN)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.normal_token}
@@ -198,6 +206,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor confidencial para proyectos NDA (URL MCP, opcional)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8767/mcp"
             value={draft.confidential_url}
             onChange={(e) => setDraft((d) => ({ ...d, confidential_url: e.target.value }))}
@@ -207,6 +216,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor confidencial</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.confidential_token}
@@ -215,7 +225,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
         </div>
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 10 }}>
-        <button className="btn btn-primary" type="button" disabled={saving} onClick={save}>
+        <button className="btn btn-primary" type="button" disabled={saving || !!settings?.managed_externally} onClick={save}>
           <Save size={14} /> Guardar motores
         </button>
         <div className="field" style={{ minWidth: 160 }}>
@@ -248,6 +258,8 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
 export const RouterPage: React.FC = () => {
   const [status, setStatus] = useState<GatewayStatus | null>(null)
   const [port, setPort] = useState(7870)
+  const [lan, setLan] = useState(false)
+  const [allowedHosts, setAllowedHosts] = useState('')
   const [backends, setBackends] = useState<GatewayBackend[]>([])
   const [catalog, setCatalog] = useState<GatewayCatalogEntry[]>([])
   const [catalogQuery, setCatalogQuery] = useState('')
@@ -274,6 +286,8 @@ export const RouterPage: React.FC = () => {
       ])
       setStatus(st)
       setPort(st.config.port)
+      setLan(!['127.0.0.1', 'localhost', '::1'].includes(st.config.host))
+      setAllowedHosts((st.config.allowed_hosts || []).join(', '))
       setBackends(bk)
       setClients(cl)
       setRecent([...rc].reverse())
@@ -336,8 +350,19 @@ export const RouterPage: React.FC = () => {
     }
   }
 
-  const toggleRouter = (enabled: boolean) =>
-    run(() => api.setGatewayConfig({ enabled, host: '127.0.0.1', port }))
+  const listenConfig = () => ({
+    host: lan ? '0.0.0.0' : '127.0.0.1',
+    port,
+    allowed_hosts: allowedHosts
+      .split(/[,\s]+/)
+      .map((h) => h.trim())
+      .filter(Boolean),
+  })
+  const toggleRouter = (enabled: boolean) => run(() => api.setGatewayConfig({ enabled, ...listenConfig() }))
+  const savedLan = !!status && !['127.0.0.1', 'localhost', '::1'].includes(status.config.host)
+  const listenChanged =
+    !!status &&
+    (port !== status.config.port || lan !== savedLan || allowedHosts !== (status.config.allowed_hosts || []).join(', '))
 
   const saveBackend = () =>
     run(async () => {
@@ -421,13 +446,33 @@ export const RouterPage: React.FC = () => {
                 onChange={(e) => setPort(Number(e.target.value) || 7870)}
               />
             </div>
+            <div className="field" style={{ width: 230 }}>
+              <label>Dónde escucha</label>
+              <select className="input" value={lan ? 'lan' : 'local'} onChange={(e) => setLan(e.target.value === 'lan')}>
+                <option value="local">Solo este equipo (127.0.0.1)</option>
+                <option value="lan">Red local (otros equipos)</option>
+              </select>
+            </div>
+            {lan && (
+              <div className="field" style={{ minWidth: 260, flex: 1 }}>
+                <label title="El nombre o la IP con que lo llaman los otros equipos; cualquier otro Host se rechaza">
+                  Nombres con que lo llaman (IP o nombre de este equipo)
+                </label>
+                <input
+                  className="input mono"
+                  placeholder="192.168.1.10, servidor.lan"
+                  value={allowedHosts}
+                  onChange={(e) => setAllowedHosts(e.target.value)}
+                />
+              </div>
+            )}
             <button
               className="btn"
               type="button"
-              disabled={busy || port === status?.config.port}
-              onClick={() => run(() => api.setGatewayConfig({ enabled: !!status?.config.enabled, host: '127.0.0.1', port }))}
+              disabled={busy || !listenChanged}
+              onClick={() => run(() => api.setGatewayConfig({ enabled: !!status?.config.enabled, ...listenConfig() }))}
             >
-              <Save size={14} /> Guardar puerto
+              <Save size={14} /> Guardar
             </button>
             <button
               type="button"
@@ -441,9 +486,15 @@ export const RouterPage: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-            <span className="pill">
-              <Lock size={12} /> Solo escucha en este equipo (127.0.0.1)
-            </span>
+            {savedLan ? (
+              <span className="pill warn" title="Cada equipo necesita su clave. Las peticiones viajan sin cifrar por la red local: úsalo sólo entre equipos de la compañía.">
+                <Network size={12} /> Escucha en la red local: {(status?.config.allowed_hosts || []).join(', ') || 'sin nombres permitidos'}
+              </span>
+            ) : (
+              <span className="pill">
+                <Lock size={12} /> Solo escucha en este equipo (127.0.0.1)
+              </span>
+            )}
             <span className={`pill ${status?.local_engine.running ? 'ok' : ''}`}>
               Motor local: {status?.local_engine.running ? status.local_engine.model : 'parado'}
             </span>
