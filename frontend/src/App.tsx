@@ -421,7 +421,7 @@ export function App() {
             </span>
             {serverState.engine && (
               <span className="pill violet mono">
-                {serverState.engine} · {serverState.model_name || 'sin nombre'}
+                {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
               </span>
             )}
             {serverState.api_url && serverState.status === 'running' && (

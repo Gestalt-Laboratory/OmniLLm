@@ -168,8 +168,9 @@ body,
 }
 
 .topbar {
-  height: 60px;
   min-height: 60px;
+  flex-wrap: wrap;
+  row-gap: 8px;
   border-bottom: 1px solid var(--border-subtle);
   background: rgba(11, 15, 24, 0.85);
   backdrop-filter: blur(12px);
@@ -186,6 +187,18 @@ body,
   align-items: center;
   gap: 10px;
   min-width: 0;
+  flex-wrap: wrap;
+}
+/* In a narrow window (or embedded in the Plataforma) the pills wrapped over each other: they go to the next line. */
+.topbar {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+.topbar .pill {
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .content-scroll {
