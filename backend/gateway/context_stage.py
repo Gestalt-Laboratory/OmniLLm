@@ -15,8 +15,12 @@ Contract: Context Kernel's ``spec/ecosistema.md`` §2–§3 (v0.1).
   its warning. Requirements are summarised; invalid specs are said, not hidden.
 * **NDA**: an NDA project is served by the confidential engine, only to an
   ``nda`` client and a ``privado`` backend, checked before asking anything. Any
-  ``[confidencial]`` answer is a refusal, never "no context, carry on". Other
-  engine failures let the request through without context, marked in the log.
+  ``[confidencial]`` answer is a refusal, never "no context, carry on", and so is
+  any failure of the confidential engine. A normal-engine project headed for a
+  backend that is not private is first checked against ck-hub's registry
+  (``confidential_project``): confidential, or the hub can't be read, is a
+  refusal. Other normal-engine failures let the request through without
+  context, marked in the log.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ import hashlib
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from backend.gateway.ck_client import ContextEngineError, ContextKernelClient
 from backend.gateway.models import ApiFormat, GatewayClient, RouteTarget
@@ -44,6 +48,16 @@ NDA_CLIENT_REFUSAL = (
 )
 
 
+HUB_UNREADABLE_REFUSAL = (
+    "[confidencial] No se pudo comprobar en ck-hub si el proyecto «{project}» es confidencial (NDA), y el backend "
+    "pedido no es privado: no se envía su contexto. {detail}"
+)
+CONFIDENTIAL_ENGINE_FAILED = (
+    "[confidencial] El motor de contexto confidencial no respondió para el proyecto «{project}»: la petición se "
+    "detiene en lugar de seguir sin contexto. {detail}"
+)
+
+
 class StageRefusal(Exception):
     """The request must not go on (HTTP 403)."""
 
@@ -51,9 +65,11 @@ class StageRefusal(Exception):
 @dataclass
 class StageResult:
     body: dict[str, Any]
-    status: str  # "ok", "cache", "sin-turno", "error", "desactivado"
+    status: str  # "ok", "cache", "sin-turno", "error", "desactivado", "no-permitido"
     notes: int = 0
     detail: str = ""
+    mode: str = ""  # the mode applied: "ligero" or "estricto"
+    note_ids: tuple[str, ...] = ()  # the notes injected, for the client's citations (X-OmniLLm-Context-Notes)
 
 
 def _text_of(content: Any) -> str:
@@ -183,23 +199,36 @@ def format_specs(project: str, reqs: Optional[dict[str, Any]], stds: Optional[di
 
 
 class ContextStage:
-    def __init__(self, clients: Callable[[str], Optional[ContextKernelClient]], clock: Callable[[], float] = time.monotonic) -> None:
-        """``clients(engine)`` gives the MCP client of the ``normal`` or ``confidencial`` engine, or None."""
+    def __init__(
+        self,
+        clients: Callable[[str], Optional[ContextKernelClient]],
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
+        project_mode: Optional[Callable[[str], Awaitable[str]]] = None,
+    ) -> None:
+        """``clients(engine)`` gives the MCP client of the ``normal`` or ``confidencial`` engine, or None.
+
+        ``confidential_project(project)`` says whether ck-hub marks the project NDA, raising
+        ``ck_projects.HubUnavailable`` when it can't tell (``HubProjectFlags.is_confidential``).
+        """
         self._clients = clients
         self._clock = clock
-        self._blocks: "OrderedDict[str, tuple[float, str, int]]" = OrderedDict()
+        self._confidential_project = confidential_project
+        self._project_mode = project_mode
+        self._blocks: "OrderedDict[str, tuple[float, str, int, tuple[str, ...]]]" = OrderedDict()
         self._specs: dict[tuple[str, str], tuple[float, str]] = {}
 
-    def _cache_get(self, key: str) -> Optional[tuple[str, int]]:
+    def _cache_get(self, key: str) -> Optional[tuple[str, int, tuple[str, ...]]]:
         hit = self._blocks.get(key)
         if hit is None or hit[0] < self._clock():
             self._blocks.pop(key, None)
             return None
         self._blocks.move_to_end(key)
-        return hit[1], hit[2]
+        return hit[1], hit[2], hit[3]
 
-    def _cache_put(self, key: str, block: str, notes: int) -> None:
-        self._blocks[key] = (self._clock() + CACHE_TTL_S, block, notes)
+    def _cache_put(self, key: str, block: str, notes: int, note_ids: tuple[str, ...] = ()) -> None:
+        self._blocks[key] = (self._clock() + CACHE_TTL_S, block, notes, note_ids)
         self._blocks.move_to_end(key)
         while len(self._blocks) > CACHE_MAX:
             self._blocks.popitem(last=False)
@@ -220,22 +249,60 @@ class ContextStage:
         self._specs[key] = (self._clock() + SPECS_TTL_S, block)
         return block
 
-    async def apply(self, body: dict[str, Any], fmt: ApiFormat, client: GatewayClient, target: RouteTarget) -> StageResult:
+    async def apply(
+        self,
+        body: dict[str, Any],
+        fmt: ApiFormat,
+        client: GatewayClient,
+        target: RouteTarget,
+        requested: str = "",
+        mode: str = "",
+    ) -> StageResult:
+        """The project is the key's fixed ``ck_project`` or, without one, ``requested`` (the client's
+        ``X-OmniLLm-Project``) when the key allows it (``ck_projects``); its engine is then the hub's call.
+
+        ``mode`` is the client's ``X-OmniLLm-Context``: ``ligero`` (the context package), ``estricto`` (plus the
+        requirements and the technical profile) or ``off``; without it, the key's ``ck_specs``. A project that fixes
+        its mode in the hub (``context_mode``) wins, ``off`` included."""
         project = client.ck_project.strip()
-        if not project:
-            return StageResult(body, "desactivado")
         engine = client.ck_engine
+        if not project:
+            project = (requested or "").strip()
+            if not project:
+                return StageResult(body, "desactivado")
+            if not client.allows_project(project):
+                return StageResult(body, "no-permitido", detail=f"la clave {client.id} no tiene permitido el proyecto {project}")
+            if self._confidential_project is None:
+                raise StageRefusal(HUB_UNREADABLE_REFUSAL.format(project=project, detail="Sin registro del hub.").strip())
+            try:
+                nda = await self._confidential_project(project)
+            except Exception as exc:  # fail closed: without the registry we don't know which engine may serve it
+                raise StageRefusal(HUB_UNREADABLE_REFUSAL.format(project=project, detail=exc).strip()) from exc
+            engine = "confidencial" if nda else "normal"
         if engine == "confidencial" and (not client.nda or target.privacy != "privado"):
             # Checked before asking the engine anything.
             raise StageRefusal(NDA_CLIENT_REFUSAL.format(project=project))
+        if engine == "normal" and target.privacy != "privado" and self._confidential_project is not None:
+            # The client's engine is configuration, not a guarantee: ask the hub (fail closed).
+            try:
+                nda = await self._confidential_project(project)
+            except Exception as exc:  # HubUnavailable or anything unexpected: fail closed
+                raise StageRefusal(HUB_UNREADABLE_REFUSAL.format(project=project, detail=exc).strip()) from exc
+            if nda:
+                raise StageRefusal(NDA_CLIENT_REFUSAL.format(project=project))
+        effective = await self._effective_mode(project, mode, client)
+        if effective == "off":
+            return StageResult(body, "desactivado")
         turn = find_user_turn(body, fmt)
         if turn is None:
             return StageResult(body, "sin-turno")
         idx, text = turn
-        key = hashlib.sha256(f"{client.id}\x00{engine}\x00{project}\x00{idx}\x00{text}".encode("utf-8")).hexdigest()
+        key = hashlib.sha256(
+            f"{client.id}\x00{engine}\x00{project}\x00{effective}\x00{idx}\x00{text}".encode("utf-8")
+        ).hexdigest()
         cached = self._cache_get(key)
         if cached is not None:
-            return StageResult(inject(body, fmt, idx, cached[0]), "cache", cached[1])
+            return StageResult(inject(body, fmt, idx, cached[0]), "cache", cached[1], mode=effective, note_ids=cached[2])
 
         ck = self._clients(engine)
         if ck is None:
@@ -251,15 +318,38 @@ class ContextStage:
                 raise ContextEngineError(f"[confidencial] {package['confidencial']}", confidential=True)
             ctx_block, notes = format_package(project, package)
             parts = [ctx_block]
-            if client.ck_specs:
+            if effective == "estricto":
                 specs = await self._specs_block(ck, engine, project)
                 if specs:
                     parts.append(specs)
         except ContextEngineError as exc:
             if exc.confidential:
                 raise StageRefusal(str(exc)) from exc
+            if engine == "confidencial":
+                # Fail closed: an NDA project never goes on without its engine's answer.
+                raise StageRefusal(CONFIDENTIAL_ENGINE_FAILED.format(project=project, detail=exc).strip()) from exc
             return StageResult(body, "error", detail=str(exc))
         block = "\n\n".join(parts)
-        self._cache_put(key, block, notes)
-        return StageResult(inject(body, fmt, idx, block), "ok", notes)
+        ids = tuple(
+            str(i["note_id"]) for i in package.get("items") or [] if isinstance(i, dict) and i.get("note_id")
+        )
+        self._cache_put(key, block, notes, ids)
+        return StageResult(inject(body, fmt, idx, block), "ok", notes, mode=effective, note_ids=ids)
+
+    async def _effective_mode(self, project: str, requested: str, client: GatewayClient) -> str:
+        """The project's fixed mode, else the client's, else the key's default. A hub that can't be read fixes
+        nothing (the mode is the team's rule, not a confidentiality check: that one fails closed above)."""
+        if self._project_mode is not None:
+            try:
+                fixed = await self._project_mode(project)
+            except Exception:  # noqa: BLE001
+                fixed = "libre"
+            if fixed in ("ligero", "estricto"):
+                return fixed
+        clean = (requested or "").strip().lower()
+        if clean in ("off", "0", "no", "false"):
+            return "off"
+        if clean in ("ligero", "estricto"):
+            return clean
+        return "estricto" if client.ck_specs else "ligero"
 

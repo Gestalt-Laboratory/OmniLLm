@@ -12,10 +12,14 @@ requests are only ever routed to ``privado`` backends: there is no fallback.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
+
+from backend.gateway.usage import Tariff, UsageSettings
 
 Privacy = Literal["privado", "publico"]
 #: Wire protocol of a backend (and of a client request).
@@ -65,6 +69,11 @@ class GatewayBackend(BaseModel):
     #: Thinking-mode APIs (DeepSeek, Kimi…) answer 400 when a previous assistant turn
     #: lacks `reasoning_content`; the router then adds a placeholder (catalog flag).
     reasoning_content_echo: bool = False
+    #: Its price, for the usage ledger (``backend.gateway.usage``); all zero = free.
+    tariff: Tariff = Field(default_factory=Tariff)
+    #: How its key is sent to an Anthropic-format API: ``x-api-key`` (Anthropic's own) or ``bearer``
+    #: (``Authorization: Bearer``, e.g. OpenCode). None = the format's default. OpenAI-format APIs always use bearer.
+    auth: Optional[Literal["x-api-key", "bearer"]] = None
     enabled: bool = True
 
     @field_validator("id")
@@ -117,9 +126,31 @@ class GatewayClient(BaseModel):
     key_hash: str = ""
     key_hint: str = ""
     created_at: float = 0.0
+    #: Who this key belongs to (a person or a team), for the usage ledger; "" = the client itself.
+    person: str = Field(default="", max_length=80)
     ck_project: str = ""
     ck_engine: CkEngine = "normal"
     ck_specs: bool = True
+    #: Projects this key may ask for per request (`X-OmniLLm-Project`) when it has no fixed `ck_project`; "*" = all.
+    #: The hub's registry decides each one's engine (an NDA project: confidential engine, nda key, private backend).
+    ck_projects: list[str] = Field(default_factory=list)
+
+    @field_validator("ck_projects")
+    @classmethod
+    def _check_projects(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if name != "*" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$", name):
+                raise ValueError(f"«{raw}» no es un id de proyecto.")
+            if name not in out:
+                out.append(name)
+        return out
+
+    def allows_project(self, project: str) -> bool:
+        return bool(project) and ("*" in self.ck_projects or project in self.ck_projects or project == self.ck_project)
 
     @field_validator("id")
     @classmethod
@@ -128,11 +159,40 @@ class GatewayClient(BaseModel):
 
 
 class GatewayConfig(BaseModel):
-    """Listening settings of the gateway."""
+    """Listening settings of the gateway.
+
+    ``host`` is loopback (this machine only), every interface (``0.0.0.0``/``::``) or a private IP of this machine,
+    so agents on other company machines can use it (``management.listen_host_error``). Then ``allowed_hosts`` are the
+    names those agents call it by (its IP, its host name): any other ``Host`` is refused (DNS rebinding).
+    """
 
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = Field(default=7870, ge=1, le=65535)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str) -> str:
+        return (v or "").strip().strip("[]").lower() or "127.0.0.1"
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _clean_allowed(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v or []:
+            name = str(raw or "").strip().lower().rstrip(".").strip("[]")
+            if not name:
+                continue
+            if any(ch in name for ch in "/@ ?#") or not all(ch.isalnum() or ch in ".-:_" for ch in name):
+                raise ValueError(f"«{raw}» no es un nombre de host (sin esquema, puerto ni ruta: 192.168.1.10, servidor.lan).")
+            if name not in out:
+                out.append(name)
+        return out
+
+    @property
+    def listens_beyond_loopback(self) -> bool:
+        return self.host not in ("127.0.0.1", "localhost", "::1") and not self.host.startswith("127.")
 
 
 class ContextSettings(BaseModel):
@@ -154,6 +214,40 @@ class ContextSettings(BaseModel):
         return clean
 
 
+def _endpoint_key(url: str) -> Optional[tuple[str, str, int, str]]:
+    try:
+        parts = urlsplit((url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").rstrip(".")
+    if not host:
+        return None
+    scheme = parts.scheme.lower()
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            host = "loopback"
+    except ValueError:
+        if host == "localhost":
+            host = "loopback"
+    return scheme, host, port or (443 if scheme == "https" else 80), parts.path.rstrip("/") or "/"
+
+
+def same_engine_endpoint(a: str, b: str) -> bool:
+    """True if two engine URLs reach the same server (``localhost`` and ``127.0.0.1`` alike)."""
+    ka, kb = _endpoint_key(a), _endpoint_key(b)
+    return ka is not None and ka == kb
+
+
+SAME_ENGINE_MESSAGE = (
+    "El motor normal y el confidencial no pueden ser el mismo: un proyecto NDA solo se sirve desde un motor "
+    "arrancado en modo confidencial (CK_CONFIDENTIAL=1) en su propio puerto."
+)
+
+
 class GatewayState(BaseModel):
     """Everything the gateway persists (``gateway.json``), secrets excluded."""
 
@@ -161,6 +255,7 @@ class GatewayState(BaseModel):
     context: ContextSettings = Field(default_factory=ContextSettings)
     backends: list[GatewayBackend] = Field(default_factory=list)
     clients: list[GatewayClient] = Field(default_factory=list)
+    usage: UsageSettings = Field(default_factory=UsageSettings)
 
 
 class ActiveEngine(BaseModel):
@@ -187,6 +282,7 @@ class RouteTarget(BaseModel):
     public_model: str
     context_window: Optional[int] = None
     reasoning_content_echo: bool = False
+    auth: Optional[Literal["x-api-key", "bearer"]] = None
 
 
 class RouteError(Exception):

@@ -223,7 +223,11 @@ def test_management_api(tmp_path: Path) -> None:
         assert "key" not in listed[0] and "key_hash" not in listed[0]
         saved = c.put("/api/gateway/backends/openrouter", json=PUBLIC.model_dump()).json()
         assert saved["api_key"] != "pub-key"
-        assert c.put("/api/gateway/config", json={"enabled": False, "host": "0.0.0.0", "port": 7870}).status_code == 400
+        # Never a public address; every interface or a private IP of this machine, for agents on other machines.
+        assert c.put("/api/gateway/config", json={"enabled": False, "host": "8.8.8.8", "port": 7870}).status_code == 400
+        assert c.put("/api/gateway/config", json={"enabled": False, "host": "servidor.lan", "port": 7870}).status_code == 400
+        assert c.put("/api/gateway/config", json={"enabled": False, "host": "0.0.0.0", "port": 7870}).status_code == 200
+        assert c.put("/api/gateway/config", json={"enabled": False, "host": "127.0.0.1", "port": 7870}).status_code == 200
         status = c.get("/api/gateway/status").json()
         assert status["running"] is False and status["backends"] == 1 and status["clients"] == 1
 

@@ -14,6 +14,9 @@ import {
   GatewayRecentEntry,
   GatewayStatus,
 } from '../types'
+import { EMPTY_TARIFF, TariffFields, UsageCard, formatCost } from './RouterUsage'
+import { UsersCard, isUser } from './RouterUsers'
+import { ProviderPicker } from './ProviderPicker'
 
 const EMPTY_BACKEND: GatewayBackend = {
   id: '',
@@ -27,6 +30,7 @@ const EMPTY_BACKEND: GatewayBackend = {
   provider: '',
   context_window: null,
   reasoning_content_echo: false,
+  tariff: EMPTY_TARIFF,
   enabled: true,
 }
 
@@ -57,17 +61,28 @@ function ClientContextCell({
 }: {
   client: GatewayClient
   busy: boolean
-  onSave: (body: { ck_project: string; ck_engine: GatewayCkEngine; ck_specs: boolean }) => void
+  onSave: (body: { ck_project: string; ck_engine: GatewayCkEngine; ck_specs: boolean; ck_projects: string[] }) => void
 }) {
+  const allowedText = (client.ck_projects || []).join(', ')
   const [project, setProject] = useState(client.ck_project)
   const [engine, setEngine] = useState<GatewayCkEngine>(client.ck_engine)
   const [specs, setSpecs] = useState(client.ck_specs)
+  const [allowed, setAllowed] = useState(allowedText)
   useEffect(() => {
     setProject(client.ck_project)
     setEngine(client.ck_engine)
     setSpecs(client.ck_specs)
-  }, [client.ck_project, client.ck_engine, client.ck_specs])
-  const dirty = project !== client.ck_project || engine !== client.ck_engine || specs !== client.ck_specs
+    setAllowed(allowedText)
+  }, [client.ck_project, client.ck_engine, client.ck_specs, allowedText])
+  const allowedList = allowed
+    .split(/[,\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+  const dirty =
+    project !== client.ck_project ||
+    engine !== client.ck_engine ||
+    specs !== client.ck_specs ||
+    allowedList.join(', ') !== allowedText
   return (
     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
       <input
@@ -88,15 +103,26 @@ function ClientContextCell({
         <option value="normal">normal</option>
         <option value="confidencial">NDA</option>
       </select>
-      <label style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 12 }} title="Añadir requisitos y perfil técnico">
+      <label
+        style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 12 }}
+        title="Modo por defecto si el cliente no lo dice: con specs = estricto (requisitos y perfil técnico), sin = ligero"
+      >
         <input type="checkbox" checked={specs} onChange={(e) => setSpecs(e.target.checked)} /> specs
       </label>
+      <input
+        className="input mono"
+        style={{ width: 170, padding: '4px 8px', fontSize: 12 }}
+        placeholder="proyectos que puede pedir"
+        value={allowed}
+        onChange={(e) => setAllowed(e.target.value)}
+        title="Proyectos que esta clave puede elegir en cada petición (X-OmniLLm-Project), separados por comas; * = todos. El router inyecta su contexto desde el servidor."
+      />
       {dirty && (
         <button
           className="btn btn-sm"
           type="button"
           disabled={busy}
-          onClick={() => onSave({ ck_project: project.trim(), ck_engine: engine, ck_specs: specs })}
+          onClick={() => onSave({ ck_project: project.trim(), ck_engine: engine, ck_specs: specs, ck_projects: allowedList })}
         >
           <Save size={12} />
         </button>
@@ -172,6 +198,12 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
             <span className="mono">CK_CONFIDENTIAL_CLIENTS={settings?.client_name || 'omnillm-router'}</span>) y
             solo a clientes NDA con backends privados.
           </p>
+          {settings?.managed_externally && (
+            <p className="section-subtitle" style={{ color: 'var(--amber, #a66b00)' }}>
+              Los motores los gestiona quien arrancó OmniLLm (la plataforma, con las variables{' '}
+              <span className="mono">OMNILLM_CK_*</span>): aquí sólo se muestran y se prueban.
+            </p>
+          )}
         </div>
       </div>
       <div className="two-col">
@@ -179,6 +211,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor normal (URL MCP)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8766/mcp"
             value={draft.normal_url}
             onChange={(e) => setDraft((d) => ({ ...d, normal_url: e.target.value }))}
@@ -188,6 +221,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor normal (CK_HTTP_TOKEN)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.normal_token}
@@ -198,6 +232,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Motor confidencial para proyectos NDA (URL MCP, opcional)</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             placeholder="http://127.0.0.1:8767/mcp"
             value={draft.confidential_url}
             onChange={(e) => setDraft((d) => ({ ...d, confidential_url: e.target.value }))}
@@ -207,6 +242,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
           <label>Token del motor confidencial</label>
           <input
             className="input mono"
+            disabled={!!settings?.managed_externally}
             type="password"
             autoComplete="off"
             value={draft.confidential_token}
@@ -215,7 +251,7 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
         </div>
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 10 }}>
-        <button className="btn btn-primary" type="button" disabled={saving} onClick={save}>
+        <button className="btn btn-primary" type="button" disabled={saving || !!settings?.managed_externally} onClick={save}>
           <Save size={14} /> Guardar motores
         </button>
         <div className="field" style={{ minWidth: 160 }}>
@@ -245,13 +281,55 @@ function ContextCard({ onError }: { onError: (msg: string) => void }) {
   )
 }
 
-export const RouterPage: React.FC = () => {
+function PersonCell({
+  client,
+  busy,
+  onSave,
+}: {
+  client: GatewayClient
+  busy: boolean
+  onSave: (person: string) => void
+}) {
+  const [person, setPerson] = useState(client.person || '')
+  useEffect(() => setPerson(client.person || ''), [client.person])
+  const dirty = person.trim() !== (client.person || '')
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+      <input
+        className="input"
+        style={{ minWidth: 120 }}
+        placeholder="(la clave)"
+        maxLength={80}
+        value={person}
+        onChange={(e) => setPerson(e.target.value)}
+      />
+      {dirty && (
+        <button className="btn btn-sm" type="button" disabled={busy} onClick={() => onSave(person.trim())}>
+          <Save size={12} />
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** `providers`: the router and its backends (API endpoints); `users`: one key per person and the projects
+ * published to each; `all` (standalone OmniLLm): everything, with the usage ledger at the bottom. */
+export type RouterView = 'all' | 'providers' | 'users'
+
+export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = ({ showUsage = true, view = 'all' }) => {
+  const showProviders = view !== 'users'
+  const showUsers = view !== 'providers'
   const [status, setStatus] = useState<GatewayStatus | null>(null)
   const [port, setPort] = useState(7870)
+  const [lan, setLan] = useState(false)
+  const [allowedHosts, setAllowedHosts] = useState('')
   const [backends, setBackends] = useState<GatewayBackend[]>([])
   const [catalog, setCatalog] = useState<GatewayCatalogEntry[]>([])
-  const [catalogQuery, setCatalogQuery] = useState('')
   const [keyPlaceholder, setKeyPlaceholder] = useState('')
+  // An endpoint that isn't in the catalog: every field by hand.
+  const [custom, setCustom] = useState(false)
+  // The chosen template asks for a key: «Añadir» waits for it.
+  const [needsKey, setNeedsKey] = useState(false)
   const [clients, setClients] = useState<GatewayClient[]>([])
   const [recent, setRecent] = useState<GatewayRecentEntry[]>([])
   const [error, setError] = useState('')
@@ -261,7 +339,8 @@ export const RouterPage: React.FC = () => {
   const [draftModels, setDraftModels] = useState('')
   const [editing, setEditing] = useState(false)
 
-  const [newClient, setNewClient] = useState({ id: '', name: '', nda: false })
+  const [newClient, setNewClient] = useState({ id: '', name: '', nda: false, person: '' })
+  const [currency, setCurrency] = useState('EUR')
   const [createdKey, setCreatedKey] = useState<GatewayClientCreated | null>(null)
 
   const refresh = useCallback(async () => {
@@ -274,6 +353,8 @@ export const RouterPage: React.FC = () => {
       ])
       setStatus(st)
       setPort(st.config.port)
+      setLan(!['127.0.0.1', 'localhost', '::1'].includes(st.config.host))
+      setAllowedHosts((st.config.allowed_hosts || []).join(', '))
       setBackends(bk)
       setClients(cl)
       setRecent([...rc].reverse())
@@ -285,6 +366,10 @@ export const RouterPage: React.FC = () => {
   useEffect(() => {
     refresh()
     api.getGatewayCatalog().then(setCatalog).catch(() => {})
+    api
+      .getGatewayUsageSettings()
+      .then((s) => setCurrency(s.currency))
+      .catch(() => {})
   }, [refresh])
 
   const applyTemplate = (provider: string) => {
@@ -304,24 +389,16 @@ export const RouterPage: React.FC = () => {
       provider: tpl.provider,
       context_window: tpl.context_window,
       reasoning_content_echo: tpl.requires_reasoning_content_echo,
+      // How its key is sent (OpenCode's Anthropic endpoint wants a bearer key, not x-api-key).
+      auth: tpl.api_format === 'anthropic' && tpl.auth === 'bearer' ? 'bearer' : null,
     })
     setDraftModels(tpl.models.map((m) => m.id).join(', '))
-    setKeyPlaceholder(tpl.requires_api_key ? 'Clave de API del proveedor' : '(opcional)')
+    setKeyPlaceholder(tpl.requires_api_key ? 'Pega aquí la clave de API' : '(opcional)')
+    setNeedsKey(tpl.requires_api_key)
+    setCustom(false)
     setEditing(false)
   }
 
-  const catalogMatches = (() => {
-    const q = catalogQuery.trim().toLowerCase()
-    const list = q
-      ? catalog.filter(
-          (c) =>
-            c.provider.toLowerCase().includes(q) ||
-            c.name.toLowerCase().includes(q) ||
-            c.models.some((m) => m.id.toLowerCase().includes(q)),
-        )
-      : catalog
-    return list
-  })()
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
@@ -336,8 +413,19 @@ export const RouterPage: React.FC = () => {
     }
   }
 
-  const toggleRouter = (enabled: boolean) =>
-    run(() => api.setGatewayConfig({ enabled, host: '127.0.0.1', port }))
+  const listenConfig = () => ({
+    host: lan ? '0.0.0.0' : '127.0.0.1',
+    port,
+    allowed_hosts: allowedHosts
+      .split(/[,\s]+/)
+      .map((h) => h.trim())
+      .filter(Boolean),
+  })
+  const toggleRouter = (enabled: boolean) => run(() => api.setGatewayConfig({ enabled, ...listenConfig() }))
+  const savedLan = !!status && !['127.0.0.1', 'localhost', '::1'].includes(status.config.host)
+  const listenChanged =
+    !!status &&
+    (port !== status.config.port || lan !== savedLan || allowedHosts !== (status.config.allowed_hosts || []).join(', '))
 
   const saveBackend = () =>
     run(async () => {
@@ -346,13 +434,20 @@ export const RouterPage: React.FC = () => {
         .map((m) => m.trim())
         .filter(Boolean)
       await api.saveGatewayBackend({ ...draft, id: draft.id.trim().toLowerCase(), models })
-      setDraft(EMPTY_BACKEND)
-      setDraftModels('')
-      setEditing(false)
+      resetForm()
     })
 
+  const chosen = editing || custom || Boolean(draft.provider)
+  const resetForm = () => {
+    setDraft(EMPTY_BACKEND)
+    setDraftModels('')
+    setEditing(false)
+    setCustom(false)
+    setNeedsKey(false)
+  }
+
   const editBackend = (b: GatewayBackend) => {
-    setDraft(b)
+    setDraft({ ...b, tariff: b.tariff ?? EMPTY_TARIFF })
     setDraftModels(b.models.join(', '))
     setEditing(true)
   }
@@ -361,13 +456,15 @@ export const RouterPage: React.FC = () => {
     run(async () => {
       const created = await api.createGatewayClient({ ...newClient, id: newClient.id.trim().toLowerCase() })
       setCreatedKey(created)
-      setNewClient({ id: '', name: '', nda: false })
+      setNewClient({ id: '', name: '', nda: false, person: '' })
     })
 
   const routerUrl = status?.url || `http://127.0.0.1:${port}/v1`
+  const apps = clients.filter((c) => !isUser(c))
 
   return (
     <>
+      {showProviders && (<>
       {/* ── Estado ─────────────────────────────────────────────────── */}
       <div className="card">
         <div className="card-header">
@@ -421,13 +518,33 @@ export const RouterPage: React.FC = () => {
                 onChange={(e) => setPort(Number(e.target.value) || 7870)}
               />
             </div>
+            <div className="field" style={{ width: 230 }}>
+              <label>Dónde escucha</label>
+              <select className="input" value={lan ? 'lan' : 'local'} onChange={(e) => setLan(e.target.value === 'lan')}>
+                <option value="local">Solo este equipo (127.0.0.1)</option>
+                <option value="lan">Red local (otros equipos)</option>
+              </select>
+            </div>
+            {lan && (
+              <div className="field" style={{ minWidth: 260, flex: 1 }}>
+                <label title="El nombre o la IP con que lo llaman los otros equipos; cualquier otro Host se rechaza">
+                  Nombres con que lo llaman (IP o nombre de este equipo)
+                </label>
+                <input
+                  className="input mono"
+                  placeholder="192.168.1.10, servidor.lan"
+                  value={allowedHosts}
+                  onChange={(e) => setAllowedHosts(e.target.value)}
+                />
+              </div>
+            )}
             <button
               className="btn"
               type="button"
-              disabled={busy || port === status?.config.port}
-              onClick={() => run(() => api.setGatewayConfig({ enabled: !!status?.config.enabled, host: '127.0.0.1', port }))}
+              disabled={busy || !listenChanged}
+              onClick={() => run(() => api.setGatewayConfig({ enabled: !!status?.config.enabled, ...listenConfig() }))}
             >
-              <Save size={14} /> Guardar puerto
+              <Save size={14} /> Guardar
             </button>
             <button
               type="button"
@@ -441,9 +558,15 @@ export const RouterPage: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-            <span className="pill">
-              <Lock size={12} /> Solo escucha en este equipo (127.0.0.1)
-            </span>
+            {savedLan ? (
+              <span className="pill warn" title="Cada equipo necesita su clave. Las peticiones viajan sin cifrar por la red local: úsalo sólo entre equipos de la compañía.">
+                <Network size={12} /> Escucha en la red local: {(status?.config.allowed_hosts || []).join(', ') || 'sin nombres permitidos'}
+              </span>
+            ) : (
+              <span className="pill">
+                <Lock size={12} /> Solo escucha en este equipo (127.0.0.1)
+              </span>
+            )}
             <span className={`pill ${status?.local_engine.running ? 'ok' : ''}`}>
               Motor local: {status?.local_engine.running ? status.local_engine.model : 'parado'}
             </span>
@@ -532,54 +655,108 @@ export const RouterPage: React.FC = () => {
           </table>
         </div>
 
+        {catalog.some((c) => c.featured) && (
+          <div className="field" style={{ marginBottom: 10 }}>
+            <label>1. Elige el proveedor</label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {catalog
+                .filter((c) => c.featured)
+                .map((c) => (
+                  <button
+                    key={c.provider}
+                    type="button"
+                    className={`btn btn-sm ${backends.some((b) => b.provider === c.provider) ? 'btn-primary' : ''}`}
+                    disabled={editing}
+                    title={`${c.base_url} · API ${FORMAT_LABEL[c.api_format]}${backends.some((b) => b.provider === c.provider) ? ' · ya añadido' : ''}`}
+                    onClick={() => {
+                      // Already added: open it to change its key instead of adding a copy.
+                      const existing = backends.find((b) => b.provider === c.provider)
+                      if (existing) editBackend(existing)
+                      else applyTemplate(c.provider)
+                    }}
+                  >
+                    {c.name}
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
         <div className="field" style={{ marginBottom: 10 }}>
           <label>
-            Partir de un proveedor conocido ({catalog.length} en el catálogo: registro de OmniRoute y servidores
-            locales)
+            Otro proveedor ({catalog.length} en el catálogo, también servidores de tu red) o{' '}
+            <button
+              type="button"
+              className="link-button"
+              disabled={editing}
+              onClick={() => {
+                setDraft(EMPTY_BACKEND)
+                setDraftModels('')
+                setKeyPlaceholder('(si la pide)')
+                setCustom(true)
+              }}
+              style={{ background: 'none', border: 'none', color: 'var(--cyan)', cursor: 'pointer', padding: 0, font: 'inherit' }}
+            >
+              un endpoint que no está en la lista
+            </button>
           </label>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input
-              className="input"
-              style={{ maxWidth: 260 }}
-              placeholder="Buscar proveedor o modelo…"
-              value={catalogQuery}
-              disabled={editing}
-              onChange={(e) => setCatalogQuery(e.target.value)}
-            />
-            <select
-              className="input"
-              style={{ flex: 1, minWidth: 260 }}
-              value=""
-              onChange={(e) => applyTemplate(e.target.value)}
-              disabled={editing}
-            >
-              <option value="">
-                — Elegir plantilla ({catalogMatches.length}
-                {catalogQuery ? ' coincidencias' : ''}) —
-              </option>
-              <optgroup label="Servidores locales (privados)">
-                {catalogMatches
-                  .filter((c) => c.category === 'local')
-                  .map((c) => (
-                    <option key={c.provider} value={c.provider}>
-                      {c.name}
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label="En la nube (públicos)">
-                {catalogMatches
-                  .filter((c) => c.category === 'remote')
-                  .map((c) => (
-                    <option key={c.provider} value={c.provider}>
-                      {c.name} · {FORMAT_LABEL[c.api_format]}
-                      {c.models.length ? ` · ${c.models.length} modelos` : ''}
-                    </option>
-                  ))}
-              </optgroup>
-            </select>
+            <ProviderPicker catalog={catalog} disabled={editing} onPick={applyTemplate} />
           </div>
         </div>
 
+        {chosen && (
+        <div
+          style={{
+            padding: 14,
+            borderRadius: 12,
+            border: '1px solid var(--border-strong, rgba(255,255,255,0.16))',
+            background: 'rgba(34, 211, 238, 0.04)',
+            marginBottom: 10,
+          }}
+        >
+          <div style={{ display: 'flex', gap: 10, alignItems: 'baseline', flexWrap: 'wrap', marginBottom: 10 }}>
+            <strong>{draft.name || draft.id || 'Endpoint propio'}</strong>
+            {draft.base_url && <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>{draft.base_url}</span>}
+            {draft.base_url && <PrivacyPill privacy={draft.privacy} />}
+          </div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+            <div className="field" style={{ flex: 1, minWidth: 280, marginBottom: 0 }}>
+              <label>2. Su clave de API {editing ? '(vacía o enmascarada = conservar la actual)' : ''}</label>
+              <input
+                className="input mono"
+                type="password"
+                autoComplete="off"
+                placeholder={keyPlaceholder}
+                value={draft.api_key}
+                onChange={(e) => setDraft((d) => ({ ...d, api_key: e.target.value }))}
+              />
+            </div>
+            <button
+              className="btn btn-primary"
+              type="button"
+              disabled={busy || !draft.id.trim() || !draft.base_url.trim() || (needsKey && !editing && !draft.api_key.trim())}
+              title={
+                !draft.id.trim() || !draft.base_url.trim()
+                  ? 'Falta el id o la URL (en Opciones avanzadas)'
+                  : needsKey && !editing && !draft.api_key.trim()
+                    ? 'Este proveedor necesita su clave de API'
+                    : undefined
+              }
+              onClick={saveBackend}
+            >
+              {editing ? <Save size={14} /> : <Plus size={14} />} {editing ? 'Guardar' : '3. Añadir'}
+            </button>
+            <button className="btn" type="button" onClick={resetForm}>
+              Cancelar
+            </button>
+          </div>
+
+        <details open={custom || undefined} style={{ marginTop: 12 }}>
+          <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)', fontSize: 13 }}>
+            Opciones avanzadas: id, URL, modelos, formato, privacidad, tarifa…
+          </summary>
+          <div style={{ marginTop: 10 }}>
         <div className="two-col">
           <div className="field">
             <label>Id (minúsculas, sin espacios)</label>
@@ -607,17 +784,6 @@ export const RouterPage: React.FC = () => {
               placeholder="https://openrouter.ai/api/v1"
               value={draft.base_url}
               onChange={(e) => setDraft((d) => ({ ...d, base_url: e.target.value }))}
-            />
-          </div>
-          <div className="field">
-            <label>Clave de API {editing ? '(vacía o enmascarada = conservar la actual)' : ''}</label>
-            <input
-              className="input mono"
-              type="password"
-              autoComplete="off"
-              placeholder={keyPlaceholder}
-              value={draft.api_key}
-              onChange={(e) => setDraft((d) => ({ ...d, api_key: e.target.value }))}
             />
           </div>
           <div className="field">
@@ -663,6 +829,16 @@ export const RouterPage: React.FC = () => {
             </select>
           </div>
         </div>
+        <div style={{ marginTop: 10 }}>
+          <div className="section-subtitle" style={{ marginBottom: 6 }}>
+            Tarifa, para el registro de consumo (su precio de lista; todo a 0 = gratis)
+          </div>
+          <TariffFields
+            tariff={draft.tariff ?? EMPTY_TARIFF}
+            currency={currency}
+            onChange={(tariff) => setDraft((d) => ({ ...d, tariff }))}
+          />
+        </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
           <label
             className="toggle-row"
@@ -684,44 +860,32 @@ export const RouterPage: React.FC = () => {
               onChange={(e) => setDraft((d) => ({ ...d, enabled: e.target.checked }))}
             />
           </label>
-          <button
-            className="btn btn-primary"
-            type="button"
-            disabled={busy || !draft.id.trim() || !draft.base_url.trim()}
-            onClick={saveBackend}
-          >
-            {editing ? <Save size={14} /> : <Plus size={14} />} {editing ? 'Guardar backend' : 'Añadir backend'}
-          </button>
-          {editing && (
-            <button
-              className="btn"
-              type="button"
-              onClick={() => {
-                setDraft(EMPTY_BACKEND)
-                setDraftModels('')
-                setEditing(false)
-              }}
-            >
-              Cancelar
-            </button>
-          )}
         </div>
+          </div>
+        </details>
+        </div>
+        )}
       </div>
 
       <ContextCard onError={setError} />
+      </>)}
 
-      {/* ── Clientes ───────────────────────────────────────────────── */}
+      {showUsers && <UsersCard clients={clients} onChanged={refresh} onError={setError} />}
+
+      {/* ── Agentes y aplicaciones (claves sin persona) ────────────── */}
+      {showUsers && (
       <div className="card">
         <div className="card-header">
           <div>
             <h3 className="card-title">
               <KeyRound size={16} color="var(--cyan)" />
-              Clientes
+              Agentes y aplicaciones
             </h3>
             <p className="section-subtitle">
-              Cada agente usa su propia clave (<span className="mono">Authorization: Bearer omk_…</span>). Un cliente
-              marcado <strong>NDA</strong> solo llega a backends privados, pida lo que pida. Los botones «Configurar en
-              OpenCode / DeepSeek Harness» del Monitor crean su cliente automáticamente cuando el router está activo.
+              Claves de programas, no de personas: el agente de la plataforma, scripts o los clientes que crean los
+              botones «Configurar en OpenCode / DeepSeek Harness» del Monitor
+              (<span className="mono">Authorization: Bearer omk_…</span>). Una clave <strong>NDA</strong> solo llega a
+              backends privados, pida lo que pida. Las de las personas están en «Usuarios».
             </p>
           </div>
         </div>
@@ -757,6 +921,7 @@ export const RouterPage: React.FC = () => {
               <tr>
                 <th>Id</th>
                 <th>Nombre</th>
+                <th>Persona</th>
                 <th>Clave</th>
                 <th>NDA</th>
                 <th>Proyecto (contexto)</th>
@@ -764,17 +929,20 @@ export const RouterPage: React.FC = () => {
               </tr>
             </thead>
             <tbody>
-              {clients.length === 0 && (
+              {apps.length === 0 && (
                 <tr>
-                  <td colSpan={6} style={{ color: 'var(--text-muted)' }}>
-                    Ningún cliente todavía: sin clave, el router rechaza todas las peticiones.
+                  <td colSpan={7} style={{ color: 'var(--text-muted)' }}>
+                    Ninguna clave de programa todavía.
                   </td>
                 </tr>
               )}
-              {clients.map((c) => (
+              {apps.map((c) => (
                 <tr key={c.id}>
                   <td className="mono">{c.id}</td>
                   <td>{c.name || '—'}</td>
+                  <td>
+                    <PersonCell client={c} busy={busy} onSave={(person) => run(() => api.updateGatewayClient(c.id, { person }))} />
+                  </td>
                   <td className="mono" style={{ fontSize: 12 }}>{c.key_hint}</td>
                   <td>
                     <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
@@ -827,6 +995,15 @@ export const RouterPage: React.FC = () => {
               onChange={(e) => setNewClient((c) => ({ ...c, name: e.target.value }))}
             />
           </div>
+          <div className="field" style={{ minWidth: 160 }} title="A quién se atribuye su consumo">
+            <label>Persona</label>
+            <input
+              className="input"
+              maxLength={80}
+              value={newClient.person}
+              onChange={(e) => setNewClient((c) => ({ ...c, person: e.target.value }))}
+            />
+          </div>
           <label className="toggle-row" style={{ gap: 10 }}>
             <span>NDA (solo backends privados)</span>
             <input
@@ -841,13 +1018,17 @@ export const RouterPage: React.FC = () => {
         </div>
       </div>
 
+      )}
+
       {/* ── Actividad ──────────────────────────────────────────────── */}
+      {showProviders && (
       <div className="card">
         <div className="card-header">
           <div>
             <h3 className="card-title">Actividad reciente</h3>
             <p className="section-subtitle">
-              Últimas 200 peticiones: solo metadatos. El contenido de los prompts y las respuestas nunca se guarda.
+              Últimas 200 peticiones: solo metadatos, tokens y coste. El contenido de los prompts y las respuestas nunca
+              se guarda.
             </p>
           </div>
         </div>
@@ -864,12 +1045,14 @@ export const RouterPage: React.FC = () => {
                 <th>NDA</th>
                 <th>Estado</th>
                 <th style={{ textAlign: 'right' }}>ms</th>
+                <th style={{ textAlign: 'right' }}>Tokens (entrada / salida)</th>
+                <th style={{ textAlign: 'right' }}>Coste</th>
               </tr>
             </thead>
             <tbody>
               {recent.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ color: 'var(--text-muted)' }}>
+                  <td colSpan={11} style={{ color: 'var(--text-muted)' }}>
                     Sin peticiones todavía.
                   </td>
                 </tr>
@@ -892,12 +1075,26 @@ export const RouterPage: React.FC = () => {
                     </span>
                   </td>
                   <td className="mono" style={{ textAlign: 'right', fontSize: 12 }}>{r.ms}</td>
+                  <td
+                    className="mono"
+                    style={{ textAlign: 'right', fontSize: 12 }}
+                    title={r.estimated ? 'El backend no informó del uso: estimado' : undefined}
+                  >
+                    {r.prompt_tokens || r.output_tokens ? `${r.prompt_tokens ?? 0} / ${r.output_tokens ?? 0}${r.estimated ? ' ~' : ''}` : '—'}
+                  </td>
+                  <td className="mono" style={{ textAlign: 'right', fontSize: 12 }}>
+                    {formatCost(r.cost, r.currency || currency)}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </div>
+
+      )}
+
+      {showUsage && <UsageCard onError={setError} />}
     </>
   )
 }

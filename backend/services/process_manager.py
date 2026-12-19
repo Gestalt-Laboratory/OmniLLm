@@ -12,19 +12,32 @@ from collections import deque
 from pathlib import Path
 from typing import Optional
 
+import json
+
 import httpx
 import psutil
 
 from backend.engines import get_adapter
 from backend.models import AppSettings, LaunchConfig, ServerState
-from micro_harness.secrets import mask_secret, redact_secrets_in_text
+from micro_harness.secrets import SecretStore, mask_secret, redact_secrets_in_text, write_private_text
+
+#: Secret-store entry with the key of the engine OmniLLm launched last (its state file never holds it).
+ACTIVE_KEY_SECRET = "engine:active_api_key"
 
 
 class ProcessManager:
     """Starts, monitors, and cleanly stops the active inference engine server."""
 
-    def __init__(self, runtime_dir: Path) -> None:
+    def __init__(
+        self, runtime_dir: Path, state_file: Optional[Path] = None, secrets: Optional[SecretStore] = None
+    ) -> None:
+        """``state_file`` remembers the engine OmniLLm launched (without its key, which goes to ``secrets``) so a
+        restarted OmniLLm adopts it if it's still answering (``adopt``) instead of reporting it stopped."""
         self.runtime_dir = runtime_dir
+        self.state_file = state_file
+        self._secrets = secrets
+        # An engine found running at startup (adopted): its process, if it's still there, to stop it.
+        self._adopted_pid: Optional[int] = None
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
         self._state = ServerState(status="stopped")
@@ -210,8 +223,87 @@ class ProcessManager:
                 config=config,
             )
 
+        self._remember()
         threading.Thread(target=self._read_output, args=(proc,), daemon=True).start()
         return self.get_state()
+
+    # ── the engine across OmniLLm restarts ────────────────────────────────────
+    def _remember(self) -> None:
+        """Write what a restarted OmniLLm needs to adopt this engine; its key goes to the secret store."""
+        if self.state_file is None:
+            return
+        with self._lock:
+            st = self._state.model_copy(deep=True)
+        key = st.config.api_key if st.config else ""
+        if st.config:
+            st.config.api_key = ""
+        try:
+            write_private_text(self.state_file, st.model_dump_json(indent=2) + "\n")
+            if self._secrets is not None:
+                if key:
+                    self._secrets.set_secret(ACTIVE_KEY_SECRET, key)
+                else:
+                    self._secrets.delete_secret(ACTIVE_KEY_SECRET)
+        except Exception as exc:  # noqa: BLE001 - never fails a launch
+            self._emit_log(f"[omnillm] AVISO: no se pudo recordar el motor para adoptarlo tras un reinicio: {exc}")
+
+    def _forget(self) -> None:
+        if self.state_file is None:
+            return
+        try:
+            self.state_file.unlink(missing_ok=True)
+            if self._secrets is not None:
+                self._secrets.delete_secret(ACTIVE_KEY_SECRET)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def adopt(self, settings: AppSettings, timeout: float = 3.0) -> bool:
+        """At startup: if the engine launched before this OmniLLm started still answers on its health URL, follow
+        it (as a background server) instead of reporting it stopped. Its key comes back from the secret store or,
+        for a Strata preset, from Strata itself. True if adopted."""
+        if self.state_file is None or not self.state_file.is_file():
+            return False
+        try:
+            saved = ServerState.model_validate(json.loads(self.state_file.read_text(encoding="utf-8")))
+        except Exception:  # noqa: BLE001 - a damaged file: nothing to adopt
+            self._forget()
+            return False
+        if not saved.health_url or not saved.engine or saved.status not in ("starting", "loading", "running"):
+            self._forget()
+            return False
+        try:
+            r = httpx.get(saved.health_url, timeout=timeout)
+            alive = r.status_code == 200
+            data = r.json() if alive else {}
+        except Exception:  # noqa: BLE001
+            alive, data = False, {}
+        if not alive:
+            self._forget()
+            return False
+        loading = isinstance(data, dict) and (
+            (data.get("loading") is True and data.get("loaded") is False) or data.get("status") == "loading model"
+        )
+        if saved.config is not None:
+            key = self._secrets.get_secret(ACTIVE_KEY_SECRET) if self._secrets is not None else ""
+            if not key:
+                try:
+                    key = get_adapter(saved.engine).resolve_api_key(saved.config, settings)
+                except Exception:  # noqa: BLE001
+                    key = ""
+            saved.config.api_key = key
+        pid = saved.pid if saved.pid and psutil.pid_exists(saved.pid) else None
+        saved.status = "loading" if loading else "running"
+        saved.error = ""
+        with self._lock:
+            self._state = saved
+            self._proc = None
+            self._detached = True
+            self._detached_misses = 0
+            self._adopted_pid = pid
+            self._current_settings = settings
+            self._active_secrets = {s for s in ((saved.config.api_key if saved.config else ""), settings.hf_token) if s}
+        self._emit_log(f"[omnillm] Motor en marcha adoptado tras el reinicio: {saved.model_name or saved.engine} ({saved.api_url}).")
+        return True
 
     def _read_output(self, proc: subprocess.Popen[str]) -> None:
         if proc.stdout is not None:
@@ -260,6 +352,13 @@ class ProcessManager:
                     else:
                         self._state.status = "stopped"
                     self._state.pid = None
+                    gone = True
+                else:
+                    gone = False
+            else:
+                gone = False
+        if gone:
+            self._forget()
 
     def stop_engine(self, settings: Optional[AppSettings] = None) -> ServerState:
         cfg: Optional[LaunchConfig] = None
@@ -267,10 +366,32 @@ class ProcessManager:
             proc = self._proc
             cfg = self._state.config
             prev_engine = self._state.engine
+            adopted_pid = self._adopted_pid
             self._state.status = "stopped"
             self._state.pid = None
             self._proc = None
             self._detached = False
+            self._adopted_pid = None
+        self._forget()
+        if proc is None and adopted_pid and psutil.pid_exists(adopted_pid):
+            # An engine adopted after a restart: no Popen, but its process (and its children) can be stopped.
+            self._emit_log(f"[omnillm] Deteniendo el motor adoptado (PID {adopted_pid})...")
+            try:
+                parent = psutil.Process(adopted_pid)
+                family = [*parent.children(recursive=True), parent]
+                for ps in family:
+                    try:
+                        ps.terminate()
+                    except Exception:
+                        pass
+                _, alive = psutil.wait_procs(family, timeout=4)
+                for ps in alive:
+                    try:
+                        ps.kill()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
         if prev_engine and (settings or self._current_settings):
             try:
@@ -348,7 +469,9 @@ class ProcessManager:
             if self._detached_misses < 3:
                 return
             self._detached = False
+            self._adopted_pid = None
             self._state.status = "stopped"
+        self._forget()
         self._emit_log("[omnillm] El servidor en segundo plano dejó de responder.")
 
     async def _health_poll_loop(self) -> None:

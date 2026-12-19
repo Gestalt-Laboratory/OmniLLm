@@ -9,6 +9,16 @@ import {
   AppSettings,
   ClientConfigResult,
   ClientsStatus,
+  CkGovernanceInfo,
+  CkJobInfo,
+  CkProjectContextStatus,
+  CkProjectSummary,
+  CkRequirementsOverview,
+  CkSessionItem,
+  CkVaultInspect,
+  CkVaultNoteDetail,
+  ContextKernelConfig,
+  ContextKernelStatus,
   DownloadTask,
   EngineCompatibleModelsResponse,
   EngineId,
@@ -27,6 +37,10 @@ import {
   GatewayContextTest,
   GatewayRecentEntry,
   GatewayStatus,
+  GatewayHubProject,
+  GatewayUsageGroup,
+  GatewayUsageSettings,
+  GatewayUsageSummary,
   FSBrowseResponse,
   HFQuantOption,
   HFSearchResult,
@@ -42,9 +56,27 @@ import {
   UpdateState,
   WorkspaceTrustInfo,
 } from './types'
+import { withBase } from './base'
+
+/** Filters of the usage ledger (dates as YYYY-MM-DD, both included). */
+export interface UsageFilters {
+  since?: string
+  until?: string
+  person?: string
+  project?: string
+  client?: string
+  model?: string
+  backend?: string
+}
+
+function usageQuery(params: UsageFilters & { group_by?: string }): string {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, v)
+  return q.toString()
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(withBase(url), {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   })
@@ -222,7 +254,7 @@ export const api = {
   deleteGatewayBackend: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
-  createGatewayClient: (body: { id: string; name: string; nda: boolean }) =>
+  createGatewayClient: (body: { id: string; name: string; nda: boolean; person?: string }) =>
     request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),
   getGatewayContext: () => request<GatewayContextSettings>('/api/gateway/context'),
   saveGatewayContext: (body: {
@@ -235,12 +267,29 @@ export const api = {
     request<GatewayContextTest>('/api/gateway/context/test', { method: 'POST', body: JSON.stringify({ engine, project }) }),
   updateGatewayClient: (
     id: string,
-    body: { name?: string; nda?: boolean; ck_project?: string; ck_engine?: GatewayCkEngine; ck_specs?: boolean },
+    body: {
+      name?: string
+      nda?: boolean
+      ck_project?: string
+      ck_engine?: GatewayCkEngine
+      ck_specs?: boolean
+      person?: string
+      ck_projects?: string[]
+    },
   ) =>
     request<GatewayClient>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteGatewayClient: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayRecent: () => request<GatewayRecentEntry[]>('/api/gateway/recent'),
+  getGatewayHubProjects: () => request<GatewayHubProject[]>('/api/gateway/projects'),
+  rotateGatewayClient: (id: string) =>
+    request<GatewayClientCreated>(`/api/gateway/clients/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
+  getGatewayUsage: (groupBy: GatewayUsageGroup[], filters: UsageFilters = {}) =>
+    request<GatewayUsageSummary>(`/api/gateway/usage?${usageQuery({ ...filters, group_by: groupBy.join(',') })}`),
+  gatewayUsageCsvUrl: (filters: UsageFilters = {}) => withBase(`/api/gateway/usage.csv?${usageQuery(filters)}`),
+  getGatewayUsageSettings: () => request<GatewayUsageSettings>('/api/gateway/usage/settings'),
+  setGatewayUsageSettings: (s: GatewayUsageSettings) =>
+    request<GatewayUsageSettings>('/api/gateway/usage/settings', { method: 'PUT', body: JSON.stringify(s) }),
   configureClient: (client: ExternalClientId) =>
     request<ClientConfigResult>(`/api/clients/configure/${client}`, { method: 'POST' }),
 
@@ -343,6 +392,99 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(prefs),
     }),
+
+  // Context Kernel (managed services + ck-hub proxy)
+  getCkStatus: () => request<ContextKernelStatus>('/api/context-kernel/status'),
+  saveCkConfig: (cfg: ContextKernelConfig) =>
+    request<ContextKernelStatus>('/api/context-kernel/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  startCk: () => request<ContextKernelStatus>('/api/context-kernel/start', { method: 'POST' }),
+  stopCk: () => request<ContextKernelStatus>('/api/context-kernel/stop', { method: 'POST' }),
+  rotateCkTokens: () => request<ContextKernelStatus>('/api/context-kernel/rotate-tokens', { method: 'POST' }),
+  getCkLogs: () =>
+    request<{ hub: string[]; normal_engine: string[]; confidential_engine: string[] }>('/api/context-kernel/logs'),
+  listCkProjects: () => request<{ items: CkProjectSummary[]; count: number }>('/api/context-kernel/hub/projects'),
+  createCkProject: (body: {
+    name: string
+    repo_path: string
+    vault_path?: string
+    domain?: string
+    embeddings?: string
+    confidential?: boolean
+    description?: string
+  }) =>
+    request<CkProjectSummary>('/api/context-kernel/hub/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteCkProject: (projectId: string) =>
+    request<{ deleted: boolean; project_id: string }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}`,
+      { method: 'DELETE' },
+    ),
+  getCkProjectStatus: (projectId: string) =>
+    request<CkProjectContextStatus>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/status`),
+  startCkIngest: (projectId: string, action: 'scan' | 'drift' | 'queue', llm = false) =>
+    request<CkJobInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/ingest`, {
+      method: 'POST',
+      body: JSON.stringify({ action, llm }),
+    }),
+  startCkReindex: (projectId: string, confirm = false) =>
+    request<CkJobInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/index`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm }),
+    }),
+  getCkJob: (jobId: string) => request<CkJobInfo>(`/api/context-kernel/hub/jobs/${encodeURIComponent(jobId)}`),
+  getCkProjectVault: (projectId: string) =>
+    request<CkVaultInspect>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/vault`),
+  getCkProjectVaultNote: (projectId: string, noteId: string) =>
+    request<CkVaultNoteDetail>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/vault/note/${encodeURIComponent(noteId)}`,
+    ),
+  getCkProjectGovernance: (projectId: string) =>
+    request<CkGovernanceInfo>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/governance`),
+  syncCkProjectRules: (projectId: string, checkOnly = false) =>
+    request<{ in_sync: boolean; updated: string[]; drifted: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/rules/sync`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ check_only: checkOnly }),
+      },
+    ),
+  getCkProjectRequirements: (projectId: string) =>
+    request<CkRequirementsOverview>(`/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/requirements`),
+  approveCkRequirementsChange: (projectId: string, changeId: string, approvedBy: string) =>
+    request<{ requirements: CkRequirementsOverview }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/requirements/changes/${encodeURIComponent(changeId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved_by: approvedBy }),
+      },
+    ),
+  listCkProjectSessions: (projectId: string, q = '') => {
+    const params = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''
+    return request<{ items: CkSessionItem[]; count: number }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions${params}`,
+    )
+  },
+  syncCkProjectSessions: (projectId: string) =>
+    request<{ session_ids: string[]; errors: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions/sync`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ materialize: true }),
+      },
+    ),
+  createCkSessionHandoff: (projectId: string, sessionId: string, targetAgent = 'opencode', tokenBudget = 2000) =>
+    request<{ prompt_briefing?: string; governance?: Record<string, unknown>; files_touched?: string[] }>(
+      `/api/context-kernel/hub/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/handoff`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ target_agent: targetAgent, token_budget: tokenBudget }),
+      },
+    ),
 }
 
 export function formatBytes(bytes: number): string {
@@ -366,5 +508,5 @@ export function formatCompactNumber(n: number): string {
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}${path}`
+  return `${proto}//${window.location.host}${withBase(path)}`
 }

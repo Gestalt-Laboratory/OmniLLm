@@ -52,6 +52,10 @@ def platform_key() -> Literal["windows", "darwin", "linux"]:
 
 
 def default_data_dir() -> Path:
+    # Where the Plataforma (or anyone embedding OmniLLm) keeps its data; it wins over every default.
+    override = os.environ.get("OMNILLM_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
     if is_frozen():
         plat = platform_key()
         if plat == "windows":

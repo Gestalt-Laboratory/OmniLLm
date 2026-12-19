@@ -10,6 +10,10 @@ Model names a client can use:
 A confidential request (an ``nda`` client, or the ``X-OmniLLm-Confidencial``
 header, which can only tighten) never reaches a ``publico`` backend: it fails
 with 403 instead of falling back.
+
+The stored ``privado`` label is not trusted on its own (it may predate the
+check in the management API): a target is private only if its URL is
+(``privacy.is_private_url``) and its model is not one Ollama runs in its cloud.
 """
 from __future__ import annotations
 
@@ -22,8 +26,10 @@ from backend.gateway.models import (
     GatewayBackend,
     ModelEntry,
     RouteError,
+    Privacy,
     RouteTarget,
 )
+from backend.gateway.privacy import is_cloud_model, is_private_url
 
 CONFIDENTIAL_HEADER = "x-omnillm-confidencial"
 _TRUE = frozenset({"1", "true", "si", "sí", "yes", "on"})
@@ -32,6 +38,19 @@ NDA_REFUSAL = (
     "[confidencial] Esta petición es confidencial (NDA) y el modelo pedido está en un "
     "backend público. Usa un modelo de un backend privado (el motor local u otro servidor propio)."
 )
+
+
+NDA_CLOUD_MODEL_REFUSAL = (
+    "[confidencial] Esta petición es confidencial (NDA) y el modelo pedido («{model}») se ejecuta en la nube "
+    "de Ollama, no en este equipo. Usa un modelo local."
+)
+
+
+def effective_privacy(declared: Privacy, base_url: str, model: str = "") -> Privacy:
+    """``privado`` only if declared so, its URL is private and the model is not an Ollama cloud model."""
+    if declared != "privado" or not is_private_url(base_url) or is_cloud_model(model):
+        return "publico"
+    return "privado"
 
 
 def is_confidential(client_nda: bool, header_value: Optional[str]) -> bool:
@@ -55,7 +74,7 @@ def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: s
         base_url=f"{engine.base_url.rstrip('/')}/v1",
         api_format="openai",
         api_key=engine.api_key,
-        privacy="privado",
+        privacy=effective_privacy("privado", engine.base_url, upstream or engine.model),
         upstream_model=upstream or engine.model,
         public_model=public_model,
         context_window=engine.context_window,
@@ -70,11 +89,12 @@ def _backend_target(backend: GatewayBackend, upstream: str, public_model: str) -
         api_format=backend.api_format,
         api_key=backend.api_key,
         extra_headers=dict(backend.extra_headers),
-        privacy=backend.privacy,
+        privacy=effective_privacy(backend.privacy, backend.base_url, upstream),
         upstream_model=upstream,
         public_model=public_model,
         context_window=backend.context_window,
         reasoning_content_echo=backend.reasoning_content_echo,
+        auth=backend.auth,
     )
 
 
@@ -108,14 +128,14 @@ def resolve_route(
         candidates: list[RouteTarget] = []
         if engine is not None and requested == engine.model:
             candidates.append(_local_target(engine, requested))
-        ordered = sorted(enabled, key=lambda b: 0 if b.privacy == "privado" else 1)
+        ordered = sorted(enabled, key=lambda b: 0 if effective_privacy(b.privacy, b.base_url) == "privado" else 1)
         for b in ordered:
             if requested in b.models:
                 candidates.append(_backend_target(b, requested, requested))
         if confidential:
             private = [c for c in candidates if c.privacy == "privado"]
             if not private and candidates:
-                raise RouteError(403, "confidential_violation", NDA_REFUSAL)
+                _refuse_confidential(candidates[0])
             candidates = private
         if not candidates:
             raise RouteError(
@@ -126,8 +146,14 @@ def resolve_route(
         target = candidates[0]
 
     if confidential and target.privacy != "privado":
-        raise RouteError(403, "confidential_violation", NDA_REFUSAL)
+        _refuse_confidential(target)
     return target
+
+
+def _refuse_confidential(target: RouteTarget) -> None:
+    if is_cloud_model(target.upstream_model):
+        raise RouteError(403, "confidential_violation", NDA_CLOUD_MODEL_REFUSAL.format(model=target.upstream_model))
+    raise RouteError(403, "confidential_violation", NDA_REFUSAL)
 
 
 def list_models(
@@ -138,12 +164,13 @@ def list_models(
 ) -> list[ModelEntry]:
     """What a client may ask for; a confidential client only sees private backends."""
     entries: list[ModelEntry] = []
-    if engine is not None:
+    engine_privacy = effective_privacy("privado", engine.base_url, engine.model) if engine is not None else "publico"
+    if engine is not None and not (confidential and engine_privacy != "privado"):
         entries.append(
             ModelEntry(
                 id="omnillm",
                 backend_id=LOCAL_BACKEND_ID,
-                privacy="privado",
+                privacy=engine_privacy,
                 upstream_model=engine.model,
                 alias_of=f"{LOCAL_BACKEND_ID}/{engine.model}",
             )
@@ -152,15 +179,16 @@ def list_models(
             ModelEntry(
                 id=f"{LOCAL_BACKEND_ID}/{engine.model}",
                 backend_id=LOCAL_BACKEND_ID,
-                privacy="privado",
+                privacy=engine_privacy,
                 upstream_model=engine.model,
             )
         )
     for b in backends:
-        if not b.enabled or (confidential and b.privacy != "privado"):
+        if not b.enabled:
             continue
         for m in b.models:
-            entries.append(
-                ModelEntry(id=f"{b.id}/{m}", backend_id=b.id, privacy=b.privacy, upstream_model=m, owned_by=b.id)
-            )
+            privacy = effective_privacy(b.privacy, b.base_url, m)
+            if confidential and privacy != "privado":
+                continue
+            entries.append(ModelEntry(id=f"{b.id}/{m}", backend_id=b.id, privacy=privacy, upstream_model=m, owned_by=b.id))
     return entries

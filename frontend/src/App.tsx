@@ -5,6 +5,7 @@ import {
   CloudDownload,
   Copy,
   Cpu,
+  Database,
   FolderKanban,
   Globe,
   Lock,
@@ -16,12 +17,15 @@ import {
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
 import { UpdateBanner } from './components/UpdateBanner'
+import { ContextKernelPage } from './pages/ContextKernelPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
 import { ModelsPage } from './pages/ModelsPage'
 import { RouterPage } from './pages/RouterPage'
+import { UsageCard } from './pages/RouterUsage'
 import { SettingsPage } from './pages/SettingsPage'
+import { currentBase, withBase } from './base'
 import {
   AppSettings,
   ClientConfigResult,
@@ -37,7 +41,41 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'chat' | 'settings'
+type TabId =
+  | 'monitor'
+  | 'launcher'
+  | 'models'
+  | 'hub'
+  | 'router'
+  | 'providers'
+  | 'users'
+  | 'usage'
+  | 'context-kernel'
+  | 'chat'
+  | 'settings'
+
+// Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
+// owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
+const PARAMS = new URLSearchParams(window.location.search)
+const EMBEDDED = PARAMS.get('embedded') === '1'
+// `usage` (the router's ledger on its own) only embedded: the Plataforma gives it its own section.
+// `providers`, `users` and `usage` split the router page into the Plataforma's sections.
+const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'providers', 'users', 'usage', 'settings']
+
+/** The usage ledger on its own (the Plataforma's «Consumo» section). */
+function UsagePage() {
+  const [error, setError] = useState('')
+  return (
+    <>
+      {error && <div className="alert-banner" style={{ marginBottom: 12 }}>{error}</div>}
+      <UsageCard onError={setError} />
+    </>
+  )
+}
+
+function embeddableTab(value: unknown): TabId | null {
+  return EMBEDDABLE_TABS.includes(value as TabId) ? (value as TabId) : null
+}
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   timestamp: 0,
@@ -61,11 +99,14 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
+  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there. `null`
+  // until /api/app/mode answers, so nothing asks the embedded MicroHarness before knowing it exists.
+  const [serviceMode, setServiceMode] = useState<boolean | null>(null)
   const [appVersion, setAppVersion] = useState('')
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
   const mhFrameRef = useRef<HTMLIFrameElement>(null)
-  const [tab, setTab] = useState<TabId>('monitor')
+  const [tab, setTab] = useState<TabId>(() => (EMBEDDED && embeddableTab(PARAMS.get('tab'))) || 'monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
   const [presets, setPresets] = useState<ModelPreset[]>([])
@@ -126,15 +167,31 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    if (!EMBEDDED) return
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return
+      const payload = ev.data as { type?: string; tab?: string } | null
+      const next = payload?.type === 'plataforma:set-tab' ? embeddableTab(payload.tab) : null
+      if (next) setTab(next)
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [])
+
+  useEffect(() => {
     api
       .getAppMode()
       .then((res) => {
         setAppMode(res.mode)
         setAppVersion(res.version || '')
+        setServiceMode(Boolean(res.service))
         setMhVersion(res.micro_harness_version || '')
         setMhSource(res.micro_harness_source || '')
       })
-      .catch(() => setAppMode('omnillm'))
+      .catch(() => {
+        setAppMode('omnillm')
+        setServiceMode(false)
+      })
   }, [])
 
   useEffect(() => {
@@ -274,10 +331,11 @@ export function App() {
   const gpu0 = latest.gpus[0]
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" style={EMBEDDED ? { gridTemplateColumns: '1fr' } : undefined}>
+      {EMBEDDED ? null : (
       <aside className="sidebar">
         <div className="brand">
-          <img src="/logo-icon.png" alt="OmniLLm" className="brand-logo" />
+          <img src={withBase('/logo-icon.png')} alt="OmniLLm" className="brand-logo" />
           <div>
             <div className="brand-title">OmniLLm</div>
             <div className="brand-sub">Local Multi-Engine Inference</div>
@@ -306,10 +364,16 @@ export function App() {
             <Network size={17} />
             Router
           </button>
-          <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-            <Bot size={17} />
-            MicroHarness
+          <button className={`nav-item ${tab === 'context-kernel' ? 'active' : ''}`} onClick={() => setTab('context-kernel')}>
+            <Database size={17} />
+            Context Kernel
           </button>
+          {serviceMode ? null : (
+            <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
+              <Bot size={17} />
+              MicroHarness
+            </button>
+          )}
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <SettingsIcon size={17} />
             Ajustes
@@ -346,6 +410,7 @@ export function App() {
           )}
         </div>
       </aside>
+      )}
 
       <div className="main-area">
         <header className="topbar">
@@ -356,7 +421,7 @@ export function App() {
             </span>
             {serverState.engine && (
               <span className="pill violet mono">
-                {serverState.engine} · {serverState.model_name || 'sin nombre'}
+                {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
               </span>
             )}
             {serverState.api_url && serverState.status === 'running' && (
@@ -430,8 +495,12 @@ export function App() {
           </div>
         </header>
 
-        <UpdateBanner />
-        <UpdateBanner endpointPrefix="/api/updates/microharness" />
+        {EMBEDDED ? null : (
+          <>
+            <UpdateBanner />
+            {serviceMode === false ? <UpdateBanner endpointPrefix="/api/updates/microharness" /> : null}
+          </>
+        )}
 
         <main className="content-scroll">
           {tab === 'monitor' && (
@@ -488,10 +557,10 @@ export function App() {
             />
           )}
 
-          {tab === 'chat' && (
+          {tab === 'chat' && serviceMode === false && (
             <iframe
               ref={mhFrameRef}
-              src="/micro-harness/?embedded=1"
+              src={withBase(`/micro-harness/?embedded=1&api_base=${encodeURIComponent(currentBase() || '/')}`)}
               title="MicroHarness"
               style={{
                 width: '100%',
@@ -509,11 +578,16 @@ export function App() {
             />
           )}
 
-          {tab === 'router' && <RouterPage />}
+          {tab === 'router' && <RouterPage showUsage={!EMBEDDED} />}
+          {tab === 'providers' && <RouterPage showUsage={false} view="providers" />}
+          {tab === 'users' && <RouterPage showUsage={false} view="users" />}
+          {tab === 'usage' && <UsagePage />}
+          {tab === 'context-kernel' && <ContextKernelPage />}
 
           {tab === 'settings' && (
             <SettingsPage
               settings={settings}
+              serviceMode={serviceMode}
               platformSystem={systemInfo?.platform_system || 'windows'}
               onSave={async (s) => {
                 const updated = await api.saveSettings(s)
