@@ -406,6 +406,8 @@ export interface GatewayBackend {
   reasoning_content_echo: boolean
   /** Its price, for the usage ledger (missing on older servers). */
   tariff?: GatewayTariff
+  /** How its key is sent to an Anthropic-format API (null = x-api-key). */
+  auth?: 'x-api-key' | 'bearer' | null
   enabled: boolean
 }
 
@@ -420,7 +422,17 @@ export interface GatewayCatalogModel {
 }
 
 /** A backend template: OmniRoute's provider registry plus local servers. */
+/** A Context Kernel project, as the router lists it to publish it to users. */
+export interface GatewayHubProject {
+  project_id: string
+  name: string
+  confidential: boolean
+  context_mode: 'libre' | 'ligero' | 'estricto'
+}
+
 export interface GatewayCatalogEntry {
+  /** One of the main LLM API providers, offered first. */
+  featured?: boolean
   provider: string
   name: string
   category: 'local' | 'remote'

@@ -64,8 +64,71 @@ def _context_window(entry: dict[str, Any]) -> Optional[int]:
     return min(sizes) if sizes else None
 
 
+#: The main LLM API providers, offered first («Principales»), in this order.
+FEATURED = (
+    "anthropic", "openai", "gemini", "xai", "openrouter", "opencode", "opencode-anthropic", "opencode-go", "deepseek",
+    "mistral", "groq", "moonshot", "zai",
+)
+
+#: Main providers OmniRoute's registry doesn't list (or lists only through third parties). OpenAI-compatible.
+_EXTRA: tuple[dict[str, Any], ...] = (
+    {
+        "provider": "gemini",
+        "name": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "models": [{"id": "gemini-2.5-pro"}, {"id": "gemini-2.5-flash"}],
+    },
+    # OpenCode's Console inference API (opencode.ai/docs/console/api/inference): one key (Console, `Authorization:
+    # Bearer`) for an OpenAI-compatible and an Anthropic-compatible endpoint; paid models only (the free ones answer
+    # 403 outside OpenCode). The Go plan serves the same paths under /inference/go.
+    {
+        "provider": "opencode",
+        "name": "OpenCode",
+        "base_url": "https://opencode.ai/inference/openai/v1",
+        "models": [{"id": "kimi-k3"}, {"id": "glm-5.3"}, {"id": "minimax-m3"}],
+    },
+    {
+        "provider": "opencode-anthropic",
+        "name": "OpenCode (Claude y Qwen)",
+        "api_format": "anthropic",
+        "auth": "bearer",
+        "base_url": "https://opencode.ai/inference/anthropic",
+        "models": [{"id": "claude-sonnet-5-5"}],
+    },
+    {
+        "provider": "opencode-go",
+        "name": "OpenCode Go",
+        "base_url": "https://opencode.ai/inference/go/openai/v1",
+        "models": [],
+    },
+)
+
+
+def _extra_entry(p: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "api_format": "openai",
+        "auth": "bearer",
+        "requires_api_key": True,
+        "category": "remote",
+        "extra_headers": {},
+        "default_context_length": None,
+        "passthrough_models": True,
+        "requires_reasoning_content_echo": False,
+        **p,
+    }
+
+
 def provider_catalog() -> list[dict[str, Any]]:
+    """Local servers and remote APIs; the main ones (`FEATURED`) first and marked `featured`."""
+    known = list(_omniroute())
+    seen = {p["provider"] for p in known}
+    known += [_extra_entry(p) for p in _EXTRA if p["provider"] not in seen]
     # Remote providers are third-party APIs: never private, whatever the registry file says.
-    remote = [{**p, "privacy": "publico", "context_window": _context_window(p)} for p in _omniroute()]
+    remote = [{**p, "privacy": "publico", "context_window": _context_window(p)} for p in known]
     seen = {p["provider"] for p in remote}
-    return [p for p in _local_servers() if p["provider"] not in seen] + remote
+    entries = [p for p in _local_servers() if p["provider"] not in seen] + remote
+    rank = {pid: i for i, pid in enumerate(FEATURED)}
+    for p in entries:
+        p["featured"] = p["provider"] in rank
+    featured = sorted((p for p in entries if p["featured"]), key=lambda p: rank[p["provider"]])
+    return featured + [p for p in entries if not p["featured"]]

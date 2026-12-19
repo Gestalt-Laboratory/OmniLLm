@@ -191,6 +191,7 @@ def create_app(
             on_local_complete=telemetry.record_generation_complete,
             confidential_project=ck_project_flags.is_confidential,
             project_mode=ck_project_flags.context_mode,
+            nda_project=ck_project_flags.forces_private,
             usage=open_ledger(store.data_dir),
         )
     )
@@ -362,7 +363,10 @@ def create_app(
     if agent_harness is not None:
         app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
-    app.include_router(create_gateway_router(gateway_store, gateway_server, gateway_active_engine), prefix="/api/gateway")
+    app.include_router(
+        create_gateway_router(gateway_store, gateway_server, gateway_active_engine, ck_project_flags.list_projects),
+        prefix="/api/gateway",
+    )
     app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
     if ck_api_router is not None:
         app.include_router(ck_api_router, prefix="/api/ck")
@@ -1041,7 +1045,7 @@ def create_app(
         index_html = ui_root / "index.html"
         if not index_html.is_file():
             raise HTTPException(status_code=503, detail="UI de MicroHarness no disponible")
-        return FileResponse(str(index_html))
+        return FileResponse(str(index_html), headers={"Cache-Control": "no-cache"})
 
     # ── Frontend Static SPA Hosting ───────────────────────────────────────
     if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
@@ -1067,7 +1071,8 @@ def create_app(
             candidate = (dist_root / full_path.lstrip("/\\")).resolve()
             if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(str(candidate))
-            return FileResponse(str(FRONTEND_DIST / "index.html"))
+            # Always revalidated: a cached index.html keeps loading the previous build's bundle after an update.
+            return FileResponse(str(FRONTEND_DIST / "index.html"), headers={"Cache-Control": "no-cache"})
 
     return app
 

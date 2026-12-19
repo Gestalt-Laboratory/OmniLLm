@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
@@ -85,7 +85,10 @@ def create_gateway_router(
     store: GatewayStore,
     server: GatewayServer,
     active_engine: Callable[[], Optional[ActiveEngine]],
+    hub_projects: Optional[Callable[[], Awaitable[list[dict[str, Any]]]]] = None,
 ) -> APIRouter:
+    """``hub_projects`` lists the Context Kernel projects (``HubProjectFlags.list_projects``) that an
+    administrator publishes to each user (their key's ``ck_projects``)."""
     router = APIRouter()
 
     def status() -> dict[str, Any]:
@@ -231,6 +234,24 @@ def create_gateway_router(
         if client is None:
             raise HTTPException(404, "Cliente no encontrado.")
         return client.model_dump(exclude={"key_hash"})
+
+    @router.post("/clients/{client_id}/rotate")
+    async def rotate_client(client_id: str) -> dict[str, Any]:
+        """A new key for a user (the old one stops working); name, person, NDA and projects stay."""
+        current = next((c for c in store.list_clients() if c.id == client_id), None)
+        if current is None:
+            raise HTTPException(404, "Cliente no encontrado.")
+        client, key = store.rotate_client(client_id, name=current.name)  # keeps person, NDA and projects
+        return {**client.model_dump(exclude={"key_hash"}), "key": key, "note": "Guarda la clave: no se volverá a mostrar."}
+
+    @router.get("/projects")
+    async def list_hub_projects() -> list[dict[str, Any]]:
+        if hub_projects is None:
+            raise HTTPException(503, "No hay hub de Context Kernel configurado.")
+        try:
+            return await hub_projects()
+        except Exception as exc:  # noqa: BLE001 - HubUnavailable and the like
+            raise HTTPException(503, f"No se pudo leer el hub: {exc}") from exc
 
     @router.delete("/clients/{client_id}")
     async def delete_client(client_id: str) -> dict[str, bool]:

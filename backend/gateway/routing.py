@@ -94,6 +94,7 @@ def _backend_target(backend: GatewayBackend, upstream: str, public_model: str) -
         public_model=public_model,
         context_window=backend.context_window,
         reasoning_content_echo=backend.reasoning_content_echo,
+        auth=backend.auth,
     )
 
 

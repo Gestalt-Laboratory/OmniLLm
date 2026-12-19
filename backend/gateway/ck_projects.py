@@ -38,6 +38,7 @@ class HubProjectFlags:
         self._ttl_s = ttl_s
         self._clock = clock
         self._cache: Optional[tuple[float, str, dict[str, tuple[bool, str]]]] = None
+        self._items: list[dict[str, Any]] = []
         self._lock = asyncio.Lock()
 
     async def _fetch(self, base: str) -> dict[str, tuple[bool, str]]:
@@ -59,6 +60,12 @@ class HubProjectFlags:
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             raise HubUnavailable("ck-hub devolvió una lista de proyectos inesperada.")
+        self._items = [
+            {"project_id": i["project_id"], "name": str(i.get("name") or i["project_id"]),
+             "confidential": i.get("confidential") is not False,
+             "context_mode": i.get("context_mode") if i.get("context_mode") in ("ligero", "estricto") else "libre"}
+            for i in items if isinstance(i, dict) and isinstance(i.get("project_id"), str)
+        ]
         flags: dict[str, tuple[bool, str]] = {}
         for item in items:
             if isinstance(item, dict) and isinstance(item.get("project_id"), str):
@@ -79,6 +86,21 @@ class HubProjectFlags:
             if self._cache is None or self._cache[0] <= now or self._cache[1] != base:
                 self._cache = (now + self._ttl_s, base, await self._fetch(base))
             return self._cache[2]
+
+    async def list_projects(self) -> list[dict[str, Any]]:
+        """Every project of the hub (id, name, NDA, context mode), for publishing projects to users."""
+        await self._projects()
+        return list(self._items)
+
+    async def forces_private(self, project: str) -> bool:
+        """Whether a request naming ``project`` must only reach private backends: the hub marks it NDA, or the hub is
+        configured but can't be read (fail closed). Without a hub at all nothing is known: False."""
+        if not (self._hub_url() or "").strip():
+            return False
+        try:
+            return await self.is_confidential(project)
+        except HubUnavailable:
+            return True
 
     async def is_confidential(self, project: str) -> bool:
         """True if ``project`` is confidential; :class:`HubUnavailable` if the hub can't say."""

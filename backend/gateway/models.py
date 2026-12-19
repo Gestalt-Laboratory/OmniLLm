@@ -71,6 +71,9 @@ class GatewayBackend(BaseModel):
     reasoning_content_echo: bool = False
     #: Its price, for the usage ledger (``backend.gateway.usage``); all zero = free.
     tariff: Tariff = Field(default_factory=Tariff)
+    #: How its key is sent to an Anthropic-format API: ``x-api-key`` (Anthropic's own) or ``bearer``
+    #: (``Authorization: Bearer``, e.g. OpenCode). None = the format's default. OpenAI-format APIs always use bearer.
+    auth: Optional[Literal["x-api-key", "bearer"]] = None
     enabled: bool = True
 
     @field_validator("id")
@@ -279,6 +282,7 @@ class RouteTarget(BaseModel):
     public_model: str
     context_window: Optional[int] = None
     reasoning_content_echo: bool = False
+    auth: Optional[Literal["x-api-key", "bearer"]] = None
 
 
 class RouteError(Exception):

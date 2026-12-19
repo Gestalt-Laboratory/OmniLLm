@@ -41,14 +41,26 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'usage' | 'context-kernel' | 'chat' | 'settings'
+type TabId =
+  | 'monitor'
+  | 'launcher'
+  | 'models'
+  | 'hub'
+  | 'router'
+  | 'providers'
+  | 'users'
+  | 'usage'
+  | 'context-kernel'
+  | 'chat'
+  | 'settings'
 
 // Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
 // owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
 const PARAMS = new URLSearchParams(window.location.search)
 const EMBEDDED = PARAMS.get('embedded') === '1'
 // `usage` (the router's ledger on its own) only embedded: the Plataforma gives it its own section.
-const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'usage', 'settings']
+// `providers`, `users` and `usage` split the router page into the Plataforma's sections.
+const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'providers', 'users', 'usage', 'settings']
 
 /** The usage ledger on its own (the Plataforma's «Consumo» section). */
 function UsagePage() {
@@ -567,6 +579,8 @@ export function App() {
           )}
 
           {tab === 'router' && <RouterPage showUsage={!EMBEDDED} />}
+          {tab === 'providers' && <RouterPage showUsage={false} view="providers" />}
+          {tab === 'users' && <RouterPage showUsage={false} view="users" />}
           {tab === 'usage' && <UsagePage />}
           {tab === 'context-kernel' && <ContextKernelPage />}
 

@@ -200,14 +200,25 @@ def create_gateway_app(
     confidential_project: Optional[Callable[[str], Awaitable[bool]]] = None,
     usage: Optional[UsageLedger] = None,
     project_mode: Optional[Callable[[str], Awaitable[str]]] = None,
+    nda_project: Optional[Callable[[str], Awaitable[bool]]] = None,
 ) -> FastAPI:
     """Build the gateway app.
 
     ``transport`` lets tests replace the upstream network; ``on_local_*`` feed
     OmniLLm's telemetry with the requests served by the local engine;
     ``confidential_project`` asks ck-hub whether a project is NDA (see ``ContextStage``);
-    ``usage`` keeps one row per request (tokens and cost, never the text: ``backend.gateway.usage``).
+    ``usage`` keeps one row per request (tokens and cost, never the text: ``backend.gateway.usage``);
+    ``nda_project(project)`` says whether a request naming that project (the key's or ``X-OmniLLm-Project``) must
+    only reach private backends, like a confidential one (``HubProjectFlags.forces_private``).
     """
+
+    async def forced_private(project: str) -> bool:
+        if not project or nda_project is None:
+            return False
+        try:
+            return bool(await nda_project(project))
+        except Exception:  # noqa: BLE001 - fail closed
+            return True
     app = FastAPI(title="OmniLLm Router", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         GatewayGuardMiddleware,
@@ -317,6 +328,9 @@ def create_gateway_app(
         if isinstance(client, JSONResponse):
             return client
         confidential = is_confidential(client.nda, request.headers.get(CONFIDENTIAL_HEADER))
+        project = client.ck_project or clean_project(request.headers.get(PROJECT_HEADER, ""))
+        if not confidential and await forced_private(project):
+            confidential = True  # an NDA project: only the private models are offered
         entries = list_models(confidential=confidential, backends=store.list_backends(), engine=active_engine())
         return {
             "object": "list",
@@ -353,6 +367,9 @@ def create_gateway_app(
         confidential = is_confidential(client.nda, request.headers.get(CONFIDENTIAL_HEADER))
         # The key's project wins; otherwise the one the client names (its agent's workspace, say).
         project = client.ck_project or clean_project(request.headers.get(PROJECT_HEADER, ""))
+        # An NDA project's request only reaches private backends, whatever the client asks or its key allows.
+        if not confidential and await forced_private(project):
+            confidential = True
 
         parsed = await read_json(request)
         if isinstance(parsed, tuple):
@@ -401,7 +418,10 @@ def create_gateway_app(
                 return fail(inbound, 400, "unsupported_endpoint", f"El backend '{target.backend_name}' (Anthropic) no ofrece /v1/{path}.")
             url = anthropic_messages_url(target.base_url)
             if target.api_key:
-                headers["x-api-key"] = target.api_key
+                if target.auth == "bearer":  # Anthropic-format APIs that take a bearer key (OpenCode)
+                    headers["Authorization"] = f"Bearer {target.api_key}"
+                else:
+                    headers["x-api-key"] = target.api_key
             headers["anthropic-version"] = request.headers.get("anthropic-version") or ANTHROPIC_VERSION
             if inbound == "anthropic" and request.headers.get("anthropic-beta"):
                 headers["anthropic-beta"] = request.headers["anthropic-beta"]

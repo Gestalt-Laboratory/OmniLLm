@@ -37,6 +37,7 @@ import {
   GatewayContextTest,
   GatewayRecentEntry,
   GatewayStatus,
+  GatewayHubProject,
   GatewayUsageGroup,
   GatewayUsageSettings,
   GatewayUsageSummary,
@@ -280,6 +281,9 @@ export const api = {
   deleteGatewayClient: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayRecent: () => request<GatewayRecentEntry[]>('/api/gateway/recent'),
+  getGatewayHubProjects: () => request<GatewayHubProject[]>('/api/gateway/projects'),
+  rotateGatewayClient: (id: string) =>
+    request<GatewayClientCreated>(`/api/gateway/clients/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
   getGatewayUsage: (groupBy: GatewayUsageGroup[], filters: UsageFilters = {}) =>
     request<GatewayUsageSummary>(`/api/gateway/usage?${usageQuery({ ...filters, group_by: groupBy.join(',') })}`),
   gatewayUsageCsvUrl: (filters: UsageFilters = {}) => withBase(`/api/gateway/usage.csv?${usageQuery(filters)}`),
