@@ -335,26 +335,53 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }
 
   const isRunning = serverState.status === 'running' || serverState.status === 'loading' || serverState.status === 'starting'
+  const installedEngines = engines.filter((e) => e.installed)
+  const otherEngines = engines.filter((e) => !e.installed)
+  const selectedEngine = engines.find((e) => e.id === config.engine)
+
+  // Never open on an engine that isn't installed: the running one, else the first installed.
+  const pickedDefault = useRef(false)
+  useEffect(() => {
+    if (pickedDefault.current || !engines.length) return
+    pickedDefault.current = true
+    // An engine already running and an empty form: show what is running, so «Relanzar» repeats it. Its key comes
+    // masked from the server: left empty (a Strata preset's is asked again; OmniLLm keeps the one it generated).
+    const live = serverState.config
+    if (isRunning && live && !config.model_path && !config.strata_preset) {
+      const masked = Boolean(live.api_key && (live.api_key.includes('…') || live.api_key === '****'))
+      setConfig({ ...live, api_key: masked ? '' : live.api_key })
+      return
+    }
+    if (selectedEngine?.installed) return
+    const running = isRunning && serverState.engine ? engines.find((e) => e.id === serverState.engine && e.installed) : undefined
+    const target = running || installedEngines[0]
+    if (target && target.id !== config.engine) selectEngine(target.id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engines])
+
+  const launchDisabled = busy || (!config.model_path && !usingStrataPreset)
+  const statusLabel: Record<string, string> = {
+    running: 'En marcha',
+    loading: 'Cargando modelo',
+    starting: 'Arrancando',
+    error: 'Error',
+    stopped: 'Parado',
+  }
 
   return (
     <>
-      {/* 1. Engine selector */}
+      {/* 1. Engine: one row of tiles, with the launch actions */}
       <div className="card">
-        <div className="card-header">
-          <div>
-            <h3 className="card-title">
-              <Cpu size={16} color="var(--cyan)" />
-              1. Seleccionar Motor de Inferencia
-            </h3>
-            <p className="section-subtitle">
-              Elige el backend que ejecutará el modelo. Los parámetros inferiores se adaptan automáticamente.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+        <div className="card-header" style={{ marginBottom: 10 }}>
+          <h3 className="card-title">
+            <Cpu size={16} color="var(--cyan)" />
+            Motor
+          </h3>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {presets.length > 0 && (
               <select
                 className="select"
-                style={{ width: 220 }}
+                style={{ width: 200 }}
                 value=""
                 onChange={(e) => {
                   const p = presets.find((x) => x.id === e.target.value)
@@ -369,60 +396,59 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 ))}
               </select>
             )}
+            {isRunning && (
+              <button className="btn btn-danger" type="button" onClick={onStop}>
+                <Square size={15} />
+                Detener
+              </button>
+            )}
+            <button className="btn btn-primary" type="button" disabled={launchDisabled} onClick={handleLaunch}>
+              <Play size={15} />
+              {isRunning ? 'Relanzar' : 'Lanzar'}
+            </button>
           </div>
         </div>
 
-        <div className="engine-grid">
-          {engines.map((eng) => {
+        <div className="engine-tiles" role="radiogroup" aria-label="Motor de inferencia">
+          {[...installedEngines, ...otherEngines].map((eng) => {
             const selected = eng.id === config.engine
+            const live = isRunning && serverState.engine === eng.id
             const cat = installCatalog.find((c) => c.engine === eng.id)
             const job = installJobs.find((j) => j.engine === eng.id && j.status === 'running')
+            const state = live
+              ? statusLabel[serverState.status] || 'En marcha'
+              : eng.installed
+                ? eng.wsl_enabled
+                  ? 'Listo · WSL2'
+                  : 'Listo'
+                : job
+                  ? 'Instalando…'
+                  : cat?.supported
+                    ? 'Instalar'
+                    : 'No disponible'
             return (
-              <div
+              <button
                 key={eng.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => selectEngine(eng.id)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') selectEngine(eng.id)
-                }}
-                className={`engine-card ${selected ? 'selected' : ''}`}
-                style={{ color: selected ? eng.capability.accent : 'var(--text-primary)', cursor: 'pointer' }}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className={`engine-tile${selected ? ' selected' : ''}${eng.installed ? '' : ' off'}`}
+                style={{ ['--accent' as string]: eng.capability.accent } as React.CSSProperties}
+                title={`${eng.capability.tagline} · ${eng.supported_formats.map((f) => '.' + f).join(' ')}${
+                  !eng.installed && cat?.supported ? `\nPulsa para instalarlo: ${cat.command_preview}` : ''
+                }`}
+                disabled={Boolean(job) || (!eng.installed && !cat?.supported)}
+                onClick={() => (eng.installed ? selectEngine(eng.id) : handleInstallEngine(eng.id))}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <strong style={{ fontSize: 15 }}>{eng.name}</strong>
-                  <span className={`pill ${eng.installed ? 'ok' : 'warn'}`} style={{ fontSize: 11, padding: '2px 8px' }}>
-                    {eng.installed ? (eng.wsl_enabled ? 'WSL2' : 'Listo') : 'No instalado'}
+                <span className="engine-tile-badge">{eng.name.slice(0, 1)}</span>
+                <span className="engine-tile-text">
+                  <span className="engine-tile-name">{eng.name}</span>
+                  <span className={`engine-tile-state${live ? ' live' : ''}`}>
+                    {!eng.installed && !job && cat?.supported ? <Download size={11} /> : null}
+                    {state}
                   </span>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                  {eng.capability.tagline}
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 'auto' }}>
-                  <div className="chip-row">
-                    {eng.supported_formats.map((f) => (
-                      <span key={f} className="chip mono">
-                        .{f}
-                      </span>
-                    ))}
-                  </div>
-                  {!eng.installed && cat?.supported && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={Boolean(job)}
-                      title={cat.command_preview}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        handleInstallEngine(eng.id)
-                      }}
-                    >
-                      <Download size={12} />
-                      {job ? 'Instalando...' : 'Instalar'}
-                    </button>
-                  )}
-                </div>
-              </div>
+                </span>
+              </button>
             )
           })}
         </div>
@@ -458,7 +484,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         <div className="card-header">
           <h3 className="card-title">
             <Layers size={16} color="var(--violet)" />
-            2. Seleccionar Modelo ({probingModels ? 'verificando...' : `${compatibleModels.length} compatibles`})
+            2. Modelo ({probingModels ? 'verificando...' : `${compatibleModels.length} compatibles`})
           </h3>
           <button
             type="button"
@@ -590,8 +616,15 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         )}
       </div>
 
-      {/* 3. Full Parameter Configuration */}
-      <div className="two-col">
+      {/* 3. Full Parameter Configuration (folded: the defaults, or a Strata preset, usually suffice) */}
+      <details className="card" style={{ padding: '12px 16px' }}>
+        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+          Ajustes avanzados{' '}
+          <span style={{ fontWeight: 400, fontSize: 12, color: 'var(--text-muted)' }}>
+            contexto {config.max_context.toLocaleString('es-ES')} · salida {config.max_output_tokens.toLocaleString('es-ES')} · KV {config.kv_cache_type} · sampling, visión y red
+          </span>
+        </summary>
+      <div className="two-col" style={{ marginTop: 12 }}>
         {/* Context, KV, Memory */}
         <div className="card">
           <div className="card-header">
@@ -1278,13 +1311,14 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           </div>
         </div>
       </div>
+      </details>
 
       {/* Preview + Actions */}
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">
             <Terminal size={16} color="var(--cyan)" />
-            Vista previa del comando y lanzamiento
+            Comando y presets
           </h3>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input
@@ -1297,21 +1331,6 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             <button className="btn" type="button" onClick={handleSavePreset}>
               <BookmarkPlus size={15} />
               Guardar Preset
-            </button>
-            {isRunning && (
-              <button className="btn btn-danger" type="button" onClick={onStop}>
-                <Square size={15} />
-                Detener Servidor
-              </button>
-            )}
-            <button
-              className="btn btn-primary"
-              type="button"
-              disabled={busy || (!config.model_path && !usingStrataPreset)}
-              onClick={handleLaunch}
-            >
-              <Play size={15} />
-              {isRunning ? 'Reiniciar con esta config' : 'Lanzar Servidor'}
             </button>
           </div>
         </div>

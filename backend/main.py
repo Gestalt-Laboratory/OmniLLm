@@ -134,7 +134,11 @@ def create_app(
 ) -> FastAPI:
     service = service_mode_from_env() if service is None else service
     store = ConfigStore(data_dir=data_dir)
-    proc_mgr = ProcessManager(runtime_dir=store.runtime_dir)
+    proc_mgr = ProcessManager(
+        runtime_dir=store.runtime_dir, state_file=store.data_dir / "active_engine.json", secrets=store.secrets
+    )
+    # An engine left running by the previous OmniLLm (a restart from the Plataforma, say) is adopted, not lost.
+    proc_mgr.adopt(store.get_settings())
 
     def active_engine_provider():
         st = proc_mgr.get_state()
