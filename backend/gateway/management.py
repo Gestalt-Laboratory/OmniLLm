@@ -21,10 +21,15 @@ from backend.gateway.models import (
     ActiveEngine,
     CkEngine,
     ContextSettings,
+    ROUTE_KINDS,
     GatewayBackend,
     GatewayConfig,
+    GatewayRoute,
+    RouteError,
     same_engine_endpoint,
 )
+from backend.gateway.routing import resolve_route, route_privacy
+from backend.gateway.self_hosts import own_ips
 from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
 from backend.gateway.usage import GROUP_COLUMNS, UsageLedger, UsageSettings
@@ -69,7 +74,8 @@ def listen_host_error(host: str) -> str:
     """Why the router can't listen on *host*, or "": loopback, every interface or a private IP of this machine.
 
     Never a public address: confidential (NDA) requests travel to it, and they must not leave the company's
-    machines. Clients still need their key (``omk_…``) and must call it by one of ``allowed_hosts``."""
+    machines. Clients still need their key (``omk_…``) and call it by this machine's IP (``self_hosts.own_ips``)
+    or by one of the names in ``allowed_hosts``."""
     clean = (host or "").strip().strip("[]").lower()
     if is_loopback_host(clean) or clean in ("0.0.0.0", "::"):
         return ""
@@ -81,14 +87,33 @@ def listen_host_error(host: str) -> str:
         return f"{clean} no es una dirección privada: el router no escucha en una IP pública."
     return ""
 
+
+#: Service mode: the router listens on this machine only; other machines and programs use the Plataforma's gateway.
+SERVICE_LOOPBACK_HOST = "127.0.0.1"
+SERVICE_LISTEN_MESSAGE = (
+    "En la Plataforma el router solo escucha en este equipo; los demás entran por la pasarela"
+)
+
+
+def service_config(config: GatewayConfig) -> tuple[GatewayConfig, bool]:
+    """*config* as service mode runs it (on 127.0.0.1, without ``allowed_hosts``), and whether that changed it."""
+    if config.host == SERVICE_LOOPBACK_HOST and not config.allowed_hosts:
+        return config, False
+    return config.model_copy(update={"host": SERVICE_LOOPBACK_HOST, "allowed_hosts": []}), True
+
+
 def create_gateway_router(
     store: GatewayStore,
     server: GatewayServer,
     active_engine: Callable[[], Optional[ActiveEngine]],
     hub_projects: Optional[Callable[[], Awaitable[list[dict[str, Any]]]]] = None,
+    service: bool = False,
 ) -> APIRouter:
     """``hub_projects`` lists the Context Kernel projects (``HubProjectFlags.list_projects``) that an
-    administrator publishes to each user (their key's ``ck_projects``)."""
+    administrator publishes to each user (their key's ``ck_projects``).
+
+    ``service`` (the Plataforma's service mode): the router only listens on this machine
+    (``SERVICE_LISTEN_MESSAGE``)."""
     router = APIRouter()
 
     def status() -> dict[str, Any]:
@@ -96,17 +121,24 @@ def create_gateway_router(
         listening = server.listening
         engine = active_engine()
         shown = ""
+        lan_hosts: list[str] = []
+        if listening and not is_loopback_host(listening.host):
+            # What other machines can call it by: this machine's IPs, then the names set in allowed_hosts.
+            lan_hosts = list(dict.fromkeys([*own_ips(listening.host), *listening.allowed_hosts]))
         if listening:
-            name = listening.host if listening.host not in ("0.0.0.0", "::") else next(iter(listening.allowed_hosts), "")
-            shown = f"http://{name or '127.0.0.1'}:{listening.port}/v1"
+            name = lan_hosts[0] if lan_hosts else "127.0.0.1"
+            shown = f"http://{f'[{name}]' if ':' in name else name}:{listening.port}/v1"
         return {
             "config": cfg.model_dump(),
             "running": server.running,
             "url": shown,
+            "lan_hosts": lan_hosts,
             "error": server.error,
             "local_engine": {"running": engine is not None, "model": engine.model if engine else ""},
             "backends": len(store.list_backends()),
             "clients": len(store.list_clients()),
+            # Service mode: an internal router; agents and other machines come in through the Plataforma's gateway.
+            "behind_platform": service,
         }
 
     @router.get("/status")
@@ -115,6 +147,10 @@ def create_gateway_router(
 
     @router.put("/config")
     async def put_config(config: GatewayConfig) -> dict[str, Any]:
+        if service:
+            if not is_loopback_host(config.host) or config.allowed_hosts:
+                raise HTTPException(400, SERVICE_LISTEN_MESSAGE)
+            config, _ = service_config(config)  # "localhost", "::1": the address the gateway calls it by
         err = listen_host_error(config.host)
         if err:
             raise HTTPException(400, err)
@@ -196,6 +232,8 @@ def create_gateway_router(
     async def put_backend(backend_id: str, backend: GatewayBackend) -> GatewayBackend:
         if backend.id != backend_id.strip().lower():
             raise HTTPException(400, "El id de la ruta y el del cuerpo no coinciden.")
+        if backend.id in ROUTE_KINDS and store.get_backend(backend.id) is None:
+            raise HTTPException(400, f"'{backend.id}' está reservado para las rutas compuestas del router (fusion/…, fallback/…).")
         if backend.privacy == "privado" and not is_private_url(backend.base_url):
             # Privacy is where the server is, not a label: NDA requests trust it.
             raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=url_host(backend.base_url) or backend.base_url))
@@ -206,6 +244,43 @@ def create_gateway_router(
     async def delete_backend(backend_id: str) -> dict[str, bool]:
         if not store.delete_backend(backend_id):
             raise HTTPException(404, "Backend no encontrado.")
+        return {"deleted": True}
+
+    # ── composite routes (fusion, fallback) ──────────────────────────────
+    def route_view(route: GatewayRoute) -> dict[str, Any]:
+        """The route plus what it can do now: its privacy and the members that can't be routed (engine off…)."""
+        backends, engine = store.list_backends(), active_engine()
+        unavailable: list[dict[str, str]] = []
+        names = [*route.models, *([route.synthesizer_model] if route.kind == "fusion" else [])]
+        for name in dict.fromkeys(names):
+            try:
+                resolve_route(name, confidential=False, backends=backends, engine=engine)
+            except RouteError as exc:
+                unavailable.append({"model": name, "reason": exc.message})
+        return {
+            **route.model_dump(),
+            "name": route.public_name,
+            "privacy": route_privacy(route, backends, engine) or "",
+            "unavailable": unavailable,
+        }
+
+    @router.get("/routes")
+    async def list_routes() -> list[dict[str, Any]]:
+        return [route_view(r) for r in store.list_routes()]
+
+    @router.put("/routes/{route_id}")
+    async def put_route(route_id: str, route: GatewayRoute) -> dict[str, Any]:
+        if route.id != route_id.strip().lower():
+            raise HTTPException(400, "El id de la ruta y el del cuerpo no coinciden.")
+        clash = next((r for r in store.list_routes() if r.id == route.id and r.kind != route.kind), None)
+        if clash is not None:
+            raise HTTPException(409, f"Ya hay una ruta «{clash.public_name}» con ese id.")
+        return route_view(store.upsert_route(route))
+
+    @router.delete("/routes/{route_id}")
+    async def delete_route(route_id: str) -> dict[str, bool]:
+        if not store.delete_route(route_id):
+            raise HTTPException(404, "Ruta no encontrada.")
         return {"deleted": True}
 
     # ── clients ──────────────────────────────────────────────────────────

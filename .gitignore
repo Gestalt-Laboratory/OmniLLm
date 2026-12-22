@@ -15,3 +15,7 @@ packaging/macos/*.icns
 packaging/macos/*.iconset/
 .DS_Store
 Thumbs.db
+
+# Artefactos locales: tokenizadores que deja un lanzamiento y resultados del bench de fusion
+packs/
+bench.json

@@ -15,6 +15,8 @@ interface DashboardPageProps {
   history: TelemetrySnapshot[]
   latest: TelemetrySnapshot
   serverState: ServerState
+  /** OmniLLm as a service of the Plataforma: no «Conectar clientes externos» (agents use their account's key). */
+  serviceMode?: boolean
   logs: string[]
   clientsStatus: ClientsStatus | null
   clientBusy: ExternalClientId | null
@@ -29,6 +31,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   history,
   latest,
   serverState,
+  serviceMode = false,
   logs,
   clientsStatus,
   clientBusy,
@@ -156,7 +159,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </div>
       </div>
 
-      {/* Conectar Clientes Externos */}
+      {/* Conectar Clientes Externos (not in service mode: there the engine is internal) */}
+      {!serviceMode && (
       <div className="card" style={{ padding: '14px 18px' }}>
         <div className="card-header" style={{ marginBottom: 10 }}>
           <div>
@@ -301,6 +305,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           </div>
         )}
       </div>
+      )}
 
       <div className="charts-grid">
         <SparkChart

@@ -24,6 +24,7 @@ from backend.gateway.models import (
     LOCAL_BACKEND_ID,
     ActiveEngine,
     GatewayBackend,
+    GatewayRoute,
     ModelEntry,
     RouteError,
     Privacy,
@@ -67,6 +68,12 @@ def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: s
             "engine_not_running",
             "No hay ningún motor ejecutándose en OmniLLm. Lanza un modelo en el Lanzador o usa otro backend.",
         )
+    requested = upstream or engine.model
+    # OmniLLm's label for the running model is not always a name the engine accepts (Strata rejects a file
+    # name it maps to another catalog model): ask for it by the id the engine reports. Other names go as given.
+    sent = engine.served_model if engine.served_model and requested == engine.model else requested
+    # Private only if both the name asked for and the name sent are (an Ollama cloud name is public).
+    private = all(effective_privacy("privado", engine.base_url, m) == "privado" for m in {requested, sent})
     return RouteTarget(
         backend_id=LOCAL_BACKEND_ID,
         backend_name="Motor local de OmniLLm",
@@ -74,8 +81,8 @@ def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: s
         base_url=f"{engine.base_url.rstrip('/')}/v1",
         api_format="openai",
         api_key=engine.api_key,
-        privacy=effective_privacy("privado", engine.base_url, upstream or engine.model),
-        upstream_model=upstream or engine.model,
+        privacy="privado" if private else "publico",
+        upstream_model=sent,
         public_model=public_model,
         context_window=engine.context_window,
     )
@@ -128,6 +135,9 @@ def resolve_route(
         candidates: list[RouteTarget] = []
         if engine is not None and requested == engine.model:
             candidates.append(_local_target(engine, requested))
+        elif engine is not None and engine.served_model and requested == engine.served_model:
+            # The id the engine itself reports (what its own /v1/models and OmniLLm's connectors name it).
+            candidates.append(_local_target(engine, requested, upstream=requested))
         ordered = sorted(enabled, key=lambda b: 0 if effective_privacy(b.privacy, b.base_url) == "privado" else 1)
         for b in ordered:
             if requested in b.models:
@@ -156,13 +166,31 @@ def _refuse_confidential(target: RouteTarget) -> None:
     raise RouteError(403, "confidential_violation", NDA_REFUSAL)
 
 
+def route_privacy(route: GatewayRoute, backends: list[GatewayBackend], engine: Optional[ActiveEngine]) -> Optional[Privacy]:
+    """``privado`` if every member that can be routed now is private, ``publico`` if one isn't, None if the route
+    can't serve at all (no member routable, or a fusion without its synthesizer)."""
+    names = [*route.models, *([route.synthesizer_model] if route.kind == "fusion" else [])]
+    resolved: list[RouteTarget] = []
+    for name in names:
+        try:
+            resolved.append(resolve_route(name, confidential=False, backends=backends, engine=engine))
+        except RouteError:
+            if route.kind == "fusion" and name == route.synthesizer_model:
+                return None
+    if not resolved:
+        return None
+    return "privado" if all(t.privacy == "privado" for t in resolved) else "publico"
+
+
 def list_models(
     *,
     confidential: bool,
     backends: Iterable[GatewayBackend],
     engine: Optional[ActiveEngine],
+    routes: Iterable[GatewayRoute] = (),
 ) -> list[ModelEntry]:
-    """What a client may ask for; a confidential client only sees private backends."""
+    """What a client may ask for; a confidential client only sees private backends and all-private routes."""
+    backends = list(backends)
     entries: list[ModelEntry] = []
     engine_privacy = effective_privacy("privado", engine.base_url, engine.model) if engine is not None else "publico"
     if engine is not None and not (confidential and engine_privacy != "privado"):
@@ -191,4 +219,15 @@ def list_models(
             if confidential and privacy != "privado":
                 continue
             entries.append(ModelEntry(id=f"{b.id}/{m}", backend_id=b.id, privacy=privacy, upstream_model=m, owned_by=b.id))
+    for r in routes:
+        if not r.enabled:
+            continue
+        privacy = route_privacy(r, backends, engine)
+        if privacy is None or (confidential and privacy != "privado"):
+            continue
+        info: dict = {"kind": r.kind, "models": list(r.models), "description": r.description}
+        if r.kind == "fusion":
+            info["synthesizer"] = r.synthesizer_model
+        entries.append(ModelEntry(id=r.public_name, backend_id=r.kind, privacy=privacy,
+                                  upstream_model=",".join(r.models), route=info))
     return entries

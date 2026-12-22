@@ -41,6 +41,9 @@ interface LauncherPageProps {
   config: LaunchConfig
   setConfig: React.Dispatch<React.SetStateAction<LaunchConfig>>
   serverState: ServerState
+  /** OmniLLm as a service of the Plataforma: no network access block nor engine key, and nothing to confirm. Every
+   * launch, preview and saved preset stays on 127.0.0.1 with no key: `api` sends them so (OmniLLm makes the key). */
+  serviceMode?: boolean
   lanIps?: string[]
   onStart: (cfg: LaunchConfig) => Promise<void>
   onStop: () => Promise<void>
@@ -73,6 +76,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   config,
   setConfig,
   serverState,
+  serviceMode = false,
   lanIps = [],
   onStart,
   onStop,
@@ -183,6 +187,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     )
   }, [compatData, config.engine, activeEngine])
 
+  // Asked again when the mode becomes known too: `api` sends the preview as that mode needs.
   useEffect(() => {
     const timer = setTimeout(() => {
       api
@@ -191,7 +196,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         .catch(() => {})
     }, 180)
     return () => clearTimeout(timer)
-  }, [config])
+  }, [config, serviceMode])
 
   const selectEngine = (eid: EngineId) => {
     const eng = engines.find((e) => e.id === eid)
@@ -301,11 +306,14 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }
 
   const handleLaunch = async () => {
-    const externalEnabled = Boolean(
-      config.allow_external ||
-        isExternalHostValue(config.host) ||
-        (usingStrataPreset && config.strata_preset_access && config.strata_preset_access !== 'local')
-    )
+    // Service mode: always this machine only, with the key OmniLLm makes (`api` sends it so); nothing to confirm.
+    const externalEnabled =
+      !serviceMode &&
+      Boolean(
+        config.allow_external ||
+          isExternalHostValue(config.host) ||
+          (usingStrataPreset && config.strata_preset_access && config.strata_preset_access !== 'local')
+      )
     let effectiveConfig: LaunchConfig = config
     if (externalEnabled) {
       const hasAuth =
@@ -513,8 +521,9 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 <option key={p.name} value={p.name}>
                   {p.name} · {p.model || p.family}
                   {p.context ? ` · ${Math.round(p.context / 1024)}K` : ''}
-                  {p.access ? ` · acceso ${p.access}` : ''}
-                  {p.has_api_key ? ' · con clave' : ''}
+                  {/* In service mode neither applies: always this machine, with an internal key. */}
+                  {!serviceMode && p.access ? ` · acceso ${p.access}` : ''}
+                  {!serviceMode && p.has_api_key ? ' · con clave' : ''}
                 </option>
               ))}
             </select>
@@ -526,7 +535,13 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                 No hay presets: créalos con <code>strata launch</code> o <code>--save-preset NOMBRE</code>.
               </span>
             )}
-            {usingStrataPreset && (
+            {usingStrataPreset && serviceMode && (
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Se arranca con los ajustes del preset y los argumentos extra de esta página. En la Plataforma
+                escucha solo en este equipo y con una clave interna, diga lo que diga el preset.
+              </span>
+            )}
+            {usingStrataPreset && !serviceMode && (
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 Se arranca con los ajustes del preset
                 {selectedStrataPreset?.access ? ` (acceso: ${selectedStrataPreset.access})` : ''}. De esta
@@ -621,7 +636,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
           Ajustes avanzados{' '}
           <span style={{ fontWeight: 400, fontSize: 12, color: 'var(--text-muted)' }}>
-            contexto {config.max_context.toLocaleString('es-ES')} · salida {config.max_output_tokens.toLocaleString('es-ES')} · KV {config.kv_cache_type} · sampling, visión y red
+            contexto {config.max_context.toLocaleString('es-ES')} · salida {config.max_output_tokens.toLocaleString('es-ES')} · KV {config.kv_cache_type} · {serviceMode ? 'sampling y visión' : 'sampling, visión y red'}
           </span>
         </summary>
       <div className="two-col" style={{ marginTop: 12 }}>
@@ -927,7 +942,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           <div className="card-header">
             <h3 className="card-title">
               <Zap size={16} color="var(--amber)" />
-              4. Sampling, Visión, Speculative y Red
+              {serviceMode ? '4. Sampling, Visión y Speculative' : '4. Sampling, Visión, Speculative y Red'}
             </h3>
           </div>
 
@@ -1113,7 +1128,8 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
               )}
             </div>
 
-            {(() => {
+            {/* Network access, port and engine key: not in service mode (always 127.0.0.1, internal key). */}
+            {!serviceMode && (() => {
               const externalEnabled = Boolean(config.allow_external || isExternalHostValue(config.host))
               const previewExternalUrls =
                 preview?.external_urls && preview.external_urls.length > 0

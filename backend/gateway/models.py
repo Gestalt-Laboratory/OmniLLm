@@ -17,7 +17,7 @@ import re
 from typing import Literal, Optional
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend.gateway.usage import Tariff, UsageSettings
 
@@ -29,8 +29,17 @@ ApiFormat = Literal["openai", "anthropic"]
 LOCAL_BACKEND_ID = "local"
 #: Model names that mean "whatever the local engine is serving".
 ACTIVE_MODEL_ALIASES = frozenset({"", "omnillm", "default", "activo", "active"})
+#: Virtual model families of composite routes (``backend.gateway.composite``): ``fusion/<id>``, ``fallback/<id>``.
+RouteKind = Literal["fusion", "fallback"]
+ROUTE_KINDS: tuple[str, ...] = ("fusion", "fallback")
+#: How a fusion works (``backend.gateway.fusion``): ``revision`` = solve → review → fix; ``sintesis`` = panel → synthesis.
+FusionMode = Literal["revision", "sintesis"]
+MIN_ROUTE_MODELS = 2
+MAX_ROUTE_MODELS = 8
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+#: A Context Kernel project id (``ck_projects``; the Plataforma validates its accounts' projects with the same rule).
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 
 
 def validate_id(value: str) -> str:
@@ -105,6 +114,81 @@ class GatewayBackend(BaseModel):
         return list(dict.fromkeys(m.strip() for m in v if m and m.strip()))
 
 
+def is_composite_name(model: str) -> bool:
+    m = (model or "").strip().lower()
+    return any(m == k or m.startswith(k + "/") for k in ROUTE_KINDS)
+
+
+class GatewayRoute(BaseModel):
+    """A composite route the administrator saves: clients ask for it as ``<kind>/<id>`` and see it in /v1/models.
+
+    ``fusion``: every model in ``models`` answers (the panel) and ``synthesizer`` (default: the first) writes the
+    answer. ``fallback``: ``models`` are tried in order until one answers. Members are model names as a client would
+    write them (``local/qwen4``, ``empresa/llama-70b``…), resolved on every request by the usual routing rules.
+    The same model validates the options a client sends in the body (``{"model": "fusion", "fusion": {...}}``).
+    """
+
+    id: str
+    kind: RouteKind
+    description: str = Field(default="", max_length=300)
+    models: list[str] = Field(default_factory=list)
+    synthesizer: str = ""
+    panel_max_tokens: Optional[int] = Field(default=None, ge=1)
+    #: Fusion only. ``revision``: the first model answers, the others review it, it fixes what they find.
+    #: ``sintesis``: every model answers and the synthesizer combines them.
+    mode: FusionMode = "sintesis"
+    #: Fusion ``sintesis`` only: run the panel on every turn, not just on the user's (tool-result turns too).
+    every_turn: bool = False
+    enabled: bool = True
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        return validate_id(v)
+
+    @field_validator("models")
+    @classmethod
+    def _check_models(cls, v: list[str]) -> list[str]:
+        # A model may repeat: it reviews itself (revision), answers twice (sintesis) or is retried (fallback).
+        clean = [m.strip() for m in v if isinstance(m, str) and m.strip()]
+        if not MIN_ROUTE_MODELS <= len(clean) <= MAX_ROUTE_MODELS:
+            raise ValueError(f"Hacen falta entre {MIN_ROUTE_MODELS} y {MAX_ROUTE_MODELS} modelos.")
+        if any(is_composite_name(m) for m in clean):
+            raise ValueError("Un modelo de la ruta no puede ser otra ruta (fusion/… o fallback/…).")
+        return clean
+
+    @field_validator("panel_max_tokens", mode="before")
+    @classmethod
+    def _no_bool(cls, v: object) -> object:
+        if isinstance(v, bool):
+            raise ValueError("debe ser un entero positivo")
+        return v
+
+    @field_validator("synthesizer")
+    @classmethod
+    def _check_synth(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if is_composite_name(clean):
+            raise ValueError("El sintetizador no puede ser otra ruta.")
+        return clean
+
+    @model_validator(mode="after")
+    def _kind_options(self) -> "GatewayRoute":
+        if self.kind != "fusion" and (self.synthesizer or self.panel_max_tokens or self.mode != "sintesis" or self.every_turn):
+            raise ValueError("«synthesizer», «panel_max_tokens», «mode» y «every_turn» solo valen para fusion.")
+        if self.mode == "revision" and self.every_turn:
+            raise ValueError("«every_turn» solo vale para el modo sintesis: en revision cada turno ya pasa por el resolutor.")
+        return self
+
+    @property
+    def public_name(self) -> str:
+        return f"{self.kind}/{self.id}"
+
+    @property
+    def synthesizer_model(self) -> str:
+        return self.synthesizer or (self.models[0] if self.models else "")
+
+
 CkEngine = Literal["normal", "confidencial"]
 
 
@@ -143,7 +227,7 @@ class GatewayClient(BaseModel):
             name = str(raw or "").strip()
             if not name:
                 continue
-            if name != "*" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$", name):
+            if name != "*" and not PROJECT_ID_RE.match(name):
                 raise ValueError(f"«{raw}» no es un id de proyecto.")
             if name not in out:
                 out.append(name)
@@ -162,8 +246,10 @@ class GatewayConfig(BaseModel):
     """Listening settings of the gateway.
 
     ``host`` is loopback (this machine only), every interface (``0.0.0.0``/``::``) or a private IP of this machine,
-    so agents on other company machines can use it (``management.listen_host_error``). Then ``allowed_hosts`` are the
-    names those agents call it by (its IP, its host name): any other ``Host`` is refused (DNS rebinding).
+    so agents on other company machines can use it (``management.listen_host_error``). Those agents may call it by
+    this machine's IPs, always accepted then (``self_hosts.own_ips``); ``allowed_hosts`` adds names (its host name,
+    a DNS alias). Any other ``Host`` is refused (DNS rebinding). ``allowed_hosts`` is not a list of client
+    machines: who may connect is decided by the firewall and each client's key.
     """
 
     enabled: bool = False
@@ -255,6 +341,7 @@ class GatewayState(BaseModel):
     context: ContextSettings = Field(default_factory=ContextSettings)
     backends: list[GatewayBackend] = Field(default_factory=list)
     clients: list[GatewayClient] = Field(default_factory=list)
+    routes: list[GatewayRoute] = Field(default_factory=list)
     usage: UsageSettings = Field(default_factory=UsageSettings)
 
 
@@ -266,6 +353,9 @@ class ActiveEngine(BaseModel):
     api_key: str = ""
     engine: str = ""
     context_window: Optional[int] = None
+    #: The id the engine itself reports on /v1/models. ``model`` is OmniLLm's label (a preset name, a file name),
+    #: which an engine such as Strata may reject as a different model; requests for it are sent with this id.
+    served_model: str = ""
 
 
 class RouteTarget(BaseModel):
@@ -304,3 +394,5 @@ class ModelEntry(BaseModel):
     upstream_model: str
     owned_by: str = "omnillm"
     alias_of: Optional[str] = None
+    #: A composite route: its kind, models and description.
+    route: Optional[dict] = None

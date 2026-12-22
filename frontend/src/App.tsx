@@ -1,21 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Activity,
   Bot,
   CloudDownload,
-  Copy,
   Cpu,
   Database,
   FolderKanban,
-  Globe,
-  Lock,
   Network,
-  Plug,
   Rocket,
   Settings as SettingsIcon,
   Square,
 } from 'lucide-react'
 import { api, DEFAULT_LAUNCH_CONFIG, wsUrl } from './api'
+import { AdoptedKeyNotice } from './components/AdoptedKeyNotice'
+import { EngineLinks } from './components/EngineLinks'
+import { StoppedEngineNotice } from './components/StoppedEngineNotice'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ContextKernelPage } from './pages/ContextKernelPage'
 import { DashboardPage } from './pages/DashboardPage'
@@ -26,6 +25,7 @@ import { RouterPage } from './pages/RouterPage'
 import { UsageCard } from './pages/RouterUsage'
 import { SettingsPage } from './pages/SettingsPage'
 import { currentBase, withBase } from './base'
+import { actsAsService, askUntilAnswered, knownServiceMode, subscribeServiceMode } from './serviceMode'
 import {
   AppSettings,
   ClientConfigResult,
@@ -55,8 +55,9 @@ type TabId =
   | 'settings'
 
 // Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
-// owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
-const PARAMS = new URLSearchParams(window.location.search)
+// owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here. (No `window`
+// outside a browser, as in the tests: not embedded.)
+const PARAMS = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search)
 const EMBEDDED = PARAMS.get('embedded') === '1'
 // `usage` (the router's ledger on its own) only embedded: the Plataforma gives it its own section.
 // `providers`, `users` and `usage` split the router page into the Plataforma's sections.
@@ -99,9 +100,14 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export function App() {
   const [appMode, setAppMode] = useState<'loading' | 'omnillm' | 'microharness'>('loading')
-  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there. `null`
-  // until /api/app/mode answers, so nothing asks the embedded MicroHarness before knowing it exists.
-  const [serviceMode, setServiceMode] = useState<boolean | null>(null)
+  // OmniLLm as a service of the Plataforma (`OMNILLM_SERVICE=1`): MicroHarness is its own service there. As
+  // /api/app/mode says it (serviceMode.ts): `null` until it answers, so nothing asks the embedded MicroHarness before
+  // knowing it exists.
+  const serviceMode = useSyncExternalStore(subscribeServiceMode, knownServiceMode, knownServiceMode)
+  // What the pages get as `serviceMode`: there the engine and the router are internal, so their URLs, ports, network
+  // access, engine key and «Configurar» buttons are hidden. Also while the mode isn't known (not answered, or failed
+  // and asked again), so none of it shows inside the Plataforma. What is sent, `api` forces by itself.
+  const asService = actsAsService(serviceMode)
   const [appVersion, setAppVersion] = useState('')
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
@@ -178,21 +184,22 @@ export function App() {
     return () => window.removeEventListener('message', onMessage)
   }, [])
 
-  useEffect(() => {
-    api
-      .getAppMode()
-      .then((res) => {
-        setAppMode(res.mode)
-        setAppVersion(res.version || '')
-        setServiceMode(Boolean(res.service))
-        setMhVersion(res.micro_harness_version || '')
-        setMhSource(res.micro_harness_source || '')
-      })
-      .catch(() => {
-        setAppMode('omnillm')
-        setServiceMode(false)
-      })
-  }, [])
+  // The mode, asked again while it fails (OmniLLm restarting, the Plataforma's proxy failing for a moment). Meanwhile
+  // the app works and the pages act as in service mode: a failure never makes it standalone.
+  useEffect(
+    () =>
+      askUntilAnswered(
+        api.getAppMode,
+        (res) => {
+          setAppMode(res.mode)
+          setAppVersion(res.version || '')
+          setMhVersion(res.micro_harness_version || '')
+          setMhSource(res.micro_harness_source || '')
+        },
+        () => setAppMode((mode) => (mode === 'loading' ? 'omnillm' : mode)),
+      ),
+    [],
+  )
 
   useEffect(() => {
     if (appMode === 'omnillm') {
@@ -270,6 +277,7 @@ export function App() {
   }, [appMode])
 
   const handleStart = async (cfg: LaunchConfig) => {
+    // In service mode (or while it isn't known) `api` sends it on 127.0.0.1, without external access nor a key.
     const st = await api.startEngine(cfg)
     setServerState(st)
     setTab('monitor')
@@ -424,56 +432,12 @@ export function App() {
                 {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
               </span>
             )}
-            {serverState.api_url && serverState.status === 'running' && (
-              <>
-                <button
-                  className="pill info mono"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => navigator.clipboard?.writeText(`${serverState.api_url}/v1`)}
-                  title="Copiar URL API OpenAI"
-                >
-                  {serverState.api_url}/v1 <Copy size={11} />
-                </button>
-                {serverState.external_access ? (
-                  serverState.external_urls && serverState.external_urls.length > 0 ? (
-                    <button
-                      className="pill ok mono"
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => navigator.clipboard?.writeText(`${serverState.external_urls![0]}/v1`)}
-                      title="Servidor accesible en red local — clic para copiar URL LAN"
-                    >
-                      <Globe size={11} /> LAN · {serverState.external_urls[0]}/v1 <Copy size={11} />
-                    </button>
-                  ) : (
-                    <span className="pill ok" title="Escuchando conexiones externas en la red local">
-                      <Globe size={11} /> LAN ({serverState.bind_host || '0.0.0.0'})
-                    </span>
-                  )
-                ) : (
-                  <span className="pill" title="Solo accesible desde este equipo (127.0.0.1)">
-                    <Lock size={11} /> Solo local
-                  </span>
-                )}
-                <button
-                  className="btn btn-sm"
-                  disabled={clientBusy !== null}
-                  onClick={() => handleConfigureClient('opencode')}
-                  title="Configurar OpenCode para usar el modelo activo"
-                >
-                  <Plug size={12} color="var(--cyan)" />
-                  {clientBusy === 'opencode' ? 'Configurando...' : 'Configurar OpenCode'}
-                </button>
-                <button
-                  className="btn btn-sm"
-                  disabled={clientBusy !== null}
-                  onClick={() => handleConfigureClient('deepseek-harness')}
-                  title="Configurar DeepSeek Harness para usar el modelo activo"
-                >
-                  <Plug size={12} color="var(--violet)" />
-                  {clientBusy === 'deepseek-harness' ? 'Configurando...' : 'Configurar DeepSeek Harness'}
-                </button>
-              </>
-            )}
+            <EngineLinks
+              serverState={serverState}
+              serviceMode={asService}
+              clientBusy={clientBusy}
+              onConfigureClient={handleConfigureClient}
+            />
           </div>
 
           <div className="topbar-right">
@@ -503,11 +467,15 @@ export function App() {
         )}
 
         <main className="content-scroll">
+          <AdoptedKeyNotice serverState={serverState} serviceMode={serviceMode === true} />
+          <StoppedEngineNotice serverState={serverState} />
+
           {tab === 'monitor' && (
             <DashboardPage
               history={history}
               latest={latest}
               serverState={serverState}
+              serviceMode={asService}
               logs={logs}
               clientsStatus={clientsStatus}
               clientBusy={clientBusy}
@@ -532,6 +500,7 @@ export function App() {
               config={config}
               setConfig={setConfig}
               serverState={serverState}
+              serviceMode={asService}
               lanIps={systemInfo?.lan_ips ?? []}
               onStart={handleStart}
               onStop={handleStop}
@@ -578,9 +547,9 @@ export function App() {
             />
           )}
 
-          {tab === 'router' && <RouterPage showUsage={!EMBEDDED} />}
-          {tab === 'providers' && <RouterPage showUsage={false} view="providers" />}
-          {tab === 'users' && <RouterPage showUsage={false} view="users" />}
+          {tab === 'router' && <RouterPage showUsage={!EMBEDDED} serviceMode={asService} />}
+          {tab === 'providers' && <RouterPage showUsage={false} view="providers" serviceMode={asService} />}
+          {tab === 'users' && <RouterPage showUsage={false} view="users" serviceMode={asService} />}
           {tab === 'usage' && <UsagePage />}
           {tab === 'context-kernel' && <ContextKernelPage />}
 

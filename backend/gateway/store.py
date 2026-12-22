@@ -22,6 +22,7 @@ from backend.gateway.models import (
     GatewayBackend,
     GatewayClient,
     GatewayConfig,
+    GatewayRoute,
     GatewayState,
 )
 from backend.gateway.usage import Tariff, UsageSettings
@@ -182,6 +183,27 @@ class GatewayStore:
             if len(self._state.backends) == before:
                 return False
             self._secrets.delete_secret(self._secret_key(backend_id))
+            self._save()
+            return True
+
+    # ── composite routes ─────────────────────────────────────────────────
+    def list_routes(self) -> list[GatewayRoute]:
+        with self._lock:
+            return [r.model_copy(deep=True) for r in self._state.routes]
+
+    def upsert_route(self, route: GatewayRoute) -> GatewayRoute:
+        with self._lock:
+            incoming = route.model_copy(deep=True)
+            self._state.routes = [r for r in self._state.routes if r.id != incoming.id] + [incoming]
+            self._save()
+            return incoming
+
+    def delete_route(self, route_id: str) -> bool:
+        with self._lock:
+            before = len(self._state.routes)
+            self._state.routes = [r for r in self._state.routes if r.id != route_id]
+            if len(self._state.routes) == before:
+                return False
             self._save()
             return True
 

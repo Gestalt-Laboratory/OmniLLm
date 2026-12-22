@@ -1,6 +1,7 @@
 """Hugging Face model discovery, quantization inspector, and download manager."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -10,7 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+import httpx
+from huggingface_hub import HfApi, hf_hub_url
+from huggingface_hub.hf_api import RepoFile
 
 from backend.models import (
     DownloadRequest,
@@ -20,6 +23,7 @@ from backend.models import (
     HFSearchResult,
     ModelFormat,
 )
+from backend.services.hf_downloader import DownloadCancelled, RemoteFile, discard_partial, download_file
 from backend.services.model_scanner import compatible_engines_for, extract_quantization
 
 SHARD_RE = re.compile(r"^(.*?)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -163,11 +167,27 @@ def _hardware_fit_badge(total_bytes: int, gpu_vram_mib: float, ram_total_bytes: 
 class HFService:
     """Manages Hugging Face queries, quantization listing, and active downloads."""
 
-    def __init__(self, on_download_complete: Optional[Callable[[str], None]] = None) -> None:
+    def __init__(
+        self,
+        on_download_complete: Optional[Callable[[str], None]] = None,
+        *,
+        state_path: Optional[Path] = None,
+        resolver: Optional[Callable[[str, list[str], str], list[RemoteFile]]] = None,
+        transport: Optional[httpx.BaseTransport] = None,
+        download_options: Optional[dict] = None,
+    ) -> None:
+        """``state_path`` keeps the download list across restarts; ``resolver``, ``transport`` and
+        ``download_options`` (``download_file``'s chunk size, workers…) let tests replace the Hub."""
         self._lock = threading.Lock()
         self._tasks: dict[str, DownloadTask] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._on_download_complete = on_download_complete
+        self._state_path = state_path
+        self._resolver = resolver or self._resolve_remote
+        self._transport = transport
+        self._download_options = dict(download_options or {})
+        self._interrupted: list[str] = []
+        self._load_tasks()
 
     def _api(self, token: str = "") -> HfApi:
         tok = token.strip() or None
@@ -422,6 +442,57 @@ class HFService:
         options.sort(key=lambda o: o.total_bytes)
         return options
 
+    # ── downloads ─────────────────────────────────────────────────────────
+    def _save_tasks_locked(self) -> None:
+        """The task list on disk (no token in it), so a restart of OmniLLm can resume what was running."""
+        if self._state_path is None:
+            return
+        keep = list(self._tasks.values())[-50:]
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+            tmp.write_text(json.dumps([t.model_dump(mode="json") for t in keep], ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._state_path)
+        except OSError:
+            pass
+
+    def _load_tasks(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            items = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for item in items if isinstance(items, list) else []:
+            try:
+                task = DownloadTask.model_validate(item)
+            except ValueError:
+                continue
+            if task.status in ("queued", "downloading"):
+                # Cut by the restart: its chunks on disk are kept, `resume_interrupted` carries on from them.
+                task.status = "queued"
+                task.phase = "reanudando"
+                task.speed_mbps = 0.0
+                task.eta_seconds = None
+                self._interrupted.append(task.id)
+            self._tasks[task.id] = task
+            self._cancel_events[task.id] = threading.Event()
+
+    def resume_interrupted(self, token: str = "") -> int:
+        """Start again the downloads a restart cut (called once at start-up); returns how many."""
+        with self._lock:
+            ids, self._interrupted = list(self._interrupted), []
+        for task_id in ids:
+            self._launch(task_id, token)
+        return len(ids)
+
+    def _launch(self, task_id: str, token: str) -> None:
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._cancel_events[task_id] = cancel_ev
+            self._save_tasks_locked()
+        threading.Thread(target=self._run_download, args=(task_id, token, cancel_ev), daemon=True).start()
+
     def start_download(self, req: DownloadRequest, token: str = "") -> DownloadTask:
         task_id = uuid.uuid4().hex[:10]
         files_to_fetch = list(req.files)
@@ -442,147 +513,136 @@ class HFService:
             percent=0.0,
             created_at=datetime.now(timezone.utc).isoformat(),
         )
-        cancel_ev = threading.Event()
         with self._lock:
             self._tasks[task_id] = task
-            self._cancel_events[task_id] = cancel_ev
-
-        t = threading.Thread(
-            target=self._run_download,
-            args=(task_id, req, files_to_fetch, token, cancel_ev),
-            daemon=True,
-        )
-        t.start()
+        self._launch(task_id, token)
         return task.model_copy(deep=True)
 
-    def _measure_dir_bytes(self, folder: Path, target_files: list[str]) -> int:
-        total = 0
-        # Check completed target files
-        for rel in target_files:
-            if rel == "__ALL__":
-                continue
-            p = folder / rel
-            if p.exists() and p.is_file():
-                try:
-                    total += p.stat().st_size
-                except OSError:
-                    pass
-        # Check in-progress .incomplete files in HF local cache
-        dl_cache = folder / ".cache" / "huggingface" / "download"
-        if dl_cache.exists():
-            for root, _, fns in os.walk(dl_cache):
-                for fn in fns:
-                    if fn.endswith(".incomplete"):
-                        try:
-                            total += (Path(root) / fn).stat().st_size
-                        except OSError:
-                            pass
-        if "__ALL__" in target_files and folder.exists():
-            for root, dirs, fns in os.walk(folder):
-                dirs[:] = [d for d in dirs if d != ".cache"]
-                for fn in fns:
-                    try:
-                        total += (Path(root) / fn).stat().st_size
-                    except OSError:
-                        pass
-        return total
-
-    def _run_download(
-        self,
-        task_id: str,
-        req: DownloadRequest,
-        files_to_fetch: list[str],
-        token: str,
-        cancel_ev: threading.Event,
-    ) -> None:
-        base_dir = Path(req.target_dir)
-        is_full_repo = "__ALL__" in files_to_fetch
-        if is_full_repo:
-            dest_dir = base_dir / req.repo_id.split("/")[-1]
-        else:
-            dest_dir = base_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
+    def retry_download(self, task_id: str, token: str = "") -> bool:
+        """Carry on a failed or cancelled download from the chunks already on disk."""
         with self._lock:
-            self._tasks[task_id].status = "downloading"
+            task = self._tasks.get(task_id)
+            if task is None or task.status not in ("failed", "cancelled"):
+                return False
+            task.status = "queued"
+            task.error = ""
+            task.phase = ""
+        self._launch(task_id, token)
+        return True
 
-        # Monitor thread to sample disk bytes & speed
-        done_flag = threading.Event()
+    def _resolve_remote(self, repo_id: str, files: list[str], token: str) -> list[RemoteFile]:
+        """The files to fetch, pinned to the repo's current commit, with their size and SHA-256."""
+        api = self._api(token)
+        revision = api.model_info(repo_id).sha
+        if "__ALL__" in files:
+            entries = [e for e in api.list_repo_tree(repo_id, revision=revision, recursive=True) if isinstance(e, RepoFile)]
+        else:
+            entries = [e for e in api.get_paths_info(repo_id, files, revision=revision) if isinstance(e, RepoFile)]
+            missing = sorted(set(files) - {e.path for e in entries})
+            if missing:
+                raise RuntimeError(f"No están en {repo_id}: {', '.join(missing)}")
+        return [
+            RemoteFile(
+                path=e.path,
+                url=hf_hub_url(repo_id, e.path, revision=revision),
+                size=int(e.size or 0),
+                etag=(e.lfs.sha256 if e.lfs else (e.blob_id or "")),
+            )
+            for e in entries
+        ]
 
-        def monitor_progress() -> None:
-            last_bytes = 0
-            last_ts = time.monotonic()
-            while not done_flag.is_set() and not cancel_ev.is_set():
+    def _run_download(self, task_id: str, token: str, cancel_ev: threading.Event) -> None:
+        with self._lock:
+            task = self._tasks[task_id].model_copy(deep=True)
+        base_dir = Path(task.target_dir)
+        dest_dir = base_dir / task.repo_id.split("/")[-1] if "__ALL__" in task.files else base_dir
+        progress = {"bytes": 0}
+        plock = threading.Lock()
+
+        def add(n: int) -> None:
+            with plock:
+                progress["bytes"] += n
+
+        def set_phase(phase: str) -> None:
+            with self._lock:
+                self._tasks[task_id].phase = phase
+
+        stop_monitor = threading.Event()
+
+        def monitor() -> None:
+            last_bytes, last_ts, speed, last_save = None, time.monotonic(), 0.0, time.monotonic()
+            while not stop_monitor.wait(1.0):
                 now = time.monotonic()
-                cur_bytes = self._measure_dir_bytes(dest_dir, files_to_fetch)
-                dt = max(0.1, now - last_ts)
-                speed_bps = max(0.0, (cur_bytes - last_bytes) / dt)
-                last_bytes = cur_bytes
-                last_ts = now
+                with plock:
+                    cur = progress["bytes"]
+                if last_bytes is not None:
+                    inst = max(0.0, (cur - last_bytes) / max(0.1, now - last_ts))
+                    speed = inst if speed == 0.0 else 0.3 * inst + 0.7 * speed  # smoothed over ~3 s
+                last_bytes, last_ts = cur, now
                 with self._lock:
                     t = self._tasks[task_id]
-                    t.downloaded_bytes = cur_bytes
+                    t.downloaded_bytes = cur
                     if t.total_bytes > 0:
-                        t.percent = min(99.9, round((cur_bytes / t.total_bytes) * 100.0, 1))
-                        rem = max(0, t.total_bytes - cur_bytes)
-                        t.eta_seconds = int(rem / speed_bps) if speed_bps > 1024 else None
-                    t.speed_mbps = round(speed_bps / (1024 * 1024), 2)
-                time.sleep(0.75)
+                        t.percent = min(99.9, round(cur / t.total_bytes * 100.0, 1))
+                        t.eta_seconds = int(max(0, t.total_bytes - cur) / speed) if speed > 1024 else None
+                    t.speed_mbps = round(speed / (1024 * 1024), 2)
+                    if now - last_save > 5.0:
+                        self._save_tasks_locked()
+                        last_save = now
 
-        mon = threading.Thread(target=monitor_progress, daemon=True)
-        mon.start()
-
-        tok = token.strip() or None
-        saved = ""
+        remotes: list[RemoteFile] = []
         try:
-            if is_full_repo:
-                saved = snapshot_download(
-                    repo_id=req.repo_id,
-                    local_dir=str(dest_dir),
-                    token=tok,
-                )
-            else:
-                for rel_file in files_to_fetch:
-                    if cancel_ev.is_set():
-                        raise RuntimeError("Descarga cancelada por el usuario")
-                    p = hf_hub_download(
-                        repo_id=req.repo_id,
-                        filename=rel_file,
-                        local_dir=str(dest_dir),
-                        token=tok,
-                    )
-                    if not saved:
-                        saved = p
-
-            done_flag.set()
-            if cancel_ev.is_set():
-                with self._lock:
-                    self._tasks[task_id].status = "cancelled"
-                return
-
-            final_bytes = self._measure_dir_bytes(dest_dir, files_to_fetch)
+            remotes = self._resolver(task.repo_id, task.files, token)
+            with self._lock:
+                t = self._tasks[task_id]
+                t.status = "downloading"
+                t.total_bytes = sum(r.size for r in remotes) or t.total_bytes
+                self._save_tasks_locked()
+            threading.Thread(target=monitor, daemon=True).start()
+            headers = {"Authorization": f"Bearer {token.strip()}"} if token.strip() else {}
+            saved = ""
+            root = dest_dir.resolve()
+            for remote in remotes:
+                dest = (dest_dir / remote.path).resolve()
+                if root not in dest.parents:
+                    raise RuntimeError(f"Ruta fuera de la carpeta de destino: {remote.path}")
+                download_file(remote, dest, headers=headers, cancel=cancel_ev, on_bytes=add, on_phase=set_phase,
+                              transport=self._transport, **self._download_options)
+                set_phase("")
+                saved = saved or str(dest)
+            stop_monitor.set()
             with self._lock:
                 t = self._tasks[task_id]
                 t.status = "completed"
-                t.downloaded_bytes = final_bytes or t.total_bytes
-                t.total_bytes = t.total_bytes or final_bytes
+                t.downloaded_bytes = t.total_bytes
                 t.percent = 100.0
                 t.speed_mbps = 0.0
                 t.eta_seconds = 0
+                t.phase = ""
                 t.saved_path = saved
-
+                self._save_tasks_locked()
             if self._on_download_complete:
                 self._on_download_complete(str(base_dir))
-        except Exception as exc:
-            done_flag.set()
+        except DownloadCancelled:
+            stop_monitor.set()
+            for remote in remotes:  # cancelled by the user: nothing to resume
+                discard_partial(dest_dir / remote.path)
             with self._lock:
                 t = self._tasks[task_id]
-                if cancel_ev.is_set():
-                    t.status = "cancelled"
-                    t.error = "Cancelada por el usuario"
-                else:
-                    t.status = "failed"
-                    t.error = str(exc)
+                t.status = "cancelled"
+                t.error = "Cancelada por el usuario"
+                t.phase = ""
+                t.speed_mbps = 0.0
+                self._save_tasks_locked()
+        except Exception as exc:  # noqa: BLE001 - shown on the task; its chunks stay for a retry
+            stop_monitor.set()
+            with self._lock:
+                t = self._tasks[task_id]
+                t.status = "failed"
+                t.error = f"{exc} (lo descargado se conserva: «Reintentar» continúa desde ahí)"
+                t.phase = ""
+                t.speed_mbps = 0.0
+                self._save_tasks_locked()
 
     def list_downloads(self) -> list[DownloadTask]:
         with self._lock:
@@ -596,6 +656,5 @@ class HFService:
                 return False
             ev.set()
             if task.status in ("queued", "downloading"):
-                task.status = "cancelled"
-                task.error = "Cancelación solicitada"
+                task.error = "Cancelando…"
             return True

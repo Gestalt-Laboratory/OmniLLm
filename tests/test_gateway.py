@@ -197,6 +197,63 @@ def test_browsers_and_foreign_hosts_are_refused(gw) -> None:
     assert r.status_code == 403
 
 
+def _fake_own_ips(monkeypatch, *ips: str) -> None:
+    from backend.gateway import self_hosts
+
+    own = tuple(self_hosts.OwnAddress(ip, 6 if ":" in ip else 4, False) for ip in ips)
+    monkeypatch.setattr(self_hosts, "_collect", lambda: own)
+    monkeypatch.setattr(self_hosts, "_cache", (0.0, ()))
+
+
+def test_a_loopback_router_does_not_accept_this_machines_ip(gw, monkeypatch) -> None:
+    _fake_own_ips(monkeypatch, "192.168.50.130")
+    client, _, keys = gw  # listens on 127.0.0.1
+    r = client.get("/v1/models", headers={**_auth(keys["normal"]), "Host": "192.168.50.130"})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "host_refused"
+
+
+def test_a_lan_router_accepts_its_ip_but_not_client_ips_or_spoofable_names(tmp_path, monkeypatch) -> None:
+    """A LAN client calls the router by this machine's IP: no need to list it in ``allowed_hosts``."""
+    _fake_own_ips(monkeypatch, "192.168.50.130")
+    store = _store(tmp_path)
+    store.set_config(GatewayConfig(enabled=True, host="0.0.0.0", port=7870, allowed_hosts=["mi-pc"]))
+    _, key = store.create_client("lan")
+    client = TestClient(create_gateway_app(store, lambda: ENGINE, transport=httpx.MockTransport(Upstream())))
+
+    def code(host: str) -> int:
+        return client.get("/v1/models", headers={**_auth(key), "Host": host}).status_code
+
+    assert code("192.168.50.130:7870") == 200
+    assert code("MI-PC:7870") == 200
+    # allowed_hosts is not a client allowlist, and names that can be spoofed on the LAN are not added on their own.
+    for host in ("192.168.50.219", "mi-pc.local", "evil.example"):
+        assert code(host) == 403, host
+
+
+def test_own_ips_skip_loopback_link_local_and_put_virtual_interfaces_last(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.gateway import self_hosts
+
+    addrs = {
+        "docker0": [SimpleNamespace(family=socket.AF_INET, address="172.17.0.1")],
+        "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
+        "tun0": [SimpleNamespace(family=socket.AF_INET, address="10.10.0.30")],
+        "eno1": [
+            SimpleNamespace(family=socket.AF_INET, address="192.168.50.130"),
+            SimpleNamespace(family=socket.AF_INET6, address="fe80::1%eno1"),
+            SimpleNamespace(family=socket.AF_INET6, address="fd00::5"),
+            SimpleNamespace(family=getattr(socket, "AF_PACKET", -1), address="aa:bb"),
+        ],
+    }
+    monkeypatch.setattr(self_hosts.psutil, "net_if_addrs", lambda: addrs)
+    monkeypatch.setattr(self_hosts, "_cache", (0.0, ()))
+    assert self_hosts.own_ips("0.0.0.0") == ["192.168.50.130", "172.17.0.1", "10.10.0.30"]
+    assert self_hosts.own_ips("::") == ["192.168.50.130", "fd00::5", "172.17.0.1", "10.10.0.30"]
+    assert self_hosts.own_ips("192.168.50.130") == ["192.168.50.130"]
+    assert self_hosts.own_ips("::1") == []
+
+
 def test_unreachable_backend_is_502_and_bad_json_400(gw) -> None:
     client, _, keys = gw
     r = client.post("/v1/chat/completions", json={"model": "caido/m"}, headers=_auth(keys["normal"]))

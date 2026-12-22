@@ -5,12 +5,28 @@ import {
   Eye,
   Flame,
   Package,
+  RotateCcw,
   Search,
   Sparkles,
   XCircle,
 } from 'lucide-react'
 import { api, formatBytes, formatCompactNumber } from '../api'
 import { DownloadTask, HFQuantOption, HFSearchResult, ModelFolder } from '../types'
+
+const STATUS_LABEL: Record<string, string> = {
+  queued: 'en cola',
+  downloading: 'descargando',
+  completed: 'completada',
+  failed: 'fallida',
+  cancelled: 'cancelada',
+}
+
+function formatEta(seconds: number): string {
+  if (seconds < 60) return `${seconds} s`
+  const m = Math.floor(seconds / 60)
+  if (m < 60) return `${m} min ${seconds % 60} s`
+  return `${Math.floor(m / 60)} h ${m % 60} min`
+}
 
 interface HubPageProps {
   folders: ModelFolder[]
@@ -429,7 +445,7 @@ export const HubPage: React.FC<HubPageProps> = ({
                             : 'info'
                       }`}
                     >
-                      {d.status}
+                      {d.phase || STATUS_LABEL[d.status] || d.status}
                     </span>
                     {(d.status === 'downloading' || d.status === 'queued') && (
                       <button
@@ -438,6 +454,11 @@ export const HubPage: React.FC<HubPageProps> = ({
                         onClick={() => api.cancelHFDownload(d.id)}
                       >
                         <XCircle size={13} /> Cancelar
+                      </button>
+                    )}
+                    {(d.status === 'failed' || d.status === 'cancelled') && (
+                      <button className="btn btn-sm" type="button" onClick={() => api.retryHFDownload(d.id)}>
+                        <RotateCcw size={13} /> {d.status === 'failed' ? 'Reintentar' : 'Volver a descargar'}
                       </button>
                     )}
                   </div>
@@ -453,7 +474,7 @@ export const HubPage: React.FC<HubPageProps> = ({
                   </span>
                   <span>
                     {d.speed_mbps > 0 ? `${d.speed_mbps.toFixed(2)} MB/s` : ''}
-                    {d.eta_seconds ? ` · ETA ${d.eta_seconds}s` : ''}
+                    {d.eta_seconds ? ` · quedan ${formatEta(d.eta_seconds)}` : ''}
                     {d.error ? ` · ${d.error}` : ''}
                   </span>
                 </div>

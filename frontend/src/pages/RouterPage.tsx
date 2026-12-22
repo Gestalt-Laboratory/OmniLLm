@@ -17,6 +17,8 @@ import {
 import { EMPTY_TARIFF, TariffFields, UsageCard, formatCost } from './RouterUsage'
 import { UsersCard, isUser } from './RouterUsers'
 import { ProviderPicker } from './ProviderPicker'
+import { RoutesCard } from './RouterRoutes'
+import { SERVICE_ROUTER_NOTE } from '../serviceMode'
 
 const EMPTY_BACKEND: GatewayBackend = {
   id: '',
@@ -316,7 +318,13 @@ function PersonCell({
  * published to each; `all` (standalone OmniLLm): everything, with the usage ledger at the bottom. */
 export type RouterView = 'all' | 'providers' | 'users'
 
-export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = ({ showUsage = true, view = 'all' }) => {
+/** `serviceMode` (OmniLLm as a service of the Plataforma): the router is internal (127.0.0.1, its port and names are
+ * not shown nor changed) and accounts and their keys are managed in the Plataforma, so no program keys here. */
+export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serviceMode?: boolean }> = ({
+  showUsage = true,
+  view = 'all',
+  serviceMode = false,
+}) => {
   const showProviders = view !== 'users'
   const showUsers = view !== 'providers'
   const [status, setStatus] = useState<GatewayStatus | null>(null)
@@ -421,6 +429,7 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = 
       .map((h) => h.trim())
       .filter(Boolean),
   })
+  // Service mode: only on/off (its port as saved); `api` sends it on 127.0.0.1 with no names, as it must be there.
   const toggleRouter = (enabled: boolean) => run(() => api.setGatewayConfig({ enabled, ...listenConfig() }))
   const savedLan = !!status && !['127.0.0.1', 'localhost', '::1'].includes(status.config.host)
   const listenChanged =
@@ -506,6 +515,12 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = 
             />
           </label>
 
+          {serviceMode ? (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              <Lock size={13} style={{ flexShrink: 0 }} />
+              <span>{SERVICE_ROUTER_NOTE}.</span>
+            </div>
+          ) : (
           <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
             <div className="field" style={{ width: 140 }}>
               <label>Puerto</label>
@@ -527,12 +542,12 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = 
             </div>
             {lan && (
               <div className="field" style={{ minWidth: 260, flex: 1 }}>
-                <label title="El nombre o la IP con que lo llaman los otros equipos; cualquier otro Host se rechaza">
-                  Nombres con que lo llaman (IP o nombre de este equipo)
+                <label title="Las IPs de este equipo se aceptan siempre. Añade aquí solo los nombres con que lo llamen (su nombre de equipo, un alias DNS). No es una lista de equipos cliente: quién entra lo deciden el cortafuegos y la clave de cada uno.">
+                  Nombres de este equipo (opcional; sus IPs ya valen)
                 </label>
                 <input
                   className="input mono"
-                  placeholder="192.168.1.10, servidor.lan"
+                  placeholder="mi-pc, ia.empresa.lan"
                   value={allowedHosts}
                   onChange={(e) => setAllowedHosts(e.target.value)}
                 />
@@ -556,11 +571,12 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = 
               {routerUrl} <Copy size={11} />
             </button>
           </div>
+          )}
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-            {savedLan ? (
-              <span className="pill warn" title="Cada equipo necesita su clave. Las peticiones viajan sin cifrar por la red local: úsalo sólo entre equipos de la compañía.">
-                <Network size={12} /> Escucha en la red local: {(status?.config.allowed_hosts || []).join(', ') || 'sin nombres permitidos'}
+            {serviceMode ? null : savedLan ? (
+              <span className="pill warn" title="Cualquier equipo de la red puede llamarlo, pero cada uno necesita su clave. Las peticiones viajan sin cifrar por la red local: úsalo sólo entre equipos de la compañía.">
+                <Network size={12} /> Red local · los otros equipos lo llaman por: {(status?.lan_hosts || []).join(', ') || 'la IP de este equipo'}
               </span>
             ) : (
               <span className="pill">
@@ -867,13 +883,15 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView }> = 
         )}
       </div>
 
+      <RoutesCard backends={backends} localModel={status?.local_engine.running ? status.local_engine.model : ''} onError={setError} />
+
       <ContextCard onError={setError} />
       </>)}
 
-      {showUsers && <UsersCard clients={clients} onChanged={refresh} onError={setError} />}
+      {showUsers && <UsersCard clients={clients} onChanged={refresh} onError={setError} serviceMode={serviceMode} />}
 
-      {/* ── Agentes y aplicaciones (claves sin persona) ────────────── */}
-      {showUsers && (
+      {/* ── Agentes y aplicaciones (claves sin persona; in service mode they are legacy keys, listed above) ── */}
+      {showUsers && !serviceMode && (
       <div className="card">
         <div className="card-header">
           <div>

@@ -84,7 +84,7 @@ def test_strata_resident_experts_only_for_hy4_flash(tmp_path: Path):
         ("127.0.0.1", ["--access", "local"]),
         ("", ["--access", "local"]),
         ("0.0.0.0", ["--access", "lan"]),
-        ("192.168.0.130", ["--access", "address", "--listen", "192.168.0.130"]),
+        ("192.168.50.130", ["--access", "address", "--listen", "192.168.50.130"]),
     ],
 )
 def test_strata_access_from_host(tmp_path: Path, host: str, expected: list[str]):

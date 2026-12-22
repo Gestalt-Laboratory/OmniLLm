@@ -8,7 +8,9 @@ va cada petición:
 - a **otra API**, compatible con OpenAI o con Anthropic: tus propios servidores o proveedores en la nube.
 
 Escucha en su propio puerto (por defecto `http://127.0.0.1:7870`), separado de la API de gestión de OmniLLm: por
-el router solo pasa inferencia, nunca el lanzamiento de motores, MCP, el agente ni los ajustes.
+el router solo pasa inferencia, nunca el lanzamiento de motores, MCP, el agente ni los ajustes. Dentro de la
+Plataforma es **interno**: los programas y los demás equipos entran por la pasarela de la Plataforma con la clave de
+su cuenta (ver [Dentro de la Plataforma](#dentro-de-la-plataforma-modo-servicio)).
 
 Se configura en la página **Router** de OmniLLm.
 
@@ -37,6 +39,82 @@ cosas:
 | `local/<modelo>` | El motor local, explícitamente |
 | `<backend>/<modelo>` | Ese backend; `<modelo>` se envía tal cual |
 | `<modelo>` | El primer backend que lo declare, los privados primero |
+| `fallback/<id>`, `fusion/<id>` | Una ruta compuesta guardada en la página Router (ver abajo) |
+| `fallback`, `fusion` | Una ruta compuesta definida en la propia petición (ver abajo) |
+
+### Rutas compuestas: fallback y fusion
+
+Una ruta compuesta pone varios modelos detrás de un solo nombre. Hay dos tipos:
+
+- **Fallback ordenado:** prueba los modelos en orden hasta que uno responde. Pasa al siguiente si el backend no
+  contesta o responde 401, 403, 404, 408, 409, 425, 429, 5xx o 529. Un 400, 413 o 422 no se reintenta, porque el
+  siguiente recibiría la misma petición errónea. Con streaming, la decisión se toma antes de enviar el primer byte al
+  cliente: un corte a mitad de respuesta no se reintenta. Sirve para todos los endpoints.
+- **Fusion:** varios modelos trabajan en la misma petición y el cliente recibe una sola respuesta. Solo en
+  `/v1/chat/completions`. Tiene dos modos (`mode`):
+  - **`revision`** (resolver → revisar → corregir). Es el más útil con dos modelos. El primero resuelve la
+    petición tal cual, con herramientas y sin streaming. Si llama a herramientas, su respuesta va al cliente sin
+    revisar: los pasos intermedios de un agente no cuestan nada extra. Si responde con texto, los demás la revisan
+    en paralelo y contestan `APROBADO` o una lista breve de errores concretos (1024 tokens como máximo, o
+    `panel_max_tokens`). Si todos aprueban, esa es la respuesta y no hay tercera llamada. Si no, el que resolvió
+    (o el `synthesizer`, si la ruta lo nombra) recibe su respuesta como su turno anterior junto con las revisiones,
+    y escribe la versión final; esta llega en streaming si el cliente lo pidió. Una respuesta aprobada llega al
+    cliente de una vez, también en formato streaming.
+  - **`sintesis`** (el modo por defecto en la petición). Todos responden en paralelo, sin streaming y sin llamar a
+    herramientas (`tool_choice: "none"`). El sintetizador (por defecto, el primero) escribe la respuesta final con
+    streaming y herramientas. Si el sintetizador estaba en el panel, recibe su borrador como su turno anterior y
+    solo los borradores de los demás. Por defecto, el panel solo trabaja en los turnos del usuario: un turno que
+    sigue a un resultado de herramienta va directo al sintetizador (`every_turn: true` cambia esto).
+  - **Ahorro de tokens en los dos modos:** las instrucciones y los borradores van al final de la conversación,
+    nunca al principio. Así la caché de prefijo del backend (motor local, DeepSeek, Anthropic) reutiliza la
+    conversación que ese mismo modelo acaba de leer. Además, de los borradores se quitan los bloques `<think>`.
+  - Si no responde ningún modelo, el router devuelve un 502 `fusion_panel_failed`.
+
+**¿Compensa?** `scripts/bench_fusion.py` lo mide. Envía tareas con respuesta comprobable
+(`scripts/bench_fusion_tareas.jsonl`) a cada modelo por separado, en `revision` (en los dos órdenes) y en
+`sintesis`. Después compara aciertos, tiempo y llamadas, y cuenta cuántos fallos de un modelo arregla la fusion y
+cuántos aciertos estropea. Las peticiones llevan `X-OmniLLm-Confidencial: 1`, así que nunca llegan a una API
+pública. Con un solo modelo mide la autorrevisión (`revision:a→a`). Usa una clave propia para el banco: así su
+consumo se ve aparte en la página de Uso.
+
+```bash
+.venv/bin/python scripts/bench_fusion.py --modelo omnillm --dificiles --salida bench.json
+```
+
+Si `OMNILLM_KEY` no está definida, el script pide la clave sin mostrarla en pantalla. Con `--dificiles` usa 35 tareas
+más duras: cálculo de muchos pasos, combinatoria, fechas con husos horarios, acertijos y trazas de código.
+Cada respuesta la calcula `scripts/gen_bench_fusion_dificiles.py`, no una persona. Si un modelo acierta casi
+todo en solitario, la fusion no tiene margen para mejorar: hacen falta tareas en las que falle a menudo.
+
+**Rutas guardadas.** El administrador las crea en la página Router, en «Rutas compuestas». Cada una aparece en
+`GET /v1/models` como `fallback/<id>` o `fusion/<id>`, con su descripción y sus modelos en
+`omnillm.route`. Cualquier agente la usa como un modelo más, sin campos extra: OpenCode, Claude Code…
+También se gestionan por API: `GET /api/gateway/routes`, `PUT` y `DELETE /api/gateway/routes/<id>`.
+
+**En la petición.** Para probar o para scripts, las opciones van en un campo con el nombre del tipo. El router quita
+ese campo antes de enviar nada al backend:
+
+```json
+{"model": "fallback", "fallback": {"models": ["local/qwen4", "empresa/llama-70b"]}, "messages": [...]}
+{"model": "fusion",
+ "fusion": {"models": ["local/qwen4", "empresa/llama-70b"], "mode": "revision"},
+ "messages": [...]}
+```
+
+Cada ruta lleva entre 2 y 8 modelos, y una ruta no puede contener otra.
+
+- **NDA:** todos los modelos se resuelven antes de la primera llamada. En una petición confidencial, uno solo en un
+  backend público hace que la petición entera reciba un 403, aunque vaya el último de la lista. Un cliente NDA solo ve
+  en `/v1/models` las rutas cuyos modelos son todos privados.
+- **Modelos no disponibles:** un modelo que ahora no se puede enrutar (el motor local apagado, un modelo borrado) se
+  salta y se avisa en la cabecera de la respuesta.
+- **Consumo:** cada llamada es una fila del registro de uso, con su modelo, backend y coste. La columna API lleva
+  `·fallback`, `·fallback:fallido`, `·fusion:panel`, `·fusion:sintesis`, `·fusion:directo`, `·fusion:resolutor`,
+  `·fusion:revisor` o `·fusion:correccion`.
+- **Cabeceras:** `X-OmniLLm-Fallback` (el modelo que respondió) y `X-OmniLLm-Fallback-Saltados`; `X-OmniLLm-Fusion` (los
+  modelos que han trabajado en la respuesta), `X-OmniLLm-Fusion-Fallidos` y `X-OmniLLm-Fusion-Paso` (`panel`,
+  `directo`, `aprobado`, `corregido`, `herramientas` o `sin-revision`).
+- Los ids de backend `fusion` y `fallback` están reservados.
 
 ## Backends: privados y públicos
 
@@ -73,8 +151,15 @@ El script lee el registro como texto, sin ejecutarlo.
 - Un cliente marcado **NDA** solo llega a backends privados, pida lo que pida. Cualquier cliente puede marcar una
   petición como confidencial con la cabecera `X-OmniLLm-Confidencial: 1`, que solo endurece, nunca relaja.
 - Una petición confidencial hacia un backend público recibe un **403**: no hay alternativa automática hacia la nube.
+- En la Plataforma, las personas y los programas no tienen clave `omk_`: son cuentas de la Plataforma, con su clave
+  `plk_…`, y llegan por la pasarela. Las `omk_` que quedan son las internas (`microharness`, `asesor`) y las antiguas,
+  que solo valen desde este equipo.
 
 ## Conectar los agentes
+
+> En la Plataforma los agentes no se conectan al router: usan la pasarela con la clave de su cuenta (Inicio →
+> «Conectar un agente», o el README de la Plataforma, «Conectar un agente desde otro equipo»). Esta sección es para
+> OmniLLm suelto.
 
 Activa el router en la página Router y crea un cliente para cada agente.
 
@@ -94,6 +179,77 @@ Activa el router en la página Router y crea un cliente para cada agente.
 
 - **Cualquier cliente compatible con OpenAI:** base URL `http://127.0.0.1:7870/v1`, la clave del cliente y el
   modelo `omnillm`.
+
+## Dentro de la Plataforma (modo servicio)
+
+Cuando la Plataforma arranca OmniLLm (`OMNILLM_SERVICE=1`), el router es interno: nadie de fuera lo llama a él. Los
+programas y los demás equipos usan la API de la pasarela de la Plataforma (`/v1/*`, en `http://127.0.0.1:7860` y en
+`https://<IP>:7443`) con la clave `plk_…` de su cuenta; la pasarela autentica la cuenta y reenvía la petición al
+router. El modo se lee del entorno una sola vez (`service_mode_from_env()`) y se pasa como parámetro a lo demás
+(`create_gateway_app(..., service=True, router_token=…)`, `ProcessManager(..., service=True)`…). OmniLLm suelto
+sigue como siempre, salvo lo marcado «siempre» al final.
+
+**El router solo escucha en este equipo.**
+
+- Al arrancar, si `gateway.json` tenía otro host o nombres permitidos, se cambian a `127.0.0.1` y `[]` antes de abrir
+  el puerto, con un aviso en el registro.
+- `PUT /api/gateway/config` con otro host o con nombres → 400: «En la Plataforma el router solo escucha en este
+  equipo; los demás entran por la pasarela».
+- Solo acepta `Host` de loopback (los nombres del propio equipo valen solo en OmniLLm suelto).
+- La página Router no muestra puerto, host, nombres ni «Copiar URL», sino «Router interno: los programas y los demás
+  equipos entran por la pasarela de la Plataforma con la clave de su cuenta».
+
+**Rama de confianza** (en `authenticate()`). Solo existe en modo servicio y con `OMNILLM_ROUTER_TOKEN` de 32
+caracteres o más: un token de cada arranque que genera la Plataforma y que solo conoce su pasarela. No es el token de
+gestión de OmniLLm (`OMNILLM_INTERNAL_TOKEN`), que nunca se manda a este puerto. La pasarela envía:
+
+| Cabecera | Valor |
+|---|---|
+| `X-Plataforma-Token` | `OMNILLM_ROUTER_TOKEN` |
+| `X-Plataforma-Cuenta` | El nombre de la cuenta, que debe ser un id válido tal cual (sin normalizar) |
+| `X-Plataforma-NDA` | `1` o `0`: la marca NDA de la cuenta |
+| `X-Plataforma-Proyectos` | Sus proyectos: `*` (todos), ids separados por comas o vacío (ninguno) |
+
+- Si llega cualquiera de ellas sin la rama, con otro token (`hmac.compare_digest`) o con un valor que no vale (cuenta
+  que falta, repetida, que no es un id o que es `microharness` o `asesor`; NDA que no es `0`/`1`; proyectos
+  inválidos) → 401, sin probar ninguna clave `omk_`.
+- Si todo vale, la petición es de un cliente que no se guarda: `GatewayClient(id=cuenta, name=cuenta, person=cuenta,
+  nda=…, ck_projects=…)`. Nunca se mezcla con una clave `omk_` ni con un cliente guardado del mismo id.
+- Un proyecto pedido con `X-OmniLLm-Project` que la cuenta no tiene se trata como confidencial sin consultar al hub,
+  con la misma respuesta para cualquier nombre no permitido: así no se averigua qué proyectos existen.
+- El registro de uso anota la cuenta como cliente y como persona.
+- Sin esas cabeceras, la clave `omk_` de siempre: el agente de la consola (`microharness`), el Asesor (`asesor`) y las
+  claves antiguas de los programas de este equipo que llamen al router directamente.
+
+**Los motores también solo escuchan en este equipo.**
+
+- `start_engine` lanza siempre en `127.0.0.1` y sin acceso externo; `/api/engines/start` y `/preview` dan 400 si se
+  pide otro host o acceso externo. Un preset de Strata queda en `127.0.0.1`, con `--access local --api-key-env
+  STRATA_API_KEY` al final de la orden.
+- Cada lanzamiento lleva una **clave interna** nueva (`secrets.token_urlsafe(32)`; la que mande la interfaz se
+  ignora). La usan el router, el chat y la telemetría, y nunca se devuelve: `/api/engines/status`, `/start` y `/stop`
+  dan `api_key: ""`. Ollama no admite clave: queda en loopback sin ella, y `plataforma doctor` lo avisa.
+- Al arrancar OmniLLm, un motor que ya estaba en marcha y escucha fuera de loopback se para: «Se ha parado el motor
+  anterior: escuchaba en la red. Vuelve a lanzarlo desde el Lanzador.» Uno en loopback sin clave interna se adopta,
+  con el aviso «Relánzalo para que su clave sea interna».
+- «Configurar OpenCode / DeepSeek Harness» → 409: «En la Plataforma conecta tus agentes con la clave de tu cuenta
+  (Inicio → Conectar un agente)».
+- La interfaz oculta lo que abriría la red: la URL del motor y la pastilla «LAN» de la barra superior, los botones
+  «Configurar», la tarjeta «Conectar clientes externos» del Monitor y, en el Lanzador, el bloque «Acceso de red» y la
+  clave. La página de usuarios del router remite a Plataforma → Cuentas, con las claves antiguas en solo lectura, y un
+  motor adoptado sin clave interna se avisa.
+
+**Siempre, también en OmniLLm suelto:**
+
+- `extra_args` no puede abrir un motor a la red ni tocar su clave: se rechaza cualquier `--flag` (sin distinguir
+  mayúsculas ni `_`/`-`, con o sin `=valor`) que sea, o abrevie con tres letras o más, `--host`, `--port`,
+  `--listen`, `--access`, `--api-key`, `--api-key-env`, `--no-api-key`, `--new-key`, `--show-key`, `--log-file` o
+  `--trust-remote-code`, y un `--set` que toque host, listen, access o api-key.
+- El entorno de cada motor sale limpio (`backend/services/engine_env.py`): sin `OMNILLM_*`, `MICROHARNESS_*`, `CK_*`,
+  `ASESOR_*`, `PLATAFORMA_*`, `*_INTERNAL_TOKEN` ni claves de proveedores de la nube (se conservan `HF_TOKEN`,
+  `HUGGING_FACE_HUB_TOKEN`, `OPENAI_BASE_URL` y `AZURE_OPENAI_ENDPOINT`). La clave del propio motor, `PATH`, CUDA y
+  ROCm se conservan.
+- La telemetría manda la clave del motor solo a `/metrics`.
 
 ## Contexto del proyecto (Context Kernel)
 
@@ -136,7 +292,8 @@ Cada petición que atiende el router deja una fila en `gateway_usage.db` (SQLite
 la clave, la **persona** a la que pertenece, el **proyecto**, el modelo, el backend, su privacidad, el estado, la
 duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca el texto.
 
-- **Persona**: un campo de cada clave (`person`, en Clientes); una persona puede tener varias claves.
+- **Persona**: un campo de cada clave (`person`, en Clientes); una persona puede tener varias claves. En la
+  Plataforma, una petición que llega por la pasarela anota su cuenta como cliente y como persona.
 - **Proyecto**: el `ck_project` de la clave o, si no tiene, el que el agente indique en la cabecera
   `X-OmniLLm-Project` (un id simple: letras, dígitos y `._:/-`, hasta 80 caracteres).
   MicroHarness la envía en cada turno con el proyecto del chat (el elegido en él, si es uno, o el del hub cuyo
@@ -165,6 +322,8 @@ duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca e
 
 ## Limitaciones actuales
 
-- Solo escucha en este equipo (loopback). Servir a otros equipos llegará con la red de modelos compartidos (#24).
+- Dentro de la Plataforma solo escucha en este equipo (loopback): los demás equipos entran por la pasarela de la
+  Plataforma, con HTTPS y la clave de su cuenta. En OmniLLm suelto, servir a otros equipos con TLS llegará con la red
+  de modelos compartidos (#24).
 - Aún no habla el formato nativo de Gemini ni la API Responses de OpenAI.
 - Las herramientas de servidor de Anthropic (búsqueda web…) se descartan cuando el backend no es Anthropic.

@@ -36,6 +36,8 @@ import {
   GatewayContextSettings,
   GatewayContextTest,
   GatewayRecentEntry,
+  GatewayRoute,
+  GatewayRouteView,
   GatewayStatus,
   GatewayHubProject,
   GatewayUsageGroup,
@@ -57,6 +59,7 @@ import {
   WorkspaceTrustInfo,
 } from './types'
 import { withBase } from './base'
+import { actsAsService, gatewayConfigFor, knownServiceMode, launchConfigFor, setKnownServiceMode } from './serviceMode'
 
 /** Filters of the usage ledger (dates as YYYY-MM-DD, both included). */
 export interface UsageFilters {
@@ -97,6 +100,17 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(msg)
   }
   return res.json() as Promise<T>
+}
+
+// Launches, previews, saved presets and the router's listening settings go as the Plataforma's service mode needs
+// them (this machine only, no external access, no key from the browser) unless OmniLLm is known to run standalone:
+// whatever a page sends, here and only here (serviceMode.ts).
+function launchAsSent(config: LaunchConfig): LaunchConfig {
+  return launchConfigFor(config, actsAsService(knownServiceMode()))
+}
+
+function gatewayAsSent(config: GatewayConfig): GatewayConfig {
+  return gatewayConfigFor(config, actsAsService(knownServiceMode()))
 }
 
 export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
@@ -147,7 +161,12 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
 }
 
 export const api = {
-  getAppMode: () => request<AppModeInfo>('/api/app/mode'),
+  // Keeps the mode for what is sent and for App (serviceMode.ts). A failure leaves it as it was: never standalone.
+  getAppMode: () =>
+    request<AppModeInfo>('/api/app/mode').then((res) => {
+      setKnownServiceMode(Boolean(res.service))
+      return res
+    }),
   getSystemInfo: () => request<SystemInfo>('/api/system/info'),
   getTelemetryHistory: () => request<TelemetrySnapshot[]>('/api/telemetry/history'),
   resetTelemetry: () => request<{ status: string }>('/api/telemetry/reset', { method: 'POST' }),
@@ -162,12 +181,12 @@ export const api = {
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {
       method: 'POST',
-      body: JSON.stringify(config),
+      body: JSON.stringify(launchAsSent(config)),
     }),
   startEngine: (config: LaunchConfig) =>
     request<ServerState>('/api/engines/start', {
       method: 'POST',
-      body: JSON.stringify(config),
+      body: JSON.stringify(launchAsSent(config)),
     }),
   stopEngine: () => request<ServerState>('/api/engines/stop', { method: 'POST' }),
   getEngineStatus: () => request<ServerState>('/api/engines/status'),
@@ -205,7 +224,7 @@ export const api = {
   savePreset: (name: string, config: LaunchConfig, id?: string) =>
     request<ModelPreset>('/api/presets', {
       method: 'POST',
-      body: JSON.stringify({ id, name, config }),
+      body: JSON.stringify({ id, name, config: launchAsSent(config) }),
     }),
   deletePreset: (id: string) => request<{ deleted: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
 
@@ -233,6 +252,8 @@ export const api = {
   getHFDownloads: () => request<DownloadTask[]>('/api/hf/downloads'),
   cancelHFDownload: (taskId: string) =>
     request<{ cancelled: boolean }>(`/api/hf/downloads/${taskId}/cancel`, { method: 'POST' }),
+  retryHFDownload: (taskId: string) =>
+    request<{ retried: boolean }>(`/api/hf/downloads/${taskId}/retry`, { method: 'POST' }),
 
   getSettings: () => request<AppSettings>('/api/settings'),
   saveSettings: (settings: AppSettings) =>
@@ -246,13 +267,18 @@ export const api = {
   // Model router (gateway)
   getGatewayStatus: () => request<GatewayStatus>('/api/gateway/status'),
   setGatewayConfig: (cfg: GatewayConfig) =>
-    request<GatewayStatus>('/api/gateway/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+    request<GatewayStatus>('/api/gateway/config', { method: 'PUT', body: JSON.stringify(gatewayAsSent(cfg)) }),
   getGatewayBackends: () => request<GatewayBackend[]>('/api/gateway/backends'),
   getGatewayCatalog: () => request<GatewayCatalogEntry[]>('/api/gateway/catalog'),
   saveGatewayBackend: (b: GatewayBackend) =>
     request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteGatewayBackend: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayRoutes: () => request<GatewayRouteView[]>('/api/gateway/routes'),
+  saveGatewayRoute: (r: GatewayRoute) =>
+    request<GatewayRouteView>(`/api/gateway/routes/${encodeURIComponent(r.id)}`, { method: 'PUT', body: JSON.stringify(r) }),
+  deleteGatewayRoute: (id: string) =>
+    request<{ deleted: boolean }>(`/api/gateway/routes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayClients: () => request<GatewayClient[]>('/api/gateway/clients'),
   createGatewayClient: (body: { id: string; name: string; nda: boolean; person?: string }) =>
     request<GatewayClientCreated>('/api/gateway/clients', { method: 'POST', body: JSON.stringify(body) }),

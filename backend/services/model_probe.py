@@ -28,7 +28,9 @@ from backend.services.model_scanner import (
     scan_local_models,
 )
 
-CACHE_SCHEMA_VERSION = 1
+# 2: Strata also accepts official builds it only recognises with --family/--model (strata scan), so results
+# cached by version 1 (such builds "incompatible") are probed again.
+CACHE_SCHEMA_VERSION = 2
 
 
 def _binary_fingerprint(engine_status: EngineStatus) -> tuple[str, float, int]:

@@ -1,0 +1,33 @@
+{"id": "hora-tren", "categoria": "aritmetica", "tipo": "texto", "respuesta": "12:15", "pregunta": "Un tren sale a las 9:40 y el viaje dura 2 h 35 min. ¿A qué hora llega? Responde en formato HH:MM."}
+{"id": "bate-pelota", "categoria": "trampa", "tipo": "numero", "respuesta": "5", "pregunta": "Un bate y una pelota cuestan 1,10 € en total. El bate cuesta 1 € más que la pelota. ¿Cuántos céntimos cuesta la pelota?"}
+{"id": "maquinas", "categoria": "trampa", "tipo": "numero", "respuesta": "5", "pregunta": "Si 5 máquinas hacen 5 piezas en 5 minutos, ¿cuántos minutos tardan 100 máquinas en hacer 100 piezas?"}
+{"id": "nenufares", "categoria": "trampa", "tipo": "numero", "respuesta": "47", "pregunta": "Una mancha de nenúfares duplica su tamaño cada día y tarda 48 días en cubrir todo el lago. ¿Cuántos días tarda en cubrir la mitad del lago?"}
+{"id": "letras-r", "categoria": "conteo", "tipo": "numero", "respuesta": "4", "pregunta": "¿Cuántas veces aparece la letra «r» en la palabra «ferrocarril»?"}
+{"id": "operaciones", "categoria": "aritmetica", "tipo": "numero", "respuesta": "378", "pregunta": "¿Cuánto es 17 × 23 − 156 ÷ 12?"}
+{"id": "sube-baja", "categoria": "aritmetica", "tipo": "numero", "respuesta": "240", "pregunta": "Una tienda sube un precio un 20 % y después lo rebaja un 20 %. Si el precio inicial era 250 €, ¿cuál es el precio final en euros?"}
+{"id": "dia-2000", "categoria": "fechas", "tipo": "texto", "respuesta": "sábado", "pregunta": "¿Qué día de la semana fue el 1 de enero de 2000? Responde solo con el nombre del día en español."}
+{"id": "dias-bisiesto", "categoria": "fechas", "tipo": "numero", "respuesta": "29", "pregunta": "¿Cuántos días pasan desde el 15 de febrero de 2024 hasta el 15 de marzo de 2024?"}
+{"id": "edades", "categoria": "logica", "tipo": "texto", "respuesta": "Marta", "pregunta": "Ana es mayor que Luis. Luis es mayor que Marta. Marta es mayor que Pedro. ¿Quién es el segundo más joven? Responde solo con el nombre."}
+{"id": "multiplos", "categoria": "aritmetica", "tipo": "numero", "respuesta": "9368", "pregunta": "¿Cuánto suman todos los números enteros del 1 al 200 que son múltiplos de 3 o de 5?"}
+{"id": "resto-potencia", "categoria": "aritmetica", "tipo": "numero", "respuesta": "2", "pregunta": "¿Cuál es el resto de dividir 2^100 entre 7?"}
+{"id": "grifos", "categoria": "aritmetica", "tipo": "numero", "respuesta": "2", "pregunta": "Un grifo llena un depósito en 6 horas y otro lo llena en 3 horas. Abiertos los dos a la vez, ¿cuántas horas tardan en llenarlo?"}
+{"id": "primos", "categoria": "conteo", "tipo": "numero", "respuesta": "25", "pregunta": "¿Cuántos números primos hay entre 1 y 100?"}
+{"id": "millas", "categoria": "unidades", "tipo": "numero", "respuesta": "5.63", "tolerancia": 0.006, "pregunta": "Convierte 3,5 millas a kilómetros (1 milla = 1,609344 km). Redondea a dos decimales."}
+{"id": "bolas", "categoria": "probabilidad", "tipo": "texto", "respuesta": "3/28", "pregunta": "En una caja hay 3 bolas rojas y 5 azules. Sacas 2 bolas sin reposición. ¿Cuál es la probabilidad de que las dos sean rojas? Responde con una fracción irreducible, por ejemplo 1/2."}
+{"id": "dentro-100", "categoria": "fechas", "tipo": "texto", "respuesta": "viernes", "pregunta": "Si hoy es miércoles, ¿qué día de la semana será dentro de 100 días? Responde solo con el nombre del día."}
+{"id": "segundos", "categoria": "unidades", "tipo": "numero", "respuesta": "273600", "pregunta": "¿Cuántos segundos hay en 3 días y 4 horas?"}
+{"id": "caracol", "categoria": "trampa", "tipo": "numero", "respuesta": "8", "pregunta": "Un caracol está en el fondo de un pozo de 10 metros. Cada día sube 3 metros y cada noche resbala 2 metros. ¿En qué día consigue salir del pozo?"}
+{"id": "serie", "categoria": "logica", "tipo": "numero", "respuesta": "42", "pregunta": "¿Cuál es el siguiente número de la serie 2, 6, 12, 20, 30, …?"}
+{"id": "reves", "categoria": "conteo", "tipo": "texto", "respuesta": "ogaleicrum", "pregunta": "Escribe la palabra «murcielago» al revés, letra a letra."}
+{"id": "rectangulo", "categoria": "geometria", "tipo": "numero", "respuesta": "50", "pregunta": "Un rectángulo tiene 30 cm de perímetro y su largo es el doble que su ancho. ¿Cuál es su área en cm²?"}
+{"id": "media", "categoria": "aritmetica", "tipo": "numero", "respuesta": "18", "pregunta": "¿Cuál es la media aritmética de 4, 8, 15, 16, 23 y 42?"}
+{"id": "ecuacion", "categoria": "algebra", "tipo": "numero", "respuesta": "-12", "pregunta": "Si 3x + 7 = 2x − 5, ¿cuánto vale x?"}
+{"id": "findes-feb", "categoria": "fechas", "tipo": "numero", "respuesta": "3", "pregunta": "¿Cuántos fines de semana completos (sábado y domingo, los dos dentro del mes) tiene febrero de 2026?"}
+{"id": "carrera", "categoria": "trampa", "tipo": "numero", "respuesta": "2", "pregunta": "En una carrera adelantas al que va segundo. ¿En qué posición vas ahora? Responde con un número."}
+{"id": "hex-bin", "categoria": "aritmetica", "tipo": "numero", "respuesta": "260", "pregunta": "¿Cuánto es, en decimal, el hexadecimal FF más el binario 101?"}
+{"id": "receta", "categoria": "aritmetica", "tipo": "numero", "respuesta": "750", "pregunta": "Una receta para 4 personas lleva 300 g de harina. ¿Cuántos gramos hacen falta para 10 personas?"}
+{"id": "diagonales", "categoria": "geometria", "tipo": "numero", "respuesta": "20", "pregunta": "¿Cuántas diagonales tiene un octógono?"}
+{"id": "iva", "categoria": "aritmetica", "tipo": "numero", "respuesta": "100", "pregunta": "Un producto cuesta 121 € con un IVA del 21 % incluido. ¿Cuál es su precio sin IVA en euros?"}
+{"id": "falsa", "categoria": "logica", "tipo": "opcion", "respuesta": "B", "pregunta": "¿Cuál de estas afirmaciones es falsa? A) Todos los cuadrados son rectángulos. B) Todos los rectángulos son rombos. C) Todos los cuadrados son rombos. D) Algunos rectángulos son cuadrados. Responde solo con la letra."}
+{"id": "py-alias", "categoria": "codigo", "tipo": "numero", "respuesta": "4", "pregunta": "¿Qué imprime este código Python?\nx = [1, 2, 3]\ny = x\ny.append(4)\nprint(len(x))"}
+{"id": "py-cadena", "categoria": "codigo", "tipo": "texto", "respuesta": "abcabcd", "pregunta": "¿Qué imprime este código Python?\nprint('abc' * 2 + 'd'[::-1])"}

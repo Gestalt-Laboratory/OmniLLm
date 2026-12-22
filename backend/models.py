@@ -330,6 +330,8 @@ class DownloadTask(BaseModel):
     error: str = ""
     saved_path: str = ""
     created_at: str = ""
+    #: What it is doing beyond downloading: ``verificando`` (SHA-256), ``reanudando`` (after a restart).
+    phase: str = ""
 
 
 class GpuTelemetry(BaseModel):
@@ -387,6 +389,11 @@ class ServerState(BaseModel):
     started_at: Optional[float] = None
     error: str = ""
     config: Optional[LaunchConfig] = None
+    #: Linux: the systemd scope the engine runs in (``backend.services.engine_scope``); "" when not isolated.
+    scope_unit: str = ""
+    #: Launched in the Plataforma's service mode: on 127.0.0.1 only, with a key OmniLLm generated and never shows
+    #: (Ollama takes none). False for an engine launched any other way, also once adopted after a restart.
+    key_managed: bool = False
 
 
 class ChatMessage(BaseModel):

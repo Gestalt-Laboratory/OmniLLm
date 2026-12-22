@@ -15,11 +15,12 @@ from backend.engines.base import (
     LaunchSpec,
     build_external_urls,
     format_cmd_preview,
-    resolve_bind_host,
+    launch_bind_host,
     run_version_probe,
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.engine_env import clean_engine_env
 from backend.services.model_scanner import (
     AUXILIARY_GGUF_ARCHS,
     AUXILIARY_GGUF_TYPES,
@@ -74,14 +75,16 @@ class OllamaAdapter(BaseEngineAdapter):
         config: LaunchConfig,
         settings: AppSettings,
         runtime_dir: Path,
+        *,
+        local_only: bool = False,
     ) -> LaunchSpec:
         default_bin = "ollama.exe" if sys.platform == "win32" else "ollama"
         exe = settings.engine_paths.get("ollama", "").strip() or default_bin
         exe_path = Path(exe)
-        bind_host, external = resolve_bind_host(config)
+        bind_host, external = launch_bind_host(config, local_only)
         port = int(config.port)
 
-        env = dict(os.environ)
+        env = clean_engine_env(os.environ)
         env["OLLAMA_HOST"] = f"{bind_host}:{port}"
         env["OLLAMA_NUM_PARALLEL"] = str(max(1, int(config.parallel)))
         if config.kv_cache_type and config.kv_cache_type != "auto":
@@ -118,6 +121,9 @@ class OllamaAdapter(BaseEngineAdapter):
             warnings.append(
                 "Ollama queda accesible en la red local (no valida API Key de forma nativa; revisa tu firewall)."
             )
+        if local_only:
+            # Ollama takes no key: on this machine only, and without one (the Plataforma's doctor says so too).
+            warnings.append("Ollama no admite clave: escucha solo en este equipo (127.0.0.1) y sin clave.")
 
         host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
         base_url = f"http://{host_url}:{port}"
@@ -135,7 +141,8 @@ class OllamaAdapter(BaseEngineAdapter):
             warnings=warnings,
         )
 
-    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
+    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str, api_key: str = "") -> dict[str, Any]:
+        # Ollama takes no key and has no /metrics: `api_key` is never sent.
         out: dict[str, Any] = {}
         try:
             r = await client.get(f"{base_url}/api/ps", timeout=1.5)

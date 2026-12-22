@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import platform
 import string
@@ -21,7 +22,13 @@ from pydantic import BaseModel
 
 from backend.config_store import ConfigStore, ROOT_DIR, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines import ADAPTERS, get_adapter
-from backend.engines.base import get_lan_ipv4_addresses, mask_argv_secrets, resolve_bind_host, split_extra_args
+from backend.engines.base import (
+    LOCAL_ONLY_HOST,
+    get_lan_ipv4_addresses,
+    mask_argv_secrets,
+    resolve_bind_host,
+    split_extra_args,
+)
 from backend.engines.strata import list_presets as list_strata_presets
 from backend.harness_loader import (
     get_harness_startup_warning,
@@ -55,7 +62,7 @@ from backend.services.hf_service import HFService
 from backend.services.model_probe import ModelProbeService
 from backend.services.model_scanner import scan_local_models
 from backend.services.native_dialogs import pick_file, pick_folder
-from backend.services.process_manager import ProcessManager
+from backend.services.process_manager import LOCAL_ONLY_REFUSAL, ProcessManager
 from backend.services.telemetry import TelemetryService, query_gpus
 from backend.version import APP_NAME, APP_VERSION, GITHUB_REPO
 
@@ -74,10 +81,20 @@ from urllib.parse import urlparse  # noqa: E402
 
 from backend.ck_router import create_ck_router  # noqa: E402
 from backend.gateway import ActiveEngine, GatewayServer, GatewayStore, create_gateway_app, create_gateway_router  # noqa: E402
+from backend.gateway.app import MIN_ROUTER_TOKEN_LENGTH  # noqa: E402
+from backend.gateway.management import service_config  # noqa: E402
 from backend.services.ck_manager import ContextKernelManager  # noqa: E402
 from backend.gateway.ck_projects import HubProjectFlags  # noqa: E402
 from backend.gateway.usage import open_ledger  # noqa: E402
 from micro_harness.local_only import is_loopback_host  # noqa: E402
+
+#: Service mode: «Configurar OpenCode / DeepSeek Harness» does not apply (agents use their account's key).
+CONNECT_THROUGH_PLATFORM = (
+    "En la Plataforma conecta tus agentes con la clave de tu cuenta (Inicio → Conectar un agente)"
+)
+#: Variable with the token only the Plataforma's gateway knows: the router's trusted branch (service mode).
+ROUTER_TOKEN_ENV = "OMNILLM_ROUTER_TOKEN"
+
 
 def resolve_frontend_dist() -> Path:
     bundled = bundle_root() / "frontend" / "dist"
@@ -122,10 +139,27 @@ def _resolve_launch_config(config: LaunchConfig, store: ConfigStore) -> LaunchCo
     return config
 
 
+def _service_launch_config(config: LaunchConfig) -> LaunchConfig:
+    """Service mode: the engine listens on this machine only (400 if the request asks for another host or for access
+    from other machines) and the browser's key is ignored: each launch gets one of its own (``ProcessManager``)."""
+    if resolve_bind_host(config)[1]:
+        raise HTTPException(status_code=400, detail=LOCAL_ONLY_REFUSAL)
+    return config.model_copy(update={
+        "host": LOCAL_ONLY_HOST,
+        "allow_external": False,
+        "allow_unauthenticated_external": False,
+        "strata_preset_access": "",
+        "strata_preset_listen": "",
+        "api_key": "",
+    })
+
+
 def service_mode_from_env() -> bool:
     """`OMNILLM_SERVICE=1`: OmniLLm as one service among others (the Plataforma). MicroHarness runs as its own
     process there, so OmniLLm doesn't host the agent, its «Context Kernel» page or its updater, and doesn't update
-    itself at startup (the Plataforma pins the versions that were tested together)."""
+    itself at startup (the Plataforma pins the versions that were tested together). Its router and its engines only
+    listen on this machine: the Plataforma's gateway is their door (``create_gateway_app``, ``ProcessManager``).
+    Read here only: everything else gets the mode as a ``service`` parameter."""
     return os.environ.get("OMNILLM_SERVICE", "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
@@ -135,21 +169,29 @@ def create_app(
     service = service_mode_from_env() if service is None else service
     store = ConfigStore(data_dir=data_dir)
     proc_mgr = ProcessManager(
-        runtime_dir=store.runtime_dir, state_file=store.data_dir / "active_engine.json", secrets=store.secrets
+        runtime_dir=store.runtime_dir, state_file=store.data_dir / "active_engine.json", secrets=store.secrets,
+        service=service,
     )
-    # An engine left running by the previous OmniLLm (a restart from the Plataforma, say) is adopted, not lost.
-    proc_mgr.adopt(store.get_settings())
+    # An engine left running by the previous OmniLLm (a restart from the Plataforma, say) is adopted, not lost. In
+    # service mode one that listens beyond this machine is stopped instead.
+    proc_mgr.adopt(store.get_settings(), service=service)
 
     def active_engine_provider():
         st = proc_mgr.get_state()
         return st.engine, st.status, st.api_url
 
-    telemetry = TelemetryService(active_engine_provider=active_engine_provider)
+    def engine_api_key() -> str:
+        st = proc_mgr.get_state()
+        return st.config.api_key if st.config else ""
+
+    telemetry = TelemetryService(active_engine_provider=active_engine_provider, api_key_provider=engine_api_key)
 
     def on_dl_complete(folder_path: str) -> None:
         store.add_folder(folder_path)
 
-    hf_svc = HFService(on_download_complete=on_dl_complete)
+    hf_svc = HFService(on_download_complete=on_dl_complete, state_path=store.data_dir / "downloads.json")
+    # Downloads a restart cut carry on from the chunks already on disk.
+    hf_svc.resume_interrupted(store.get_settings().hf_token)
     installer = EngineInstallerService(store=store)
     model_probe = ModelProbeService(cache_path=store.data_dir / "probe_cache.json")
 
@@ -174,17 +216,79 @@ def create_app(
             ready=True,
         )
 
+    # The id the running engine serves its model under, when that can differ from OmniLLm's label (a preset or a
+    # file name): Strata serves one model under its own id and rejects a file name it maps to another catalog
+    # model. Engines whose /v1/models lists several models (Ollama lists every installed one) are left out: their
+    # first entry need not be the launched model, and the label already names it.
+    single_model_engines = {"strata"}
+    served_model_cache: dict[tuple[Any, ...], str] = {}
+    served_model_retry_at: dict[tuple[Any, ...], float] = {}
+
+    def probe_single_served_model(base_url: str, api_key: str) -> str:
+        """The only id on ``base_url``'s /v1/models, or "" (several, none, or no answer). A loopback call, kept short
+        because the gateway's handlers call it on the event loop."""
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            r = httpx.get(f"{base_url.rstrip('/')}/v1/models", headers=headers, timeout=0.5)
+            data = r.json().get("data") if r.status_code == 200 else None
+        except Exception:
+            return ""
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+            return str(data[0].get("id") or "")
+        return ""
+
+    def served_model_id(info: EndpointInfo, st: Any) -> str:
+        if info.engine not in single_model_engines:
+            return ""
+        # One launch: a relaunch under the same label (another file, another port) is asked again.
+        key = (info.engine, info.base_url, info.model, st.model_path, st.pid, st.started_at)
+        if key in served_model_cache:
+            return served_model_cache[key]
+        now = time.monotonic()
+        if served_model_retry_at.get(key, 0.0) > now:
+            return ""
+        served = probe_single_served_model(info.base_url, info.api_key)
+        if not served:
+            # Still loading, or not answering: the label goes as before, and it is asked again in a while.
+            served_model_retry_at.clear()
+            served_model_retry_at[key] = now + 30.0
+            return ""
+        served_model_cache.clear()  # one engine runs at a time
+        served_model_cache[key] = served
+        return served
+
     def gateway_active_engine() -> Optional[ActiveEngine]:
         info = agent_endpoint_provider()
         if not info.ready or not info.base_url:
             return None
         st = proc_mgr.get_state()
+        if service and ProcessManager.listens_beyond_loopback(st):
+            # Never expected (service mode launches on 127.0.0.1 and `adopt` stops network engines at startup, by
+            # the same rule and this machine's sockets): not used.
+            return None
         window = st.config.max_context if st.config else None
         return ActiveEngine(
-            base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine, context_window=window
+            base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine, context_window=window,
+            served_model=served_model_id(info, st),
         )
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
+    router_token = os.environ.get(ROUTER_TOKEN_ENV, "") if service else ""
+    if service and len(router_token.strip()) < MIN_ROUTER_TOKEN_LENGTH:
+        logging.getLogger("omnillm.gateway").warning(
+            "Modo servicio sin %s válido (al menos %d caracteres): el router rechaza las peticiones de la pasarela "
+            "de la Plataforma.", ROUTER_TOKEN_ENV, MIN_ROUTER_TOKEN_LENGTH,
+        )
+    if service:
+        # The router is internal: the Plataforma's gateway is the door for other machines and programs. Fixed before
+        # anything starts it (the lifespan), so it never opens the network, not even while starting.
+        gw_config, changed = service_config(gateway_store.get_config())
+        if changed:
+            gateway_store.set_config(gw_config)
+            logging.getLogger("omnillm.gateway").warning(
+                "En la Plataforma el router solo escucha en este equipo: su configuración pasa a 127.0.0.1 y sin "
+                "nombres permitidos (los demás entran por la pasarela)."
+            )
     # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
     ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url(), hub_token=lambda: ck_manager.hub_token())
     gateway_server = GatewayServer(
@@ -197,6 +301,9 @@ def create_app(
             project_mode=ck_project_flags.context_mode,
             nda_project=ck_project_flags.forces_private,
             usage=open_ledger(store.data_dir),
+            service=service,
+            # Read once, above: only the Plataforma's gateway knows it (the trusted branch exists only with it).
+            router_token=router_token,
         )
     )
 
@@ -368,7 +475,9 @@ def create_app(
         app.include_router(create_agent_router(agent_harness, agent_endpoint_provider), prefix="/api/agent")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.include_router(
-        create_gateway_router(gateway_store, gateway_server, gateway_active_engine, ck_project_flags.list_projects),
+        create_gateway_router(
+            gateway_store, gateway_server, gateway_active_engine, ck_project_flags.list_projects, service=service
+        ),
         prefix="/api/gateway",
     )
     app.include_router(create_ck_router(ck_manager), prefix="/api/context-kernel")
@@ -465,11 +574,15 @@ def create_app(
 
     @app.post("/api/engines/preview", response_model=EnginePreviewResponse)
     async def preview_engine(config: LaunchConfig) -> EnginePreviewResponse:
-        config = _resolve_launch_config(config, store)
+        config = _service_launch_config(config) if service else _resolve_launch_config(config, store)
         settings = store.get_settings()
         adapter = get_adapter(config.engine)
         try:
-            spec = adapter.build_launch_spec(config, settings, store.runtime_dir)
+            spec = (
+                adapter.build_launch_spec(config, settings, store.runtime_dir, local_only=True)
+                if service
+                else adapter.build_launch_spec(config, settings, store.runtime_dir)
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return EnginePreviewResponse(
@@ -486,7 +599,8 @@ def create_app(
 
     @app.post("/api/engines/start")
     async def start_engine(config: LaunchConfig) -> dict[str, Any]:
-        config = _resolve_launch_config(config, store)
+        # Service mode: this machine only and a key of its own (the ProcessManager forces both again).
+        config = _service_launch_config(config) if service else _resolve_launch_config(config, store)
         settings = store.get_settings()
         try:
             split_extra_args(config.extra_args)
@@ -778,6 +892,10 @@ def create_app(
     async def hf_cancel_download(task_id: str) -> dict[str, bool]:
         return {"cancelled": hf_svc.cancel_download(task_id)}
 
+    @app.post("/api/hf/downloads/{task_id}/retry")
+    async def hf_retry_download(task_id: str) -> dict[str, bool]:
+        return {"retried": hf_svc.retry_download(task_id, token=store.get_settings().hf_token)}
+
     # ── Chat Playground Proxy (measures TTFT & tok/s in real time) ────────
     @app.post("/api/chat/stream")
     async def chat_stream(req: ChatStreamRequest):
@@ -899,6 +1017,8 @@ def create_app(
         client: Literal["opencode", "deepseek-harness"],
         via: Optional[Literal["router", "motor"]] = Query(default=None),
     ) -> dict[str, Any]:
+        if service:
+            raise HTTPException(status_code=409, detail=CONNECT_THROUGH_PLATFORM)
         st = proc_mgr.get_state()
         if st.status != "running" or not st.api_url:
             raise HTTPException(

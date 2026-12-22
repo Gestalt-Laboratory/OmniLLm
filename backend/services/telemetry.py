@@ -314,8 +314,12 @@ class TelemetryService:
         self,
         active_engine_provider: Callable[[], tuple[Optional[EngineId], str, str]],
         history_len: int = 120,
+        api_key_provider: Callable[[], str] = lambda: "",
     ) -> None:
+        """``api_key_provider`` gives the running engine's key (internal in the Plataforma's service mode), which
+        engines ask for on their ``/metrics``."""
         self._active_engine_provider = active_engine_provider
+        self._api_key_provider = api_key_provider
         self._history: deque[TelemetrySnapshot] = deque(maxlen=history_len)
         self._subscribers: set[asyncio.Queue[TelemetrySnapshot]] = set()
         self._lock = threading.Lock()
@@ -397,6 +401,12 @@ class TelemetryService:
                 pass
             self._task = None
         await self._client.aclose()
+
+    def _engine_key(self) -> str:
+        try:
+            return str(self._api_key_provider() or "")
+        except Exception:  # noqa: BLE001 - telemetry never fails for it: /metrics just answers 401
+            return ""
 
     def subscribe(self) -> asyncio.Queue[TelemetrySnapshot]:
         q: asyncio.Queue[TelemetrySnapshot] = asyncio.Queue(maxsize=32)
@@ -516,7 +526,7 @@ class TelemetryService:
                 if engine_id and status in ("loading", "running") and api_url:
                     try:
                         adapter = get_adapter(engine_id)
-                        engine_metrics = await adapter.fetch_metrics(self._client, api_url)
+                        engine_metrics = await adapter.fetch_metrics(self._client, api_url, self._engine_key())
                     except Exception:
                         engine_metrics = {}
 

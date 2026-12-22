@@ -13,12 +13,14 @@ from typing import Any, Optional
 import httpx
 
 from backend.engines.base import (
+    LOCAL_ONLY_HOST,
     BaseEngineAdapter,
     LaunchSpec,
     build_external_urls,
     format_cmd_preview,
+    launch_bind_host,
+    metrics_auth,
     parse_prometheus_metrics,
-    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
@@ -31,6 +33,7 @@ from backend.models import (
     is_valid_wsl_distro,
     is_valid_wsl_python,
 )
+from backend.services.engine_env import clean_engine_env
 from backend.services.model_scanner import (
     AUXILIARY_GGUF_ARCHS,
     AUXILIARY_GGUF_TYPES,
@@ -154,6 +157,8 @@ class VllmAdapter(BaseEngineAdapter):
         config: LaunchConfig,
         settings: AppSettings,
         runtime_dir: Path,
+        *,
+        local_only: bool = False,
     ) -> LaunchSpec:
         is_windows = sys.platform == "win32"
         raw_path = settings.engine_paths.get("vllm", "").strip()
@@ -166,7 +171,7 @@ class VllmAdapter(BaseEngineAdapter):
         if use_wsl and re.match(r"^[a-zA-Z]:[\\/]", model_arg):
             model_arg = windows_to_wsl_path(model_arg)
 
-        bind_host, external = resolve_bind_host(config)
+        bind_host, external = launch_bind_host(config, local_only)
         port = int(config.port)
         vllm_args = [
             "serve",
@@ -198,7 +203,7 @@ class VllmAdapter(BaseEngineAdapter):
 
         env: dict[str, str] = {}
         if config.api_key:
-            env = dict(os.environ)
+            env = clean_engine_env(os.environ)
             env["VLLM_API_KEY"] = config.api_key
             if use_wsl:
                 prev_wslenv = env.get("WSLENV", "")
@@ -208,6 +213,9 @@ class VllmAdapter(BaseEngineAdapter):
                 env["WSLENV"] = ":".join(entries)
 
         vllm_args.extend(split_extra_args(config.extra_args))
+        if local_only:
+            # Last: argparse keeps it, even after an abbreviation too short to refuse (`--ho 0.0.0.0`).
+            vllm_args.extend(["--host", LOCAL_ONLY_HOST])
 
         if use_wsl:
             if not is_valid_wsl_distro(settings.vllm_wsl_distro):
@@ -244,7 +252,7 @@ class VllmAdapter(BaseEngineAdapter):
             warnings=warnings,
         )
 
-    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
+    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str, api_key: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {}
         try:
             hr = await client.get(f"{base_url}/health", timeout=1.5)
@@ -252,7 +260,7 @@ class VllmAdapter(BaseEngineAdapter):
         except Exception:
             pass
         try:
-            mr = await client.get(f"{base_url}/metrics", timeout=1.5)
+            mr = await client.get(f"{base_url}/metrics", headers=metrics_auth(api_key), timeout=1.5)
             if mr.status_code == 200:
                 p = parse_prometheus_metrics(mr.text)
                 out["total_output_tokens"] = int(p.get("vllm:generation_tokens_total", 0))

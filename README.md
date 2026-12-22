@@ -91,6 +91,16 @@ chmod +x OmniLLm.sh
 
 > Si no instalas WebKitGTK en Linux, OmniLLm abre automáticamente en modo ventana app de Chromium/Chrome o navegador predeterminado.
 
+> **Motores aislados en Linux.** Cada motor que lanza OmniLLm corre en una unidad de systemd propia
+> (`omnillm-<motor>-<id>.scope`, con `systemd-run --user --scope`), dentro de la misma slice que OmniLLm. Si el
+> equipo se queda sin memoria, `systemd-oomd` tiene ese motor como candidato propio. Hasta ahora mataba la unidad
+> entera donde corrían la terminal o la Plataforma, OmniLLm y el motor. Al parar la unidad desde la que se arrancó
+> OmniLLm (por ejemplo, al cerrar su terminal), sus motores se paran igual que antes. Si OmniLLm se cae, el motor
+> sigue en marcha para que el siguiente OmniLLm lo adopte. El motor se lanza como siempre en estos casos:
+> `systemd-run` no está disponible; OmniLLm corre fuera de una unidad del usuario (una sesión SSH o TTY, un servicio
+> del sistema); o el binario del motor no existe o no se puede ejecutar. Para desactivar el aislamiento:
+> `OMNILLM_ENGINE_SCOPE=0`.
+
 ---
 
 ## Generar instaladores nativos

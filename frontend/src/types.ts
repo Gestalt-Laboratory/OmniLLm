@@ -202,6 +202,8 @@ export interface DownloadTask {
   error: string
   saved_path: string
   created_at: string
+  /** verificando (SHA-256) · reanudando (after a restart) */
+  phase?: string
 }
 
 export interface GpuTelemetry {
@@ -253,6 +255,9 @@ export interface ServerState {
   started_at: number | null
   error: string
   config: LaunchConfig | null
+  /** Service mode: true when OmniLLm launched it with an internal key; false on an engine adopted with a key of
+   * its own (it has to be relaunched). Absent on older backends. */
+  key_managed?: boolean
 }
 
 export interface SystemInfo {
@@ -332,7 +337,7 @@ export interface GatewayConfig {
   enabled: boolean
   host: string
   port: number
-  // Names other machines call it by when it listens beyond loopback
+  // Names other machines may call it by (its host name, a DNS alias); its IPs are accepted without listing them
   allowed_hosts?: string[]
 }
 
@@ -340,6 +345,8 @@ export interface GatewayStatus {
   config: GatewayConfig
   running: boolean
   url: string
+  // Addresses other machines can use to call it (its IPs, then the names above); empty on loopback
+  lan_hosts?: string[]
   error: string
   local_engine: { running: boolean; model: string }
   backends: number
@@ -409,6 +416,33 @@ export interface GatewayBackend {
   /** How its key is sent to an Anthropic-format API (null = x-api-key). */
   auth?: 'x-api-key' | 'bearer' | null
   enabled: boolean
+}
+
+export type GatewayRouteKind = 'fusion' | 'fallback'
+export type GatewayFusionMode = 'revision' | 'sintesis'
+
+/** A composite route clients ask for as `fusion/<id>` or `fallback/<id>` (listed in /v1/models). */
+export interface GatewayRoute {
+  id: string
+  kind: GatewayRouteKind
+  description: string
+  models: string[]
+  /** Fusion only: who writes the answer ('' = the first model). */
+  synthesizer: string
+  /** Fusion only: cap on each panel draft or review (null = the request's; reviews 1024). */
+  panel_max_tokens: number | null
+  /** Fusion only: revision = solve → review → fix; sintesis = panel → synthesis. */
+  mode?: GatewayFusionMode
+  /** Fusion sintesis only: the panel on every turn, not just the user's. */
+  every_turn?: boolean
+  enabled: boolean
+}
+
+export interface GatewayRouteView extends GatewayRoute {
+  name: string
+  /** '' = no member can be routed now. */
+  privacy: GatewayPrivacy | ''
+  unavailable: { model: string; reason: string }[]
 }
 
 export interface GatewayCatalogModel {

@@ -16,16 +16,19 @@ from typing import Any, Optional
 import httpx
 
 from backend.engines.base import (
+    LOCAL_ONLY_HOST,
     BaseEngineAdapter,
     LaunchSpec,
     build_external_urls,
     format_cmd_preview,
+    launch_bind_host,
+    metrics_auth,
     parse_prometheus_metrics,
-    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.engine_env import clean_engine_env
 
 _LLAMA_LOG_PREFIX_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+[EIWD]\s+(?:[a-zA-Z_]+:\s*)?")
 _LLAMA_LOAD_FAIL_MARKERS = (
@@ -201,12 +204,14 @@ class LlamaCppAdapter(BaseEngineAdapter):
         config: LaunchConfig,
         settings: AppSettings,
         runtime_dir: Path,
+        *,
+        local_only: bool = False,
     ) -> LaunchSpec:
         default_bin = "llama-server.exe" if sys.platform == "win32" else "llama-server"
         exe = settings.engine_paths.get("llamacpp", "").strip() or default_bin
         exe_path = Path(exe)
 
-        bind_host, external = resolve_bind_host(config)
+        bind_host, external = launch_bind_host(config, local_only)
         port = int(config.port)
         argv = [
             str(exe_path),
@@ -262,10 +267,12 @@ class LlamaCppAdapter(BaseEngineAdapter):
 
         env: dict[str, str] = {}
         if config.api_key:
-            env = dict(os.environ)
+            env = clean_engine_env(os.environ)
             env["LLAMA_API_KEY"] = config.api_key
 
         argv.extend(split_extra_args(config.extra_args))
+        if local_only:
+            argv.extend(["--host", LOCAL_ONLY_HOST])  # last: the value that counts, whatever came before
 
         warnings: list[str] = []
         if config.model_path and not config.model_path.lower().endswith(".gguf"):
@@ -291,7 +298,7 @@ class LlamaCppAdapter(BaseEngineAdapter):
             warnings=warnings,
         )
 
-    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
+    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str, api_key: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {}
         try:
             hr = await client.get(f"{base_url}/health", timeout=1.5)
@@ -303,7 +310,7 @@ class LlamaCppAdapter(BaseEngineAdapter):
             pass
 
         try:
-            mr = await client.get(f"{base_url}/metrics", timeout=1.5)
+            mr = await client.get(f"{base_url}/metrics", headers=metrics_auth(api_key), timeout=1.5)
             if mr.status_code == 200:
                 p = parse_prometheus_metrics(mr.text)
                 out["total_output_tokens"] = int(p.get("llamacpp:tokens_predicted_total", 0))

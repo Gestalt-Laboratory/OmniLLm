@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Copy, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2, UserRound } from 'lucide-react'
 import { api } from '../api'
+import { LEGACY_KEYS_NOTE, SERVICE_ACCOUNTS_NOTE, legacyRouterKeys } from '../serviceMode'
 import type { GatewayClient, GatewayClientCreated, GatewayHubProject } from '../types'
 
 function slug(name: string): string {
@@ -63,12 +64,97 @@ function ProjectsCell({
   )
 }
 
+function createdOn(ts: number): string {
+  return ts > 0 ? new Date(ts * 1000).toLocaleDateString('es-ES') : '—'
+}
+
+/**
+ * Usuarios. Standalone: one key per person (below). As a service of the Plataforma (`serviceMode`): accounts and
+ * their keys are managed there, and the router's own keys are only listed, read-only, as legacy keys.
+ */
+export function UsersCard({
+  clients,
+  onChanged,
+  onError,
+  serviceMode = false,
+}: {
+  clients: GatewayClient[]
+  onChanged: () => void
+  onError: (msg: string) => void
+  serviceMode?: boolean
+}) {
+  // Two components, not an early return: the mode may become known after the first render.
+  return serviceMode ? (
+    <LegacyKeysCard clients={clients} />
+  ) : (
+    <ManagedUsersCard clients={clients} onChanged={onChanged} onError={onError} />
+  )
+}
+
+/** Service mode: where accounts live, and the router's legacy keys (all but the Plataforma's own), read-only. */
+function LegacyKeysCard({ clients }: { clients: GatewayClient[] }) {
+  const keys = legacyRouterKeys(clients)
+  return (
+    <div className="card">
+      <div className="card-header">
+        <div>
+          <h3 className="card-title">
+            <UserRound size={16} color="var(--cyan)" />
+            Cuentas
+          </h3>
+          <p className="section-subtitle">{SERVICE_ACCOUNTS_NOTE}.</p>
+        </div>
+      </div>
+
+      <div style={{ fontSize: 13, fontWeight: 600 }}>Claves antiguas del router (solo lectura)</div>
+      <p className="section-subtitle" style={{ marginBottom: 10 }}>
+        {LEGACY_KEYS_NOTE}
+      </p>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Id</th>
+              <th>Nombre</th>
+              <th>Persona</th>
+              <th>Clave</th>
+              <th>NDA</th>
+              <th>Proyectos</th>
+              <th>Creada</th>
+            </tr>
+          </thead>
+          <tbody>
+            {keys.length === 0 && (
+              <tr>
+                <td colSpan={7} style={{ color: 'var(--text-muted)' }}>
+                  No hay claves antiguas.
+                </td>
+              </tr>
+            )}
+            {keys.map((c) => (
+              <tr key={c.id}>
+                <td className="mono">{c.id}</td>
+                <td>{c.name || '—'}</td>
+                <td>{c.person || '—'}</td>
+                <td className="mono" style={{ fontSize: 12 }}>{c.key_hint}</td>
+                <td>{c.nda ? <ShieldCheck size={14} color="#6ee7b7" aria-label="NDA" /> : '—'}</td>
+                <td className="mono" style={{ fontSize: 12 }}>{(c.ck_projects || []).join(', ') || '—'}</td>
+                <td style={{ fontSize: 12 }}>{createdOn(c.created_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
 /**
  * Usuarios: una clave por persona, y los proyectos cuyo contexto le publica el administrador (el router lo inyecta
  * cuando su agente los pide). Las claves sin persona (agentes y aplicaciones) se gestionan en «Agentes y
  * aplicaciones», debajo.
  */
-export function UsersCard({
+function ManagedUsersCard({
   clients,
   onChanged,
   onError,

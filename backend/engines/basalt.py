@@ -17,12 +17,14 @@ from backend.engines.base import (
     LaunchSpec,
     build_external_urls,
     format_cmd_preview,
+    launch_bind_host,
+    metrics_auth,
     parse_basalt_metrics_json,
-    resolve_bind_host,
     run_version_probe,
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.engine_env import clean_engine_env
 from backend.services.model_scanner import is_cloud_offloaded
 
 _BASALT_SUBCMD_CACHE: dict[tuple[str, float, int], Optional[str]] = {}
@@ -122,6 +124,8 @@ class BasaltAdapter(BaseEngineAdapter):
         config: LaunchConfig,
         settings: AppSettings,
         runtime_dir: Path,
+        *,
+        local_only: bool = False,
     ) -> LaunchSpec:
         default_bin = "basalt.exe" if sys.platform == "win32" else "basalt"
         exe = settings.engine_paths.get("basalt", "").strip() or default_bin
@@ -169,7 +173,7 @@ class BasaltAdapter(BaseEngineAdapter):
         if config.ram_budget_gib is not None and config.ram_budget_gib > 0:
             engine_block["resident-budget-gib"] = float(config.ram_budget_gib)
 
-        bind_host, external = resolve_bind_host(config)
+        bind_host, external = launch_bind_host(config, local_only)
         port = int(config.port)
         basalt_cfg = {
             "version": 2,
@@ -188,7 +192,7 @@ class BasaltAdapter(BaseEngineAdapter):
         argv = [str(exe_path), "serve", "--config", str(cfg_path)]
         env: dict[str, str] = {}
         if config.api_key:
-            env = dict(os.environ)
+            env = clean_engine_env(os.environ)
             env["BASALT_API_KEY"] = config.api_key
         argv.extend(split_extra_args(config.extra_args))
 
@@ -221,7 +225,7 @@ class BasaltAdapter(BaseEngineAdapter):
             warnings=warnings,
         )
 
-    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
+    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str, api_key: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {}
         try:
             hr = await client.get(f"{base_url}/health", timeout=1.5)
@@ -233,7 +237,9 @@ class BasaltAdapter(BaseEngineAdapter):
             pass
 
         try:
-            mr = await client.get(f"{base_url}/metrics", headers={"Accept": "application/json"}, timeout=1.5)
+            mr = await client.get(
+                f"{base_url}/metrics", headers={"Accept": "application/json", **metrics_auth(api_key)}, timeout=1.5
+            )
             if mr.status_code == 200:
                 m = mr.json()
                 if isinstance(m, dict):

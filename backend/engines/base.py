@@ -1,6 +1,7 @@
 """Base engine adapter interface and shared helpers."""
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 import socket
@@ -40,7 +41,27 @@ _SECRET_CLI_FLAGS = frozenset(
 _DISALLOWED_EXTRA_ARG_FLAGS = frozenset(
     {"--host", "--port", "--listen", "--log-file", "--trust-remote-code"}
 )
+#: Flags OmniLLm sets itself (where the engine listens, who may call it, its key, its log) or that run foreign code.
+#: Refused abbreviated too: argparse (Strata, vLLM) takes any unambiguous prefix of a long option (`--acc lan`).
+_DENIED_EXTRA_ARG_FLAGS = (
+    "--host", "--port", "--listen", "--access", "--api-key", "--api-key-env", "--no-api-key", "--new-key",
+    "--show-key", "--log-file", "--trust-remote-code",
+)
+#: Shortest abbreviation checked, in characters after `--` (shorter ones are too common to refuse).
+_MIN_ABBREVIATION = 3
+#: Shorter abbreviations refused all the same: Strata's own `launch` parser has no other option starting so, and
+#: takes them for `--access` (`--ac lan` opens the network), `--new-key` (`--ne`: a key OmniLLm does not know) and
+#: `--show-key` (`--sh`: launches nothing and prints the key into the engine's log).
+_SHORT_DENIED_EXTRA_ARG_FLAGS = frozenset({"--ac", "--ne", "--sh"})
+#: What `--set key=value` (Strata) must not change either; `--s`/`--se` are checked as `--set` (argparse takes them).
+_SET_FLAG = "--set"
+_DENIED_SET_KEYS = ("host", "listen", "access", "api-key", "apikey")
+#: The flags that move where an engine listens, and the `--set` keys that do (`extra_args_listen_beyond`).
+_LISTEN_FLAGS = ("--host", "--listen", "--access")
+_LISTEN_SET_KEYS = ("host", "listen", "access")
 _LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
+#: Where an engine listens in the Plataforma's service mode (`local_only`): this machine only.
+LOCAL_ONLY_HOST = "127.0.0.1"
 
 
 def get_lan_ipv4_addresses() -> list[str]:
@@ -91,6 +112,16 @@ def resolve_bind_host(config: LaunchConfig) -> tuple[str, bool]:
     if not is_loopback:
         return raw, True
     return "127.0.0.1", False
+
+
+def launch_bind_host(config: LaunchConfig, local_only: bool = False) -> tuple[str, bool]:
+    """Where an engine listens: what *config* asks (`resolve_bind_host`), or 127.0.0.1 only with `local_only`."""
+    return (LOCAL_ONLY_HOST, False) if local_only else resolve_bind_host(config)
+
+
+def metrics_auth(api_key: str) -> dict[str, str]:
+    """The header an engine's `/metrics` wants when it was launched with a key (never sent to `/health`)."""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
 def build_external_urls(bind_host: str, port: int, external_access: bool) -> list[str]:
@@ -152,27 +183,102 @@ def format_cmd_preview(argv: list[str]) -> str:
     return " ".join(out)
 
 
+def _flag_name(token: str) -> str:
+    """The flag in *token* as the checks compare it: without its `=value`, lowercase, `_` as `-`."""
+    return token.split("=", 1)[0].strip().lower().replace("_", "-")
+
+
+def _flag_value(tokens: list[str], i: int) -> str:
+    """The value of the flag at *tokens[i]*: after its `=`, else the next token ("" when there is none)."""
+    token = tokens[i]
+    return token.split("=", 1)[1] if "=" in token else (tokens[i + 1] if i + 1 < len(tokens) else "")
+
+
+def _setting(value: str) -> tuple[str, str]:
+    """A `--set` value as `(key, value)`: the key lowercase with `_` as `-`, both without quotes."""
+    key, _, val = value.strip().strip("'\"").partition("=")
+    return key.strip().lower().replace("_", "-"), val.strip().strip("'\"")
+
+
+def _denied_flag(flag: str) -> bool:
+    """*flag* (lowercase, `_` as `-`, without its `=value`) is one OmniLLm sets, or an abbreviation of one."""
+    if flag in _DISALLOWED_EXTRA_ARG_FLAGS or flag in _SHORT_DENIED_EXTRA_ARG_FLAGS or flag.startswith("--api-key"):
+        return True
+    return len(flag) - 2 >= _MIN_ABBREVIATION and any(d.startswith(flag) for d in _DENIED_EXTRA_ARG_FLAGS)
+
+
+def _denied_setting(value: str) -> bool:
+    """A `--set` value (`key=value`) that changes where the engine listens or its key."""
+    key, _ = _setting(value)
+    return any(word in key for word in _DENIED_SET_KEYS)
+
+
 def validate_extra_args(tokens: list[str]) -> list[str]:
-    """Reject managed server, security, or logging flags passed via `extra_args`."""
-    for token in tokens:
-        flag = token.split("=", 1)[0].strip().lower().replace("_", "-")
-        if flag in _DISALLOWED_EXTRA_ARG_FLAGS or flag.startswith("--api-key"):
+    """Reject managed server, security, or logging flags passed via `extra_args`, abbreviated too."""
+    for i, token in enumerate(tokens):
+        flag = _flag_name(token)
+        denied = flag.startswith("--") and _denied_flag(flag)
+        if not denied and len(flag) > 2 and _SET_FLAG.startswith(flag):
+            denied = _denied_setting(_flag_value(tokens, i))
+        if denied:
             raise ValueError(
                 f"Opción no permitida en extra_args: '{token}'. Configura este parámetro desde OmniLLm."
             )
     return tokens
 
 
-def split_extra_args(extra: str) -> list[str]:
-    """Parse extra CLI args safely without crashing on unmatched quotes."""
+def _extra_tokens(extra: str) -> list[str]:
+    """*extra* split into arguments as the engines get them, without crashing on unmatched quotes."""
     text = (extra or "").strip()
     if not text:
         return []
     try:
-        tokens = shlex.split(text, posix=False)
+        return shlex.split(text, posix=False)
     except ValueError:
-        tokens = text.split()
-    return validate_extra_args(tokens)
+        return text.split()
+
+
+def split_extra_args(extra: str) -> list[str]:
+    """Parse extra CLI args safely without crashing on unmatched quotes."""
+    return validate_extra_args(_extra_tokens(extra))
+
+
+def _local_address(value: str) -> bool:
+    """*value* (a `--host`/`--listen` value) is this machine only: `localhost` or a loopback IP."""
+    clean = value.strip().strip("'\"[]").lower()
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _opens_beyond(name: str, value: str) -> bool:
+    """A listen setting (*name* is `host`, `listen` or `access`, or contains it) whose *value* is not this machine."""
+    return value.strip().strip("'\"").lower() != "local" if "access" in name else not _local_address(value)
+
+
+def extra_args_listen_beyond(extra: str) -> bool:
+    """Whether a launch's extra arguments may have moved its engine beyond this machine: `--host`, `--listen` or
+    `--access` abbreviated to any length, or a `--set` of one of them, with a value other than this machine.
+
+    Stricter than `validate_extra_args`, for an engine already running whose saved address can't vouch for it:
+    one launched by an OmniLLm from before that filter refused `--access lan`, or with an abbreviation shorter than
+    it checks. Not for a `local_only` launch: its last flags keep it on this machine whatever came before them."""
+    tokens = _extra_tokens(extra)
+    for i, token in enumerate(tokens):
+        flag = _flag_name(token)
+        if not flag.startswith("--") or len(flag) <= 2:
+            continue
+        listen_flag = next((f for f in _LISTEN_FLAGS if f.startswith(flag)), "")
+        if listen_flag and _opens_beyond(listen_flag, _flag_value(tokens, i)):
+            return True
+        if _SET_FLAG.startswith(flag):
+            key, value = _setting(_flag_value(tokens, i))
+            if any(word in key for word in _LISTEN_SET_KEYS) and _opens_beyond(key, value):
+                return True
+    return False
 
 
 def run_version_probe(argv: list[str], timeout: float = 3.0) -> str:
@@ -292,11 +398,18 @@ class BaseEngineAdapter(ABC):
         config: LaunchConfig,
         settings: AppSettings,
         runtime_dir: Path,
+        *,
+        local_only: bool = False,
     ) -> LaunchSpec:
-        """Validate/prepare config and return executable LaunchSpec."""
+        """Validate/prepare config and return executable LaunchSpec.
 
-    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
-        """Query engine metrics/health endpoint and return normalized telemetry dict."""
+        `local_only` (the Plataforma's service mode): the engine listens on 127.0.0.1 only, whatever *config* asks,
+        and needs the key in `config.api_key` where it takes one (OmniLLm generates it: never without a key)."""
+
+    async def fetch_metrics(self, client: httpx.AsyncClient, base_url: str, api_key: str = "") -> dict[str, Any]:
+        """Query engine metrics/health endpoint and return normalized telemetry dict.
+
+        `api_key` is the engine's key, sent only to its `/metrics` (`metrics_auth`)."""
         return {}
 
     def probe_model(
