@@ -15,6 +15,7 @@ import httpx
 from backend.engines.base import (
     BaseEngineAdapter,
     LaunchSpec,
+    _flag_name,
     build_external_urls,
     format_cmd_preview,
     launch_bind_host,
@@ -24,7 +25,7 @@ from backend.engines.base import (
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
-from backend.services.engine_env import clean_engine_env
+from backend.services.engine_env import clean_engine_env, run_engine
 from backend.services.model_scanner import is_cloud_offloaded
 
 _BASALT_SUBCMD_CACHE: dict[tuple[str, float, int], Optional[str]] = {}
@@ -45,12 +46,11 @@ def _detect_basalt_probe_subcommand(exe_path: Path) -> Optional[str]:
 
     detected: Optional[str] = None
     try:
-        res = subprocess.run(
+        res = run_engine(
             [str(exe_path), "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         raw = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").lower()
         for subcmd in ("validate", "check", "inspect", "info"):
@@ -194,7 +194,11 @@ class BasaltAdapter(BaseEngineAdapter):
         if config.api_key:
             env = clean_engine_env(os.environ)
             env["BASALT_API_KEY"] = config.api_key
-        argv.extend(split_extra_args(config.extra_args))
+        extra = split_extra_args(config.extra_args)
+        if any(len(f) > 3 and "--config".startswith(f) for f in map(_flag_name, extra)):
+            # Where it listens, and with which model, is only in OmniLLm's file: a second one could replace it.
+            raise ValueError("Opción no permitida en extra_args: '--config'. Configura Basalt desde OmniLLm.")
+        argv.extend(extra)
 
         warnings: list[str] = []
         if config.model_path and not config.model_path.lower().endswith(".basalt"):
@@ -282,12 +286,11 @@ class BasaltAdapter(BaseEngineAdapter):
                     else [str(exe_path), subcmd, str(model_path)]
                 )
                 try:
-                    res = subprocess.run(
+                    res = run_engine(
                         argv,
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         timeout=15,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                     if res.returncode != 0:
                         raw = (res.stderr or b"") + b"\n" + (res.stdout or b"")

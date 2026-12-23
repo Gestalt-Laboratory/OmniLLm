@@ -324,7 +324,7 @@ class TelemetryService:
         self._subscribers: set[asyncio.Queue[TelemetrySnapshot]] = set()
         self._lock = threading.Lock()
         self._task: Optional[asyncio.Task[None]] = None
-        self._client = httpx.AsyncClient()
+        self._client = httpx.AsyncClient(trust_env=False)
 
         # Token counters accumulated from Playground/proxy requests + engine polling
         self._proxy_prompt_tokens = 0
@@ -526,7 +526,9 @@ class TelemetryService:
                 if engine_id and status in ("loading", "running") and api_url:
                     try:
                         adapter = get_adapter(engine_id)
-                        engine_metrics = await adapter.fetch_metrics(self._client, api_url, self._engine_key())
+                        # The key, only once the health loop knows that who answers is the engine ("running").
+                        key = self._engine_key() if status == "running" else ""
+                        engine_metrics = await adapter.fetch_metrics(self._client, api_url, key)
                     except Exception:
                         engine_metrics = {}
 

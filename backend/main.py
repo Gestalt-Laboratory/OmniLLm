@@ -229,7 +229,7 @@ def create_app(
         because the gateway's handlers call it on the event loop."""
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         try:
-            r = httpx.get(f"{base_url.rstrip('/')}/v1/models", headers=headers, timeout=0.5)
+            r = httpx.get(f"{base_url.rstrip('/')}/v1/models", headers=headers, timeout=0.5, trust_env=False)
             data = r.json().get("data") if r.status_code == 200 else None
         except Exception:
             return ""
@@ -300,6 +300,7 @@ def create_app(
             confidential_project=ck_project_flags.is_confidential,
             project_mode=ck_project_flags.context_mode,
             nda_project=ck_project_flags.forces_private,
+            known_project=ck_project_flags.knows,
             usage=open_ledger(store.data_dir),
             service=service,
             # Read once, above: only the Plataforma's gateway knows it (the trusted branch exists only with it).
@@ -436,7 +437,8 @@ def create_app(
             await telemetry.stop()
             proc_mgr.stop_engine(store.get_settings())
 
-    app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
+    # No /docs nor /redoc: they run a script from a CDN in this origin, which can do whatever the UI can.
+    app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: OMNILLM_ALLOWED_HOSTS=my-pc.local,192.168.1.20
     # Inner middleware enforces the strict remote LAN allowlist after LocalOnlyMiddleware authenticates.
@@ -936,7 +938,7 @@ def create_app(
 
             try:
                 stream_timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
-                async with httpx.AsyncClient(timeout=stream_timeout) as client:
+                async with httpx.AsyncClient(timeout=stream_timeout, trust_env=False) as client:
                     async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
                         if resp.status_code >= 400:
                             err_text = await resp.aread()

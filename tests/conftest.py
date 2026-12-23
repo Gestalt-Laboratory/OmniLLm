@@ -22,3 +22,4 @@ def _no_real_listening_sockets(monkeypatch):
     from backend.services import process_manager
 
     monkeypatch.setattr(process_manager, "listen_addresses", lambda port: None)
+    monkeypatch.setattr(process_manager, "listening_pids", lambda port, host="": None)

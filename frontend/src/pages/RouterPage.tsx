@@ -442,7 +442,7 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serv
         .split(/[,\n]/)
         .map((m) => m.trim())
         .filter(Boolean)
-      await api.saveGatewayBackend({ ...draft, id: draft.id.trim().toLowerCase(), models })
+      await api.saveGatewayBackend({ ...draft, id: draft.id.trim().toLowerCase(), api_key: draft.api_key.trim(), models })
       resetForm()
     })
 
@@ -456,7 +456,8 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serv
   }
 
   const editBackend = (b: GatewayBackend) => {
-    setDraft({ ...b, tariff: b.tariff ?? EMPTY_TARIFF })
+    setDraft({ ...b, api_key: '', tariff: b.tariff ?? EMPTY_TARIFF })
+    setKeyPlaceholder(b.api_key ? `Guardada: ${b.api_key} (vacía = conservar la actual)` : 'Pega aquí la clave de API')
     setDraftModels(b.models.join(', '))
     setEditing(true)
   }
@@ -738,7 +739,7 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serv
           </div>
           <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
             <div className="field" style={{ flex: 1, minWidth: 280, marginBottom: 0 }}>
-              <label>2. Su clave de API {editing ? '(vacía o enmascarada = conservar la actual)' : ''}</label>
+              <label>2. Su clave de API {editing ? '(vacía = conservar la actual, si no cambias de servidor)' : ''}</label>
               <input
                 className="input mono"
                 type="password"
@@ -841,7 +842,7 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serv
               onChange={(e) => setDraft((d) => ({ ...d, privacy: e.target.value as GatewayPrivacy }))}
             >
               <option value="publico">Público — API de terceros (nunca recibe peticiones NDA)</option>
-              <option value="privado">Privado — servidor bajo mi control (admite NDA)</option>
+              <option value="privado">Privado — servidor propio que no reenvía a la nube (admite NDA)</option>
             </select>
           </div>
         </div>

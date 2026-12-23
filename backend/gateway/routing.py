@@ -33,7 +33,8 @@ from backend.gateway.models import (
 from backend.gateway.privacy import is_cloud_model, is_private_url
 
 CONFIDENTIAL_HEADER = "x-omnillm-confidencial"
-_TRUE = frozenset({"1", "true", "si", "sí", "yes", "on"})
+#: What a client sends to say «not confidential»; anything else marks the request, as in Context Kernel (CK-018).
+_FALSE = frozenset({"", "0", "false", "no", "off"})
 
 NDA_REFUSAL = (
     "[confidencial] Esta petición es confidencial (NDA) y el modelo pedido está en un "
@@ -58,7 +59,7 @@ def is_confidential(client_nda: bool, header_value: Optional[str]) -> bool:
     """A request is confidential if its client is, or if it asks to be."""
     if client_nda:
         return True
-    return (header_value or "").strip().lower() in _TRUE
+    return (header_value or "").strip().lower() not in _FALSE
 
 
 def _local_target(engine: Optional[ActiveEngine], public_model: str, upstream: str = "") -> RouteTarget:

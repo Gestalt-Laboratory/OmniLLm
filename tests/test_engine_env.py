@@ -98,3 +98,21 @@ def test_the_engine_process_never_sees_the_platform_tokens(platform_env, tmp_pat
     finally:
         pm.stop_engine(settings)
     assert "OMNILLM_INTERNAL_TOKEN" in os.environ  # OmniLLm's own environment is untouched
+
+
+def test_every_engine_program_runs_without_the_tokens() -> None:
+    """Static: in the modules that run engines, `subprocess.run` is only `run_engine`'s (or kills a process tree) and
+    a `Popen` carries its own `env`."""
+    import ast
+
+    backend = Path(__file__).resolve().parents[1] / "backend"
+    files = [*sorted((backend / "engines").glob("*.py")), backend / "services/model_scanner.py", backend / "services/engine_installer.py"]
+    loose = []
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in ("subprocess.run", "subprocess.Popen", "subprocess.check_output"):
+                piece = ast.get_source_segment(text, node) or ""
+                if "taskkill" not in piece and "env" not in piece and not ("**popen_kwargs" in piece and '"env": clean_engine_env' in text):
+                    loose.append(f"{f.name}:{node.lineno}")
+    assert loose == []

@@ -366,6 +366,9 @@ export interface GatewayUsageSettings {
   currency: string
   /** Internal rate of the engine OmniLLm runs (its GPU hour, or per token). */
   local: GatewayTariff
+  /** Most that one account, and the whole router, may spend in a day, in that currency (0 = no limit). */
+  daily_cost_per_account: number
+  daily_cost_total: number
 }
 
 export type GatewayUsageGroup = 'person' | 'project' | 'client' | 'model' | 'backend' | 'day' | 'month'

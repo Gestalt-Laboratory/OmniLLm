@@ -145,7 +145,9 @@ def _is_closed_object_schema(schema: JsonRecord) -> bool:
         return True
     if schema.get("additionalProperties") is not False:
         return False
-    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    # A set: with a list, a schema of n properties cost n² on the event loop.
+    listed = schema.get("required")
+    required = {name for name in listed if isinstance(name, str)} if isinstance(listed, list) else set()
     return all(key in required for key in (properties or {}))
 
 
@@ -399,11 +401,7 @@ def _build_omitted_blocks_notice(types: list[str]) -> str:
     Only the sanitized, capped block type is echoed, never block data, so a crafted
     ``type`` string cannot smuggle instructions into the prompt.
     """
-    safe: list[str] = []
-    for t in types:
-        name = _sanitize_block_type(t) or "unsupported"
-        if name not in safe:
-            safe.append(name)
+    safe = dict.fromkeys(_sanitize_block_type(t) or "unsupported" for t in types)  # in order, once each
     return "\n".join(f"[{t} block omitted: not supported on this route]" for t in safe)
 
 

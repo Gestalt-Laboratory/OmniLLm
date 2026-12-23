@@ -114,7 +114,6 @@ def detect_default_engine_paths(data_dir: Optional[Path] = None) -> dict[str, st
             shutil.which("llama-server") or "",
             shutil.which("llama-server.exe") or "",
             user_home / "Desktop" / "llama-cpp" / "llama-server.exe",
-            Path("C:/llama.cpp/llama-server.exe"),
         ]
         vllm_candidates: list[Path | str] = [
             shutil.which("vllm") or "",

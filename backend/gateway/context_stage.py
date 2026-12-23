@@ -257,13 +257,18 @@ class ContextStage:
         target: RouteTarget,
         requested: str = "",
         mode: str = "",
+        confidential: bool = False,
     ) -> StageResult:
         """The project is the key's fixed ``ck_project`` or, without one, ``requested`` (the client's
         ``X-OmniLLm-Project``) when the key allows it (``ck_projects``); its engine is then the hub's call.
 
         ``mode`` is the client's ``X-OmniLLm-Context``: ``ligero`` (the context package), ``estricto`` (plus the
         requirements and the technical profile) or ``off``; without it, the key's ``ck_specs``. A project that fixes
-        its mode in the hub (``context_mode``) wins, ``off`` included."""
+        its mode in the hub (``context_mode``) wins, ``off`` included.
+
+        ``confidential``: the request's text never goes to the normal engine, whose embeddings may be a cloud service.
+        The confidential one serves normal projects too (those with local embeddings); if it can't, the request goes on
+        without context (``sin-motor-local``)."""
         project = client.ck_project.strip()
         engine = client.ck_engine
         if not project:
@@ -282,8 +287,14 @@ class ContextStage:
         if engine == "confidencial" and (not client.nda or target.privacy != "privado"):
             # Checked before asking the engine anything.
             raise StageRefusal(NDA_CLIENT_REFUSAL.format(project=project))
-        if engine == "normal" and target.privacy != "privado" and self._confidential_project is not None:
-            # The client's engine is configuration, not a guarantee: ask the hub (fail closed).
+        private_text = confidential and engine == "normal"
+        if private_text and not client.nda and self._confidential_project is None:
+            return StageResult(body, "sin-motor-local", detail="Sin registro del hub: no se sabe si el proyecto es NDA.")
+        if engine == "normal" and self._confidential_project is not None and (
+            target.privacy != "privado" or (private_text and not client.nda)
+        ):
+            # The client's engine is configuration, not a guarantee (and the confidential engine would serve an NDA
+            # project to a client that is not NDA): ask the hub (fail closed).
             try:
                 nda = await self._confidential_project(project)
             except Exception as exc:  # HubUnavailable or anything unexpected: fail closed
@@ -297,15 +308,18 @@ class ContextStage:
         if turn is None:
             return StageResult(body, "sin-turno")
         idx, text = turn
+        consulted = "confidencial" if private_text else engine
         key = hashlib.sha256(
-            f"{client.id}\x00{engine}\x00{project}\x00{effective}\x00{idx}\x00{text}".encode("utf-8")
+            f"{client.id}\x00{consulted}\x00{project}\x00{effective}\x00{idx}\x00{text}".encode("utf-8")
         ).hexdigest()
         cached = self._cache_get(key)
         if cached is not None:
             return StageResult(inject(body, fmt, idx, cached[0]), "cache", cached[1], mode=effective, note_ids=cached[2])
 
-        ck = self._clients(engine)
+        ck = self._clients(consulted)
         if ck is None:
+            if private_text:
+                return StageResult(body, "sin-motor-local", detail="No hay motor confidencial, y el texto de una petición confidencial no va al normal.")
             if engine == "confidencial":
                 raise StageRefusal(f"[confidencial] No hay motor de contexto confidencial configurado para el proyecto «{project}».")
             return StageResult(body, "error", detail="No hay motor de contexto configurado.")
@@ -319,10 +333,14 @@ class ContextStage:
             ctx_block, notes = format_package(project, package)
             parts = [ctx_block]
             if effective == "estricto":
-                specs = await self._specs_block(ck, engine, project)
+                specs = await self._specs_block(ck, consulted, project)
                 if specs:
                     parts.append(specs)
         except ContextEngineError as exc:
+            if private_text:
+                # Not an NDA project (checked above), or an NDA client: the engine refused its cloud embeddings, or
+                # failed. The text stays here, so the request can go on.
+                return StageResult(body, "sin-motor-local", detail=str(exc))
             if exc.confidential:
                 raise StageRefusal(str(exc)) from exc
             if engine == "confidencial":

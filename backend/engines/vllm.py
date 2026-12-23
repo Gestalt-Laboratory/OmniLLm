@@ -33,7 +33,7 @@ from backend.models import (
     is_valid_wsl_distro,
     is_valid_wsl_python,
 )
-from backend.services.engine_env import clean_engine_env
+from backend.services.engine_env import clean_engine_env, run_engine
 from backend.services.model_scanner import (
     AUXILIARY_GGUF_ARCHS,
     AUXILIARY_GGUF_TYPES,
@@ -65,13 +65,12 @@ def _resolve_wsl_bin(raw_bin: str, distro: str = "") -> str:
     if not ("$HOME" in clean or clean.startswith("~/")):
         return clean
     try:
-        res = subprocess.run(
+        res = run_engine(
             [*_wsl_base_cmd(distro), "--exec", "sh", "-c", 'printf %s "$HOME"'],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         home_val = (res.stdout or "").strip() if res.returncode == 0 else ""
         if home_val:
@@ -422,12 +421,11 @@ class VllmAdapter(BaseEngineAdapter):
 
         if probe_cmd is not None:
             try:
-                res = subprocess.run(
+                res = run_engine(
                     probe_cmd,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=15,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if res.returncode == 2:
                     raw_err = (res.stdout or b"") + b"\n" + (res.stderr or b"")

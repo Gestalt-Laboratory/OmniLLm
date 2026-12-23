@@ -100,9 +100,12 @@ def create_ck_router(
 
         raw_body: Optional[bytes] = None
         if request.method in ("POST", "PUT"):
-            raw_body = await request.body()
-            if len(raw_body) > _MAX_PROXY_BODY_BYTES:
-                raise HTTPException(413, "El cuerpo de la petición supera el límite de 1 MiB.")
+            received = bytearray()
+            async for piece in request.stream():  # not `body()`: that keeps all of it before the limit is looked at
+                received += piece
+                if len(received) > _MAX_PROXY_BODY_BYTES:
+                    raise HTTPException(413, "El cuerpo de la petición supera el límite de 1 MiB.")
+            raw_body = bytes(received)
             if raw_body:
                 try:
                     json.loads(raw_body.decode("utf-8"))
@@ -123,6 +126,7 @@ def create_ck_router(
                 timeout=_PROXY_TIMEOUT,
                 transport=hub_transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as http:
                 resp = await http.request(
                     request.method,

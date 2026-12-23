@@ -333,7 +333,7 @@ class FakeStage:
     def __init__(self) -> None:
         self.targets: list[Any] = []
 
-    async def apply(self, body, inbound, client, target, requested="", mode=""):  # noqa: ANN001
+    async def apply(self, body, inbound, client, target, requested="", mode="", confidential=False):  # noqa: ANN001
         self.targets.append(target)
         msgs = [{"role": "system", "content": "CONTEXTO"}, *body.get("messages", [])]
         return Staged(body={**body, "messages": msgs})

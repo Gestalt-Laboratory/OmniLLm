@@ -17,6 +17,9 @@ from pydantic import BaseModel
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
 from backend.gateway.ck_env import MANAGED_MESSAGE, ContextManagedExternally
 from backend.gateway.models import (
+    PRIVATE_ENGINE_MESSAGE,
+    SERVER_CHANGED_MESSAGE,
+    may_keep_secret,
     SAME_ENGINE_MESSAGE,
     ActiveEngine,
     CkEngine,
@@ -34,7 +37,7 @@ from backend.gateway.server import GatewayServer
 from backend.gateway.store import GatewayStore
 from backend.gateway.usage import GROUP_COLUMNS, UsageLedger, UsageSettings
 from micro_harness.local_only import is_loopback_host
-from micro_harness.secrets import mask_secret
+from micro_harness.secrets import is_masked_or_empty, mask_secret
 from backend.gateway.catalog import provider_catalog
 from backend.gateway.privacy import NOT_PRIVATE_HOST_MESSAGE, is_private_host, is_private_url, url_host
 
@@ -147,6 +150,8 @@ def create_gateway_router(
 
     @router.put("/config")
     async def put_config(config: GatewayConfig) -> dict[str, Any]:
+        if "limits" not in config.model_fields_set:  # the Router page doesn't send them: saving the port keeps them
+            config = config.model_copy(update={"limits": store.get_config().limits})
         if service:
             if not is_loopback_host(config.host) or config.allowed_hosts:
                 raise HTTPException(400, SERVICE_LISTEN_MESSAGE)
@@ -186,12 +191,23 @@ def create_gateway_router(
 
     @router.put("/context")
     async def put_context_settings(body: ContextUpdate) -> dict[str, Any]:
+        if store.context_managed_externally:
+            raise HTTPException(409, MANAGED_MESSAGE)
         try:
             settings = ContextSettings(normal_url=body.normal_url, confidential_url=body.confidential_url)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if settings.normal_url and same_engine_endpoint(settings.normal_url, settings.confidential_url):
             raise HTTPException(400, SAME_ENGINE_MESSAGE)
+        if settings.confidential_url and not is_private_url(settings.confidential_url):
+            raise HTTPException(400, PRIVATE_ENGINE_MESSAGE.format(host=url_host(settings.confidential_url) or settings.confidential_url))
+        # Here and not in the store: OmniLLm's own Context Kernel manager changes ports and keeps its tokens.
+        old = store.get_context_settings()
+        for engine, before, after, token in (("normal", old.normal_url, settings.normal_url, body.normal_token),
+                                             ("confidencial", old.confidential_url, settings.confidential_url, body.confidential_token)):
+            kept = token is None or (token and is_masked_or_empty(token))
+            if after and kept and store.context_token(engine) and not may_keep_secret(before, after):
+                raise HTTPException(400, SERVER_CHANGED_MESSAGE.format(what=f"motor {engine}"))
         try:
             store.set_context_settings(settings, {"normal": body.normal_token, "confidencial": body.confidential_token})
         except ContextManagedExternally as exc:
@@ -237,6 +253,10 @@ def create_gateway_router(
         if backend.privacy == "privado" and not is_private_url(backend.base_url):
             # Privacy is where the server is, not a label: NDA requests trust it.
             raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=url_host(backend.base_url) or backend.base_url))
+        previous = store.get_backend(backend.id)
+        if (previous and previous.api_key and backend.api_key and is_masked_or_empty(backend.api_key)
+                and not may_keep_secret(previous.base_url, backend.base_url)):
+            raise HTTPException(400, SERVER_CHANGED_MESSAGE.format(what=backend.name or backend.id))
         saved = store.upsert_backend(backend)
         return next(b for b in store.list_backends(mask=True) if b.id == saved.id)
 

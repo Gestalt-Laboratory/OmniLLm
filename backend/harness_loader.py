@@ -321,6 +321,18 @@ def _compute_tree_hashes(root_dir: Path) -> dict[str, str]:
     return dict(sorted(hashes.items()))
 
 
+def _purge_bytecode(root_dir: Path) -> None:
+    """Delete the overlay's compiled files: they are not in the signed bundle, the comparison skips them and Python
+    runs them instead of the signed source (a ``.pyc`` by unchecked hash is never compared with its ``.py``)."""
+    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        for name in [d for d in dirnames if d == "__pycache__"]:
+            dirnames.remove(name)
+            shutil.rmtree(Path(dirpath) / name)  # a link raises: the overlay is refused
+        for name in filenames:
+            if name.endswith((".pyc", ".pyo")):
+                (Path(dirpath) / name).unlink()
+
+
 def _compute_tree_digest(files_map: dict[str, str]) -> str:
     canonical = json.dumps(files_map, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest().lower()
@@ -508,6 +520,7 @@ def verify_overlay_integrity(
         return False, f"manifest.json ausente o su versión ({manifest_ver}) no coincide con ({meta_ver})."
 
     try:
+        _purge_bytecode(overlay_root)
         signed_files = _compute_tar_tree_hashes(bundle_path, meta_ver, overlay_root)
         actual_files = _compute_tree_hashes(overlay_root)
     except Exception as exc:

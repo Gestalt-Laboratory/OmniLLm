@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from backend.models import AppSettings, EngineId, LocalModel, ModelFormat
+from backend.services.engine_env import run_engine
 
 SKIP_DIRS = {".cache", ".git", ".venv", "node_modules", "__pycache__", ".idea", ".vscode"}
 
@@ -217,12 +218,11 @@ def _make_id(path_str: str) -> str:
 
 def _scan_ollama_models() -> list[LocalModel]:
     try:
-        res = subprocess.run(
+        res = run_engine(
             ["ollama", "list"],
             capture_output=True,
             text=True,
             timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if res.returncode != 0:
             return []

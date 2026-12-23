@@ -24,7 +24,7 @@ from backend.engines.base import (
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel, StrataPreset
-from backend.services.engine_env import clean_engine_env
+from backend.services.engine_env import clean_engine_env, run_engine
 
 # Preset names go on the command line (through `cmd /c` for strata.cmd on Windows): only plain names.
 _SAFE_PRESET_NAME = re.compile(r"^[\w][\w .+-]{0,79}$")
@@ -84,14 +84,13 @@ def _strata_argv(settings: AppSettings, *args: str) -> list[str]:
 
 
 def _run_strata(settings: AppSettings, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return run_engine(
         _strata_argv(settings, *args),
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
@@ -520,11 +519,10 @@ class StrataAdapter(BaseEngineAdapter):
             except ValueError:
                 return
         try:
-            subprocess.run(
+            run_engine(
                 cmd,
                 capture_output=True,
                 timeout=8,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:
             pass
@@ -538,13 +536,12 @@ class StrataAdapter(BaseEngineAdapter):
         """Execute `strata launch ... --plan` and return `(returncode, cleaned_error)`."""
         cwd_arg = str(cwd) if cwd and cwd.exists() else None
         try:
-            res = subprocess.run(
+            res = run_engine(
                 argv,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 cwd=cwd_arg,
                 timeout=timeout,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             return None, "Tiempo de espera agotado al validar el modelo con Strata (--plan)."

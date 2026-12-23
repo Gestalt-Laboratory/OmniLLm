@@ -14,6 +14,8 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+from backend.gateway.privacy import direct_transport
+
 PROJECTS_TTL_S = 30.0
 _TIMEOUT = httpx.Timeout(connect=2.0, read=10.0, write=5.0, pool=2.0)
 
@@ -43,7 +45,7 @@ class HubProjectFlags:
 
     async def _fetch(self, base: str) -> dict[str, tuple[bool, str]]:
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT, transport=self._transport, follow_redirects=False) as http:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, transport=self._transport or direct_transport(base), follow_redirects=False) as http:
                 headers = {"Accept": "application/json"}
                 token = (self._hub_token() or "").strip()
                 if token:
@@ -104,8 +106,17 @@ class HubProjectFlags:
 
     async def is_confidential(self, project: str) -> bool:
         """True if ``project`` is confidential; :class:`HubUnavailable` if the hub can't say."""
-        return (await self._projects()).get(project, (False, "libre"))[0]
+        return (await self._projects()).get(project.lower(), (False, "libre"))[0]  # the hub's ids are lowercase
+
+    async def knows(self, project: str) -> bool:
+        """Whether the hub lists ``project``. Without a hub nothing is known (True); one that can't be read: False."""
+        if not (self._hub_url() or "").strip():
+            return True
+        try:
+            return project.lower() in await self._projects()
+        except HubUnavailable:
+            return False
 
     async def context_mode(self, project: str) -> str:
         """The mode ``project`` fixes for its turns (``ligero``/``estricto``), or ``libre``; HubUnavailable if unknown."""
-        return (await self._projects()).get(project, (False, "libre"))[1]
+        return (await self._projects()).get(project.lower(), (False, "libre"))[1]

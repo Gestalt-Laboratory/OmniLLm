@@ -76,6 +76,9 @@ class UsageSettings(BaseModel):
 
     currency: str = Field(default="EUR", min_length=1, max_length=8)
     local: Tariff = Field(default_factory=Tariff)
+    #: Most that one account, and the whole router, may spend in a day, in that currency (0 = no limit).
+    daily_cost_per_account: float = Field(default=0.0, ge=0)
+    daily_cost_total: float = Field(default=0.0, ge=0)
 
 
 def clean_project(value: str) -> str:
@@ -183,10 +186,17 @@ class TokenCounter:
     def estimated(self) -> bool:
         return not self.reported and self._chunks > 0
 
-    def totals(self) -> tuple[int, int, int, bool]:
-        """(prompt, cached, output, estimated)."""
-        output = self.output or (self._chunks if not self.reported else 0)
-        return self.prompt, self.cached, output, self.estimated
+    def totals(self, complete: bool = True) -> tuple[int, int, int, bool]:
+        """(prompt, cached, output, estimated).
+
+        ``complete=False``: the stream was cut before its end, so the final usage may be missing. Anthropic reports
+        the input and a token or two of output at the start, OpenAI nothing until the last chunk: the output is then
+        at least the chunks relayed, flagged ``estimated`` unless the backend had already reported that much.
+        """
+        if complete:
+            output = self.output or (self._chunks if not self.reported else 0)
+            return self.prompt, self.cached, output, self.estimated
+        return self.prompt, self.cached, max(self.output, self._chunks), self._chunks > self.output or not self.prompt
 
 
 _SCHEMA = """
@@ -256,6 +266,13 @@ class UsageLedger:
         with self._lock:
             self._con.execute(f"INSERT INTO usage ({cols}) VALUES ({marks})", values)
             self._con.commit()
+
+    def cost_since(self, since: float, client_id: str = "") -> float:
+        sql, params = "SELECT COALESCE(SUM(cost), 0) FROM usage WHERE ts >= ?", [since]
+        if client_id:
+            sql, params = sql + " AND client_id = ?", [*params, client_id]
+        with self._lock:
+            return float(self._con.execute(sql, params).fetchone()[0])
 
     @staticmethod
     def _where(since: Optional[float], until: Optional[float], filters: dict[str, str]) -> tuple[str, list[Any]]:

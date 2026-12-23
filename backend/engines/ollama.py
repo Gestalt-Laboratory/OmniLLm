@@ -20,7 +20,7 @@ from backend.engines.base import (
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
-from backend.services.engine_env import clean_engine_env
+from backend.services.engine_env import clean_engine_env, run_engine
 from backend.services.model_scanner import (
     AUXILIARY_GGUF_ARCHS,
     AUXILIARY_GGUF_TYPES,
@@ -170,12 +170,11 @@ class OllamaAdapter(BaseEngineAdapter):
 
         if model.format == "ollama":
             try:
-                res = subprocess.run(
+                res = run_engine(
                     [str(exe_path), "show", model.path],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=10,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired:
                 return False, f"Tiempo de espera agotado al consultar `ollama show {model.path}`."

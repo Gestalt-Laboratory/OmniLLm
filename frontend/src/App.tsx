@@ -421,43 +421,70 @@ export function App() {
       )}
 
       <div className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <span className={statusPillClass}>
-              <span className={`dot ${serverState.status !== 'stopped' && serverState.status !== 'error' ? 'pulse' : ''}`} />
-              {statusLabel[serverState.status]}
-            </span>
-            {serverState.engine && (
-              <span className="pill violet mono">
-                {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
+        {!EMBEDDED ? (
+          <header className="topbar">
+            <div className="topbar-left">
+              <span className={statusPillClass}>
+                <span className={`dot ${serverState.status !== 'stopped' && serverState.status !== 'error' ? 'pulse' : ''}`} />
+                {statusLabel[serverState.status]}
               </span>
-            )}
-            <EngineLinks
-              serverState={serverState}
-              serviceMode={asService}
-              clientBusy={clientBusy}
-              onConfigureClient={handleConfigureClient}
-            />
-          </div>
+              {serverState.engine && (
+                <span className="pill violet mono">
+                  {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
+                </span>
+              )}
+              <EngineLinks
+                serverState={serverState}
+                serviceMode={asService}
+                clientBusy={clientBusy}
+                onConfigureClient={handleConfigureClient}
+              />
+            </div>
 
-          <div className="topbar-right">
-            <span className="pill mono" style={{ color: 'var(--cyan)' }}>
-              {latest.decode_tps.toFixed(1)} tok/s
-            </span>
-            {gpu0 && (
-              <span className="pill mono">
-                VRAM {(gpu0.vram_used_mib / 1024).toFixed(1)}/{(gpu0.vram_total_mib / 1024).toFixed(1)} GiB
+            <div className="topbar-right">
+              <span className="pill mono" style={{ color: 'var(--cyan)' }}>
+                {latest.decode_tps.toFixed(1)} tok/s
               </span>
-            )}
-            {(serverState.status === 'running' ||
-              serverState.status === 'loading' ||
-              serverState.status === 'starting') && (
-              <button className="btn btn-sm btn-danger" onClick={handleStop}>
-                <Square size={13} /> Detener
-              </button>
-            )}
-          </div>
-        </header>
+              {gpu0 && (
+                <span className="pill mono">
+                  VRAM {(gpu0.vram_used_mib / 1024).toFixed(1)}/{(gpu0.vram_total_mib / 1024).toFixed(1)} GiB
+                </span>
+              )}
+              {(serverState.status === 'running' ||
+                serverState.status === 'loading' ||
+                serverState.status === 'starting') && (
+                <button className="btn btn-sm btn-danger" onClick={handleStop}>
+                  <Square size={13} /> Detener
+                </button>
+              )}
+            </div>
+          </header>
+        ) : (tab === 'monitor' || tab === 'launcher') &&
+          (serverState.status === 'running' ||
+            serverState.status === 'loading' ||
+            serverState.status === 'starting' ||
+            serverState.status === 'error') ? (
+          <header className="topbar topbar-embedded">
+            <div className="topbar-left">
+              <span className={statusPillClass}>
+                <span className={`dot ${serverState.status !== 'error' ? 'pulse' : ''}`} />
+                {statusLabel[serverState.status]}
+              </span>
+              {serverState.engine && (
+                <span className="pill violet mono">
+                  {serverState.engine} · {serverState.model_name || serverState.config?.strata_preset || 'sin nombre'}
+                </span>
+              )}
+            </div>
+            <div className="topbar-right">
+              {serverState.status !== 'error' && (
+                <button className="btn btn-sm btn-danger" onClick={handleStop}>
+                  <Square size={13} /> Detener
+                </button>
+              )}
+            </div>
+          </header>
+        ) : null}
 
         {EMBEDDED ? null : (
           <>

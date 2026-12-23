@@ -120,7 +120,7 @@ def test_stopping_an_adopted_engine_ends_its_process(tmp_path: Path, monkeypatch
         first._remember()
         _health(monkeypatch)
         monkeypatch.setattr(pm_mod, "get_adapter", lambda engine: type("A", (), {
-            "resolve_api_key": lambda self, c, s: "", "stop_extra": lambda self, c, s: None})())
+            "resolve_api_key": lambda self, c, s: "", "stop_extra": lambda self, c, s: None, "detaches_server": True})())
         again, _ = _manager(tmp_path)
         assert again.adopt(AppSettings()) and again._adopted_pid == proc.pid
         again.stop_engine(AppSettings())
@@ -140,6 +140,8 @@ def _service_manager(tmp_path: Path) -> tuple[ProcessManager, SecretStore]:
 
 class _Adapter:
     """Records `stop_extra`; asking for a key means the engine was adopted when it should not be."""
+
+    detaches_server = True  # as Strata, the engine of these tests
 
     def __init__(self) -> None:
         self.stops: list[str] = []

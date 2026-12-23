@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import time
 from collections import deque
 from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Iterable, Optional
@@ -28,8 +29,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from backend.gateway.ck_client import ContextKernelClient
 from backend.gateway.context_stage import ContextStage, StageRefusal
 from backend.gateway import composite, fusion
+from backend.gateway.limits import RETRY_AFTER_S, AccountSlots
 from backend.gateway.models import (
     LOCAL_BACKEND_ID,
+    MAX_MODEL_CHARS,
     PROJECT_ID_RE,
     ActiveEngine,
     ApiFormat,
@@ -39,6 +42,7 @@ from backend.gateway.models import (
     same_engine_endpoint,
     validate_id,
 )
+from backend.gateway.privacy import direct_transport, is_private_url
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
 from backend.gateway.self_hosts import own_ips
@@ -80,6 +84,9 @@ PLATFORM_REFUSAL = (
     "no son válidas."
 )
 
+#: Ledger ``api`` suffix of a stream that ended before its last chunk (the client hung up, or the backend did).
+CUT_ROLE = "cortada"
+
 ProgressFn = Callable[..., None]
 CompleteFn = Callable[..., None]
 
@@ -115,6 +122,120 @@ def upstream_error_message(data: Any, raw: bytes) -> str:
     return raw.decode("utf-8", "replace")[:500] or "respuesta vacía"
 
 
+_SECRET_HEADER = re.compile(r"key|token|auth|secret|cookie", re.I)
+
+
+def without_key(target: RouteTarget, content: bytes) -> bytes:
+    """An upstream error without the key the router sent: some servers repeat it ("Incorrect API key provided: …")."""
+    secrets = [target.api_key, *(v for k, v in target.extra_headers.items() if _SECRET_HEADER.search(k))]
+    for secret in secrets:  # Azure and others take the key in a fixed header of the backend
+        if len(secret) >= 8:
+            content = content.replace(secret.encode("utf-8"), b"***")
+    return content
+_MAX_COMPAT_QUIRKS = 256
+_MAX_COMPAT_RETRIES = 3
+
+
+def _error_text(content: bytes) -> str:
+    try:
+        data = json.loads(content or b"{}")
+    except ValueError:
+        data = None
+    return upstream_error_message(data, content)
+
+
+def _apply_openai_chat_compat(body: dict[str, Any], *, is_local: bool, quirks: set[str]) -> dict[str, Any]:
+    """Normalize Chat Completions parameters for remote OpenAI-compatible models."""
+    out = dict(body)
+    if not is_local and out.get("reasoning_effort") == "off":
+        out["reasoning_effort"] = "none"
+    if "reasoning_none_with_tools" in quirks and out.get("tools") and out.get("reasoning_effort") != "none":
+        out["reasoning_effort"] = "none"
+    if "drop_reasoning_effort" in quirks:
+        out.pop("reasoning_effort", None)
+    if "max_completion_tokens" in quirks and "max_tokens" in out and "max_completion_tokens" not in out:
+        out["max_completion_tokens"] = out.pop("max_tokens")
+    if "drop_temperature" in quirks:
+        out.pop("temperature", None)
+    return out
+
+
+def _heal_openai_chat_400(body: dict[str, Any], err_bytes: bytes) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Return ``(patched_body, quirk_key)`` when an upstream 400 names a fixable Chat Completions conflict."""
+    msg = _error_text(err_bytes).lower()
+    if (
+        "reasoning_effort" in msg
+        and ("set 'reasoning_effort' to 'none'" in msg or ("tools" in msg and "conflict" in msg))
+        and body.get("reasoning_effort") != "none"
+    ):
+        patched = {**body, "reasoning_effort": "none"}
+        return patched, ("reasoning_none_with_tools" if body.get("tools") else None)
+    if (
+        "reasoning_effort" in body
+        and "reasoning_effort" in msg
+        and ("unrecognized" in msg or "unsupported" in msg or "not supported" in msg)
+    ):
+        patched = dict(body)
+        patched.pop("reasoning_effort", None)
+        return patched, "drop_reasoning_effort"
+    if (
+        "max_tokens" in body
+        and "max_completion_tokens" in msg
+        and ("not supported" in msg or "unsupported" in msg)
+    ):
+        patched = dict(body)
+        patched["max_completion_tokens"] = patched.pop("max_tokens")
+        return patched, "max_completion_tokens"
+    if (
+        "temperature" in body
+        and "temperature" in msg
+        and ("only the default" in msg or "does not support" in msg or "not supported" in msg)
+    ):
+        patched = dict(body)
+        patched.pop("temperature", None)
+        return patched, "drop_temperature"
+    return None, None
+
+
+def _effort_from_thinking(thinking: Any) -> str:
+    budget = thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+    if isinstance(budget, (int, float)):
+        if budget <= 1024:
+            return "low"
+        if budget <= 10240:
+            return "medium"
+        return "high"
+    return "medium"
+
+
+def _apply_anthropic_compat(body: dict[str, Any], quirks: set[str]) -> dict[str, Any]:
+    """Rewrite manual thinking to adaptive thinking for Anthropic models that reject ``type: enabled``."""
+    thinking = body.get("thinking")
+    if "adaptive_thinking_only" not in quirks or not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+        return body
+    out = dict(body)
+    out["thinking"] = {"type": "adaptive"}
+    existing_cfg = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+    effort = existing_cfg.get("effort") or _effort_from_thinking(thinking)
+    out["output_config"] = {**existing_cfg, "effort": effort}
+    out.pop("temperature", None)
+    return out
+
+
+def _heal_anthropic_400(body: dict[str, Any], err_bytes: bytes) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Return ``(patched_body, quirk_key)`` when Anthropic rejects manual ``thinking.type.enabled``."""
+    msg = _error_text(err_bytes).lower()
+    thinking = body.get("thinking")
+    if (
+        "thinking.type.enabled" in msg
+        and ("adaptive" in msg or "not supported" in msg)
+        and isinstance(thinking, dict)
+        and thinking.get("type") == "enabled"
+    ):
+        return _apply_anthropic_compat(body, {"adaptive_thinking_only"}), "adaptive_thinking_only"
+    return None, None
+
+
 class GatewayGuardMiddleware:
     """Refuse browsers and unexpected ``Host`` headers (DNS rebinding).
 
@@ -138,7 +259,14 @@ class GatewayGuardMiddleware:
         if not (is_loopback_host(host) or host in allowed):
             await openai_error(403, "host_refused", "Host no permitido para el router de OmniLLm.")(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        state = scope.setdefault("state", {})
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            # The account's place (`AccountSlots`), however the request ended: answered, cut by the client or failed.
+            release = state.get("release_slot")
+            if release is not None:
+                release()
 
 
 class UsageMeter:
@@ -222,6 +350,14 @@ def backend_auth_headers(target: RouteTarget, headers: dict[str, str]) -> None:
         headers["Authorization"] = f"Bearer {target.api_key}"
 
 
+def mark_confidential(headers: dict[str, str]) -> None:
+    """Tell a private backend that the request is NDA: one that forwards to others (another OmniLLm, a Plataforma)
+    then keeps it on private ones too. It replaces whatever ``extra_headers`` said; other servers ignore it."""
+    for name in [k for k in headers if k.lower() == CONFIDENTIAL_HEADER.lower()]:
+        del headers[name]
+    headers[CONFIDENTIAL_HEADER] = "1"
+
+
 def _bearer(request: Request) -> str:
     auth = request.headers.get("authorization", "").strip()
     if auth.lower().startswith("bearer "):
@@ -285,6 +421,7 @@ def create_gateway_app(
     usage: Optional[UsageLedger] = None,
     project_mode: Optional[Callable[[str], Awaitable[str]]] = None,
     nda_project: Optional[Callable[[str], Awaitable[bool]]] = None,
+    known_project: Optional[Callable[[str], Awaitable[bool]]] = None,
     service: bool = False,
     router_token: str = "",
 ) -> FastAPI:
@@ -322,7 +459,10 @@ def create_gateway_app(
     )
     recent: Deque[dict[str, Any]] = deque(maxlen=200)
     app.state.recent = recent
+    slots = AccountSlots()
     app.state.usage = usage
+    # Remembered OpenAI Chat Completions parameter quirks per (backend_id, upstream_model).
+    compat_quirks: dict[tuple[str, str], set[str]] = {}
 
     # One MCP client (and session) per configured engine, rebuilt when its URL or token changes.
     ck_clients: dict[str, tuple[tuple[str, str], ContextKernelClient]] = {}
@@ -332,8 +472,8 @@ def create_gateway_app(
         url = settings.confidential_url if engine == "confidencial" else settings.normal_url
         if not url:
             return None
-        if engine == "confidencial" and same_engine_endpoint(url, settings.normal_url):
-            # Stored before the check in the management API: the normal engine is no NDA engine.
+        if engine == "confidencial" and (same_engine_endpoint(url, settings.normal_url) or not is_private_url(url)):
+            # Stored before the checks in the management API: neither the normal engine nor one outside is an NDA engine.
             return None
         ident = (url, store.context_token(engine))
         cached = ck_clients.get(engine)
@@ -365,14 +505,26 @@ def create_gateway_app(
         """The project a request names, and whether it is confidential: an NDA client, the header (which can only
         tighten) or an NDA project. A Plataforma account naming a project it is not allowed is confidential without
         asking the hub: the same answer for every such name, so none tells which projects exist or are NDA."""
-        confidential = is_confidential(client.nda, request.headers.get(CONFIDENTIAL_HEADER))
-        # The key's project wins; otherwise the one the client names (its agent's workspace, say).
-        project = client.ck_project or clean_project(request.headers.get(PROJECT_HEADER, ""))
-        if getattr(request.state, "platform_account", False) and project and not client.allows_project(project):
-            return project, True
-        # An NDA project's request only reaches private backends, whatever the client asks or its key allows.
-        if not confidential and await forced_private(project):
+        # A header that comes twice (a proxy that adds its own): one «yes» is enough, and two projects are not one.
+        confidential = any(is_confidential(client.nda, v) for v in request.headers.getlist(CONFIDENTIAL_HEADER) or [""])
+        raw = request.headers.get(PROJECT_HEADER, "").strip()
+        if any(v.strip() != raw for v in request.headers.getlist(PROJECT_HEADER)):
             confidential = True
+        named = clean_project(raw)
+        # The key's project wins; otherwise the one the client names (its agent's workspace, say).
+        project = client.ck_project or named
+        account = getattr(request.state, "platform_account", False)
+        if account and project and not client.allows_project(project):
+            return project, True
+        # A name the router can't read is not «no project». An account's projects come from the hub: one it doesn't
+        # list is a typo (an ``omk_`` key may carry a free label, only for the ledger).
+        if (raw and not named) or (account and named and known_project is not None and not await known_project(named)):
+            confidential = True
+        # An NDA project's request only reaches private backends, whatever the client asks or its key allows: the
+        # project it names counts even when the key fixes another one.
+        for name in dict.fromkeys((project, named)):
+            if not confidential and await forced_private(name):
+                confidential = True
         return project, confidential
 
     def record(
@@ -388,12 +540,15 @@ def create_gateway_app(
         project: str = "",
         estimate_body: Optional[dict[str, Any]] = None,
         role: str = "",
+        complete: bool = True,
     ) -> None:
         # Metadata only: prompts and answers are never logged.
-        prompt, cached, output, estimated = counter.totals() if counter else (0, 0, 0, False)
+        prompt, cached, output, estimated = counter.totals(complete) if counter else (0, 0, 0, False)
         if estimated and not prompt and estimate_body is not None:
             prompt = estimate_input_tokens(estimate_body)  # a stream without usage: ~4 characters per token
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if project and not client.key_hash and not client.allows_project(project):
+            project = ""  # a Plataforma account (never stored: no hash) can't charge its usage to someone else's project
         settings = store.get_usage_settings()
         cost = store.tariff_for(target.backend_id).cost(prompt, cached, output, ms) if target and status < 400 else 0.0
         entry = {
@@ -465,9 +620,11 @@ def create_gateway_app(
         }
 
     async def read_json(request: Request) -> dict[str, Any] | tuple[int, str, str]:
-        raw = await request.body()
-        if len(raw) > MAX_BODY_BYTES:
-            return 413, "request_too_large", "La petición supera el tamaño máximo del router."
+        raw = bytearray()
+        async for piece in request.stream():  # not `body()`: that keeps all of it before the limit is looked at
+            raw += piece
+            if len(raw) > MAX_BODY_BYTES:
+                return 413, "request_too_large", "La petición supera el tamaño máximo del router."
         try:
             body = json.loads(raw or b"{}")
         except json.JSONDecodeError:
@@ -477,10 +634,12 @@ def create_gateway_app(
         return body
 
     async def panel_call(
-        client: GatewayClient, target: RouteTarget, body: dict[str, Any]
+        client: GatewayClient, target: RouteTarget, body: dict[str, Any], confidential: bool
     ) -> tuple[fusion.Draft, int, Optional[TokenCounter], dict[str, Any], Optional[dict[str, Any]]]:
         """One fusion call: an OpenAI chat body sent without streaming; its answer as a draft and in OpenAI format."""
         headers = {"Content-Type": "application/json", "Accept": "application/json", **target.extra_headers}
+        if confidential:
+            mark_confidential(headers)
         backend_auth_headers(target, headers)
         connection_id = f"{target.backend_id}:{client.id}"
         tool_name_map: Optional[dict[str, str]] = None
@@ -499,11 +658,11 @@ def create_gateway_app(
         except Exception as exc:  # noqa: BLE001 - a request this backend can't take: one failed draft
             return fusion.Draft(target.public_model, error=f"petición no traducible: {exc}"), 400, None, body, None
         try:
-            async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport, follow_redirects=False) as http:
+            async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport or direct_transport(target.base_url), follow_redirects=False) as http:
                 r = await http.post(url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
         except httpx.HTTPError as exc:
             return fusion.Draft(target.public_model, error=f"backend inalcanzable: {type(exc).__name__}"), 502, None, upstream_body, None
-        content = r.content
+        content = r.content if r.status_code < 400 else without_key(target, r.content)
         try:
             data = json.loads(content or b"{}")
         except ValueError:
@@ -522,12 +681,48 @@ def create_gateway_app(
         answer = data if isinstance(data, dict) else None
         return fusion.draft_from_answer(target.public_model, data), r.status_code, counter, upstream_body, answer
 
+    def over_daily_cost(client: GatewayClient, internal: bool) -> str:
+        """Why this request can't be paid today, or "". Only finished calls count: the last ones may go a bit over."""
+        settings = store.get_usage_settings()
+        if usage is None or not (settings.daily_cost_total or (settings.daily_cost_per_account and not internal)):
+            return ""
+        today = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        if settings.daily_cost_total and usage.cost_since(today) >= settings.daily_cost_total:
+            return "El router ha llegado al gasto máximo de hoy: lo cambia un administrador en Router → Consumo."
+        if not internal and settings.daily_cost_per_account and usage.cost_since(today, client.id) >= settings.daily_cost_per_account:
+            return "Esta cuenta ha llegado a su gasto máximo de hoy: lo cambia un administrador en Router → Consumo."
+        return ""
+
+    def refused(client: GatewayClient, inbound: ApiFormat, t0: float, code: str, message: str) -> JSONResponse:
+        record(client, None, "", client.nda, 429, t0, inbound)
+        resp = fail(inbound, 429, code, message)
+        resp.headers["Retry-After"] = str(RETRY_AFTER_S)
+        return resp
+
+    async def no_place(client: GatewayClient, inbound: ApiFormat, request: Request, t0: float) -> Optional[JSONResponse]:
+        """Take the request's place among its account's, before reading the body: a waiting request costs a connection,
+        not 32 MB. The 429 if there is none; ``GatewayGuardMiddleware`` gives the place back."""
+        limits = store.get_config().limits
+        limit = limits.internal if client.id in INTERNAL_CLIENTS else limits.per_account
+        release = await slots.take(client.id, limit, limits.wait_s)
+        if release is None:
+            return refused(client, inbound, t0, "rate_limit_exceeded",
+                           "Esta cuenta tiene demasiadas peticiones en marcha a la vez: espera a que acabe alguna.")
+        request.state.release_slot = release
+        return None
+
     async def proxy(inbound: ApiFormat, path: str, request: Request) -> Response:
         """Route one request; ``inbound`` is the API the client speaks, ``path`` its endpoint."""
         t0 = time.perf_counter()
         client = authenticate(request, inbound)
         if isinstance(client, JSONResponse):
             return client
+        busy = await no_place(client, inbound, request, t0)
+        if busy is not None:
+            return busy
+        over = over_daily_cost(client, client.id in INTERNAL_CLIENTS)  # one key for everyone who works in the console
+        if over:
+            return refused(client, inbound, t0, "cost_limit", over)
         project, confidential = await request_scope(request, client)
 
         parsed = await read_json(request)
@@ -537,6 +732,9 @@ def create_gateway_app(
         body = parsed
 
         model = str(body.get("model") or "")
+        if len(model) > MAX_MODEL_CHARS:
+            record(client, None, model[:40] + "…", confidential, 400, t0, inbound, project=project)
+            return fail(inbound, 400, "model_not_found", f"El nombre del modelo no puede pasar de {MAX_MODEL_CHARS} caracteres.")
         # Composite routes (fusion/…, fallback/…): every member is resolved, and NDA-checked, before any call.
         try:
             spec = composite.parse(model, body, store.list_routes())
@@ -566,7 +764,7 @@ def create_gateway_app(
                             raise  # NDA: one public member refuses the whole request, never a silent skip
                         unresolved.append(name)
                         first_error = first_error or exc
-                        logger.warning("gateway %s: %s no disponible: %s", spec.name, name, exc.message)
+                        logger.warning("gateway %s: %r no disponible (%s)", spec.name, name, exc.code)
                 if spec.kind == "fusion":
                     panel_targets = members
                     target = resolve_route(spec.synthesizer, confidential=confidential, backends=backends, engine=engine)
@@ -603,7 +801,8 @@ def create_gateway_app(
                 })
             try:
                 staged = await stage.apply(
-                    body, inbound, client, stage_target, requested=project, mode=request.headers.get(CONTEXT_HEADER, "")
+                    body, inbound, client, stage_target, requested=project,
+                    mode=request.headers.get(CONTEXT_HEADER, ""), confidential=confidential,
                 )
             except StageRefusal as exc:
                 record(client, target, model, confidential, 403, t0, inbound, context="rechazado", project=project)
@@ -639,11 +838,11 @@ def create_gateway_app(
 
         async def call_and_record(t: RouteTarget, b: dict[str, Any], role_name: str) -> tuple[fusion.Draft, Optional[dict[str, Any]]]:
             p0 = time.perf_counter()
-            draft, status, counter, sent, data = await panel_call(client, t, b)
+            draft, status, counter, sent, data = await panel_call(client, t, b, confidential)
             record(client, t, t.public_model, confidential, status, p0, inbound, ctx_note,
                    counter=counter, project=project, estimate_body=sent, role=role_name)
             if draft.error:
-                logger.warning("gateway fusion: %s falló: %s", t.public_model, draft.error[:300])
+                logger.warning("gateway fusion: %r falló (%s)", t.public_model, status)
             return draft, data
 
         def no_answer(drafts_failed: list[fusion.Draft]) -> JSONResponse:
@@ -721,6 +920,8 @@ def create_gateway_app(
             """URL, headers and body of the upstream request; :class:`RouteError` if this backend can't take it."""
             headers = {"Content-Type": "application/json", "Accept": request.headers.get("accept", "application/json")}
             headers.update(target.extra_headers)
+            if confidential:
+                mark_confidential(headers)
             backend_auth_headers(target, headers)
             tool_name_map: Optional[dict[str, str]] = None
             if target.api_format == "anthropic":
@@ -730,9 +931,13 @@ def create_gateway_app(
                 headers["anthropic-version"] = request.headers.get("anthropic-version") or ANTHROPIC_VERSION
                 if inbound == "anthropic" and request.headers.get("anthropic-beta"):
                     headers["anthropic-beta"] = request.headers["anthropic-beta"]
+                quirks = compat_quirks.get((target.backend_id, target.upstream_model), set())
                 if inbound == "anthropic":
-                    upstream_body = {**body, "model": target.upstream_model}
+                    upstream_body = _apply_anthropic_compat({**body, "model": target.upstream_model}, quirks)
                 else:
+                    opts: dict[str, Any] = {"system_cache_ttl": None}
+                    if "adaptive_thinking_only" in quirks:
+                        opts["adaptive_thinking_only"] = True
                     upstream_body = openai_to_claude_request(
                         body,
                         target.upstream_model,
@@ -741,7 +946,7 @@ def create_gateway_app(
                         # Signed Claude thinking is replayed only to the same backend for the same client.
                         connection_id=f"{target.backend_id}:{client.id}",
                         # 5-minute cache markers: 1-hour writes cost twice the input price.
-                        options={"system_cache_ttl": None},
+                        options=opts,
                     )
                     tool_name_map = upstream_body.pop("_tool_name_map", None)
             else:
@@ -762,6 +967,12 @@ def create_gateway_app(
                         upstream_body["stream_options"] = {"include_usage": True}
                 else:
                     upstream_body = {**body, "model": target.upstream_model}
+                if upstream_path == "chat/completions":
+                    upstream_body = _apply_openai_chat_compat(
+                        upstream_body,
+                        is_local=(target.backend_id == LOCAL_BACKEND_ID),
+                        quirks=compat_quirks.get((target.backend_id, target.upstream_model), set()),
+                    )
             return url, headers, upstream_body, tool_name_map
 
         def fallback_headers(target: RouteTarget) -> dict[str, str]:
@@ -779,6 +990,7 @@ def create_gateway_app(
             return resp
 
         # One attempt per candidate: a fallback moves on before the client has received a single byte.
+        prefetched_content: Optional[bytes] = None
         for i, target in enumerate(candidates):
             last = i == len(candidates) - 1
             if i:
@@ -795,28 +1007,68 @@ def create_gateway_app(
                     continue
                 record(client, target, ledger_model, confidential, exc.status, t0, inbound, ctx_note, project=project, role=role)
                 return failed_with_headers(target, exc.status, exc.code, exc.message)
-            http = httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport, follow_redirects=False)
-            try:
-                upstream_req = http.build_request("POST", url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
-                upstream = await http.send(upstream_req, stream=True)
-            except httpx.HTTPError as exc:
-                await http.aclose()
+            prefetched_content = None
+            compat_retries = 0
+            unreachable: Optional[Exception] = None
+            while True:
+                http = httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport or direct_transport(target.base_url), follow_redirects=False)
+                try:
+                    upstream_req = http.build_request("POST", url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
+                    upstream = await http.send(upstream_req, stream=True)
+                except httpx.HTTPError as exc:
+                    await http.aclose()
+                    unreachable = exc
+                    break
+                if (
+                    upstream.status_code == 400
+                    and compat_retries < _MAX_COMPAT_RETRIES
+                    and (
+                        (target.api_format == "openai" and url.endswith("/chat/completions"))
+                        or target.api_format == "anthropic"
+                    )
+                ):
+                    err_bytes = await upstream.aread()
+                    await upstream.aclose()
+                    await http.aclose()
+                    if target.api_format == "anthropic":
+                        patched, learned = _heal_anthropic_400(upstream_body, err_bytes)
+                    else:
+                        patched, learned = _heal_openai_chat_400(upstream_body, err_bytes)
+                    if patched is not None:
+                        if learned:
+                            qkey = (target.backend_id, target.upstream_model)
+                            if qkey not in compat_quirks and len(compat_quirks) >= _MAX_COMPAT_QUIRKS:
+                                compat_quirks.pop(next(iter(compat_quirks)))
+                            compat_quirks.setdefault(qkey, set()).add(learned)
+                        logger.info(
+                            "gateway compat: reintentando %s/%s (%s)",
+                            target.backend_id,
+                            target.upstream_model,
+                            learned or "ajuste",
+                        )
+                        upstream_body = patched
+                        compat_retries += 1
+                        continue
+                    prefetched_content = err_bytes
+                break
+            if unreachable is not None:
                 if fallback and not last:
                     record(client, target, ledger_model, confidential, 502, t0, inbound, ctx_note,
                            project=project, role=composite.FALLBACK_FAILED_ROLE)
-                    logger.warning("gateway fallback: %s inalcanzable (%s)", target.public_model, type(exc).__name__)
+                    logger.warning("gateway fallback: %r inalcanzable (%s)", target.public_model, type(unreachable).__name__)
                     skipped.append(target.public_model)
                     continue
                 record(client, target, ledger_model, confidential, 502, t0, inbound, ctx_note, project=project, role=role)
                 return failed_with_headers(
-                    target, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(exc).__name__}."
+                    target, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(unreachable).__name__}."
                 )
             if fallback and not last and upstream.status_code in composite.RETRY_STATUSES:
-                await upstream.aclose()
-                await http.aclose()
+                if prefetched_content is None:
+                    await upstream.aclose()
+                    await http.aclose()
                 record(client, target, ledger_model, confidential, upstream.status_code, t0, inbound, ctx_note,
                        project=project, role=composite.FALLBACK_FAILED_ROLE)
-                logger.warning("gateway fallback: %s respondió %s", target.public_model, upstream.status_code)
+                logger.warning("gateway fallback: %r respondió %s", target.public_model, upstream.status_code)
                 skipped.append(target.public_model)
                 continue
             break
@@ -836,6 +1088,9 @@ def create_gateway_app(
         # Options for the OpenAI → Anthropic answer (Anthropic clients on OpenAI-compatible backends).
         claude_answer_options = {
             "client_tools": body.get("tools") if inbound == "anthropic" else None,
+            # Tool calls some models write as text: only for a client with tools, and never what it sent itself.
+            "recover_text_tool_calls": inbound == "anthropic" and bool(body.get("tools")),
+            "client_messages": body.get("messages") if inbound == "anthropic" else None,
             "requested_thinking": bool(body.get("thinking")) if inbound == "anthropic" else None,
             # Local engines often put <think>…</think> in the content.
             "parse_think_tags": True if target.backend_id == LOCAL_BACKEND_ID else None,
@@ -871,26 +1126,32 @@ def create_gateway_app(
                 await http.aclose()
 
             async def relay() -> AsyncIterator[bytes]:
-                async for chunk in upstream.aiter_bytes():  # decoded: content-encoding is not forwarded
-                    if meter is not None:
-                        meter.feed(chunk)
-                    if counter is not None:
-                        counter.feed(chunk)
+                complete = False
+                try:
+                    async for chunk in upstream.aiter_bytes():  # decoded: content-encoding is not forwarded
+                        if meter is not None:
+                            meter.feed(chunk)
+                        if counter is not None:
+                            counter.feed(chunk)
+                        if translator is not None:
+                            out = translator.feed(chunk)
+                            if out:
+                                yield out
+                        else:
+                            yield chunk
                     if translator is not None:
-                        out = translator.feed(chunk)
-                        if out:
-                            yield out
-                    else:
-                        yield chunk
-                if translator is not None:
-                    tail = translator.finish()
-                    if tail:
-                        yield tail
-                if meter is not None:
-                    meter.finish()
-                # Recorded at the end, so `ms` is the whole answer and not just the headers.
-                record(client, target, ledger_model, confidential, upstream.status_code, t0, inbound, ctx_note,
-                       counter=counter, project=project, estimate_body=upstream_body, role=role)
+                        tail = translator.finish()
+                        if tail:
+                            yield tail
+                    complete = True
+                finally:
+                    if meter is not None:
+                        meter.finish()
+                    # At the end, so `ms` is the whole answer and not just the headers; also when the client hangs up
+                    # or the backend breaks off: what was generated is paid all the same.
+                    record(client, target, ledger_model, confidential, upstream.status_code, t0, inbound, ctx_note,
+                           counter=counter, project=project, estimate_body=upstream_body, complete=complete,
+                           role=role if complete else ":".join(filter(None, (role, CUT_ROLE))))
 
             media_type = "text/event-stream" if translated else upstream.headers.get("content-type", "text/event-stream")
             return StreamingResponse(
@@ -901,11 +1162,16 @@ def create_gateway_app(
                 background=BackgroundTask(close),
             )
 
-        try:
-            content = await upstream.aread()
-        finally:
-            await upstream.aclose()
-            await http.aclose()
+        if prefetched_content is not None:
+            content = prefetched_content
+        else:
+            try:
+                content = await upstream.aread()
+            finally:
+                await upstream.aclose()
+                await http.aclose()
+        if not ok:
+            content = without_key(target, content)
         if counter is not None:
             counter.json_answer(content)
         record(client, target, ledger_model, confidential, upstream.status_code, t0, inbound, ctx_note,
@@ -959,6 +1225,9 @@ def create_gateway_app(
         client = authenticate(request, "anthropic")
         if isinstance(client, JSONResponse):
             return client
+        busy = await no_place(client, "anthropic", request, time.perf_counter())
+        if busy is not None:
+            return busy
         parsed = await read_json(request)
         if isinstance(parsed, tuple):
             return fail("anthropic", *parsed)

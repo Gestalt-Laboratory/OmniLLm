@@ -469,7 +469,7 @@ def test_process_manager_starts_and_stops_a_real_scoped_engine(tmp_path: Path, m
         assert unit.startswith("omnillm-llamacpp-") and st.pid
         # systemd-run moves itself into the scope just before it execs the engine.
         assert wait_until(lambda: f"/{unit}" in Path(f"/proc/{st.pid}/cgroup").read_text())
-        assert wait_until(lambda: pm.get_state().status == "running")
+        assert wait_until(lambda: pm.get_state().status == "loading")  # "running" is the health loop's to say
         pm.stop_engine(AppSettings())
         assert wait_until(lambda: not active(unit))
         assert pm.get_state().status == "stopped"

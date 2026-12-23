@@ -15,14 +15,17 @@ Claude Code canonical-name upgrade) and ``handlers/responseSanitizer/reasoning.t
 """
 from __future__ import annotations
 
+import html
 import json
 import math
 import re
 import time
 import uuid
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 JsonRecord = dict[str, Any]
+# (tool name, the call as written, the answer's text before it) -> whether it is a real call.
+AcceptCall = Callable[[Any, str, "list[str]"], bool]
 
 
 # ── JavaScript semantics helpers ─────────────────────────────────────────
@@ -598,119 +601,148 @@ _CANDIDATE_PATTERNS = (
     ("tool_call_tag", re.compile(r"<tool_call>")),
     ("tool_call_text", re.compile(r"TOOL_CALL\s+([A-Za-z0-9_]+):\s*")),
 )
-_XML_PARAM_RE = re.compile(r'<parameter\s+name="([^"]*)"[^>]*>(.*?)</parameter>', re.DOTALL)
+_XML_PARAM_OPEN_RE = re.compile(r'<parameter\s+name="([^"]*)"[^>]*>')
+_XML_PARAM_CLOSE_RE = re.compile(r"</parameter>")
 
 
-def _find_earliest_candidate(text: str) -> Optional[tuple[str, re.Match[str]]]:
-    earliest: Optional[tuple[str, re.Match[str]]] = None
-    for ctype, pattern in _CANDIDATE_PATTERNS:
-        match = pattern.search(text)
-        if match and (earliest is None or match.start() < earliest[1].start()):
-            earliest = (ctype, match)
-    return earliest
+MAX_CALL_ARGS = 100  # arguments, and different names left open; past that it is no tool call
 
 
-def _parse_invoke_block(rest: str, start: re.Match[str], call_index: int) -> Optional[JsonRecord]:
-    end = rest.find("</invoke>")
+def _closed_blocks(text: str, opener: re.Pattern[str], closer: Callable[[re.Match[str]], re.Pattern[str]]) -> Iterator[tuple[str, str, str]]:
+    """``(name, value, whole)`` of each ``<opener>value</closer>``, left to right: what ``opener(.*?)closer`` finds,
+    in linear time. An opener whose closer never comes is looked for once, not from every other opener (a 100 KB
+    answer full of them stopped the router for 11 s)."""
+    pos, found, missing = 0, 0, set()
+    while found < MAX_CALL_ARGS and len(missing) < MAX_CALL_ARGS and (start := opener.search(text, pos)) is not None:
+        close = closer(start)
+        end = None if close.pattern in missing else close.search(text, start.end())
+        if end is None:
+            missing.add(close.pattern)
+            pos = start.end()
+            continue
+        yield start.group(1), text[start.end(): end.start()], text[start.start(): end.end()]
+        found, pos = found + 1, end.end()
+
+
+class _Candidates:
+    """The next textual tool call of ``text``, left to right. Each pattern is searched again only once its last match
+    is behind: looking for the three from every call to the end was quadratic (1 MB of calls stopped the router 18 s)."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._next = {ctype: pattern.search(text) for ctype, pattern in _CANDIDATE_PATTERNS}
+
+    def earliest(self, pos: int) -> Optional[tuple[str, re.Match[str]]]:
+        """The first one that starts at ``pos`` or later; ``pos`` never goes back."""
+        found: Optional[tuple[str, re.Match[str]]] = None
+        for ctype, pattern in _CANDIDATE_PATTERNS:
+            match = self._next[ctype]
+            if match is not None and match.start() < pos:
+                match = self._next[ctype] = pattern.search(self._text, pos)
+            if match is not None and (found is None or match.start() < found[1].start()):
+                found = (ctype, match)
+        return found
+
+
+# The three below read the call that starts at ``start`` and return where it ends in ``text``.
+def _parse_invoke_block(text: str, start: re.Match[str], call_index: int) -> Optional[JsonRecord]:
+    end = text.find("</invoke>", start.start())
     if end == -1:
         return None
-    inner_xml = rest[start.end() - start.start(): end]
-    args = {m.group(1): m.group(2).strip() for m in _XML_PARAM_RE.finditer(inner_xml)}
+    inner_xml = text[start.end(): end]
+    args = {n: v.strip() for n, v, _ in _closed_blocks(inner_xml, _XML_PARAM_OPEN_RE, lambda _m: _XML_PARAM_CLOSE_RE)}
     return {
-        "length": end + len("</invoke>"),
+        "end": end + len("</invoke>"),
         "tool_call": {"id": f"toolu_xml_{_now_ms()}_{call_index}", "name": start.group(1), "args": args},
     }
 
 
-def _parse_tool_call_tag(rest: str, call_index: int) -> Optional[JsonRecord]:
-    end = rest.find("</tool_call>")
-    if end == -1:
+def _parse_tool_call_tag(text: str, start: re.Match[str], call_index: int) -> Optional[JsonRecord]:
+    close = text.find("</tool_call>", start.end())
+    if close == -1:
         return None
-    inner_json = rest[len("<tool_call>"): end].strip()
-    length = end + len("</tool_call>")
+    inner_json = text[start.end(): close].strip()
+    end = close + len("</tool_call>")
     try:
         parsed = _json_loads(inner_json)
         if parsed is None:
             raise ValueError("null tool call")
         if not isinstance(parsed, dict):
-            return {"length": length}
+            return {"end": end}
         name = parsed.get("name") if _truthy(parsed.get("name")) else (parsed.get("tool_name") if _truthy(parsed.get("tool_name")) else "")
         raw_args = next((parsed[k] for k in ("arguments", "args", "parameters") if _truthy(parsed.get(k))), {})
         args = _json_loads(raw_args) if isinstance(raw_args, str) else raw_args
         if not name:
-            return {"length": length}
-        return {"length": length, "tool_call": {"id": f"toolu_txt_{_now_ms()}_{call_index}", "name": name, "args": args}}
+            return {"end": end}
+        return {"end": end, "tool_call": {"id": f"toolu_txt_{_now_ms()}_{call_index}", "name": name, "args": args}}
     except ValueError:
-        return {"length": length, "passthrough": rest[:length]}
+        return {"end": end, "passthrough": True}
 
 
-def _find_json_object_end(text: str) -> int:
-    """Index just past the first balanced top-level JSON object, or -1 while still open."""
+_JSON_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|["{}]', re.DOTALL)
+
+
+def _find_json_object_end(text: str, pos: int) -> int:
+    """Index just past the first balanced top-level JSON object from ``pos``, or -1 while still open."""
     depth = 0
-    in_string = False
-    escape = False
-    for i, c in enumerate(text):
-        if escape:
-            escape = False
-        elif c == "\\" and in_string:
-            escape = True
-        elif c == '"':
-            in_string = not in_string
-        elif not in_string and c == "{":
+    for token in _JSON_TOKEN_RE.finditer(text, pos):  # runs again on every streamed delta: whole strings at a time
+        kind = token.group()
+        if kind == '"':
+            return -1  # a string still open
+        if kind == "{":
             depth += 1
-        elif not in_string and c == "}":
+        elif kind == "}":
             depth -= 1
             if depth == 0:
-                return i + 1
+                return token.end()
+        if depth > MAX_CALL_ARGS:
+            return len(text)  # not an object any tool takes: its JSON won't parse, so it stays as text
     return -1
 
 
-def _parse_tool_call_text(rest: str, start: re.Match[str], call_index: int) -> Optional[JsonRecord]:
-    prefix_len = start.end() - start.start()
-    after_prefix = rest[prefix_len:]
-    json_end = _find_json_object_end(after_prefix)
-    if json_end == -1:
+def _parse_tool_call_text(text: str, start: re.Match[str], call_index: int) -> Optional[JsonRecord]:
+    end = _find_json_object_end(text, start.end())
+    if end == -1:
         return None
-    length = prefix_len + json_end
     try:
-        args = _json_loads(after_prefix[:json_end])
-        return {"length": length, "tool_call": {"id": f"toolu_txt_{_now_ms()}_{call_index}", "name": start.group(1), "args": args}}
+        args = _json_loads(text[start.end(): end])
+        return {"end": end, "tool_call": {"id": f"toolu_txt_{_now_ms()}_{call_index}", "name": start.group(1), "args": args}}
     except ValueError:
-        return {"length": length, "passthrough": rest[:length]}
+        return {"end": end, "passthrough": True}
 
 
-def extract_xml_invoke_blocks(text: str, state: JsonRecord) -> JsonRecord:
+_CANDIDATE_PARSERS = {"invoke": _parse_invoke_block, "tool_call_tag": _parse_tool_call_tag, "tool_call_text": _parse_tool_call_text}
+
+
+def extract_xml_invoke_blocks(text: str, state: JsonRecord, accept: Optional[AcceptCall] = None) -> JsonRecord:
     """Pull textual tool calls (``<invoke name=…>``, ``<tool_call>{json}</tool_call>``,
     ``TOOL_CALL name: {json}``) out of text, keeping an incomplete body in
     ``state["_xml_invoke_buffer"]`` for the next chunk. Returns ``{cleaned, tool_calls}``.
     """
     tool_calls: list[JsonRecord] = []
-    remaining = (state.get("_xml_invoke_buffer") or "") + text
+    text = (state.get("_xml_invoke_buffer") or "") + text
     state["_xml_invoke_buffer"] = ""
-    cleaned = ""
-    while remaining:
-        first = _find_earliest_candidate(remaining)
-        if first is None:
-            cleaned += remaining
-            break
+    cleaned: list[str] = []
+    candidates, pos = _Candidates(text), 0
+    while (first := candidates.earliest(pos)) is not None:
         ctype, match = first
-        cleaned += remaining[: match.start()]
-        rest = remaining[match.start():]
-        if ctype == "invoke":
-            consumed = _parse_invoke_block(rest, match, len(tool_calls))
-        elif ctype == "tool_call_tag":
-            consumed = _parse_tool_call_tag(rest, len(tool_calls))
-        else:
-            consumed = _parse_tool_call_text(rest, match, len(tool_calls))
+        cleaned.append(text[pos: match.start()])
+        consumed = _CANDIDATE_PARSERS[ctype](text, match, len(tool_calls))
         if consumed is None:
-            state["_xml_invoke_buffer"] = rest
+            state["_xml_invoke_buffer"] = text[match.start():]
+            pos = len(text)
             break
+        pos = consumed["end"]
+        whole = text[match.start(): pos]
         if consumed.get("passthrough"):
-            cleaned += consumed["passthrough"]
-        if consumed.get("tool_call"):
-            tool_calls.append(consumed["tool_call"])
-        remaining = rest[consumed["length"]:]
-    return {"cleaned": cleaned, "tool_calls": tool_calls}
+            cleaned.append(whole)
+        call = consumed.get("tool_call")
+        if call and accept is not None and not accept(call["name"], whole, cleaned):
+            cleaned.append(whole)
+        elif call:
+            tool_calls.append(call)
+    cleaned.append(text[pos:])
+    return {"cleaned": "".join(cleaned), "tool_calls": tool_calls}
 
 
 # ── utils/dsmlToolCalls.ts ───────────────────────────────────────────────
@@ -718,9 +750,10 @@ def extract_xml_invoke_blocks(text: str, state: JsonRecord) -> JsonRecord:
 # (U+FF5C) markers, ``<｜DSML｜:Read><path>x</path></｜DSML｜:Read>``, or leaves only
 # stray closing markers after truncating one. ASCII pipes are accepted too.
 _FW = "[｜|]"
-_DSML_OPEN_RE = re.compile(rf"<{_FW}DSML{_FW}:(\w+)([^>]*)>", re.IGNORECASE | re.ASCII)
-_DSML_CHILD_NAME_ONLY_RE = re.compile(r"<(\w+)>(.*?)</\1>", re.DOTALL | re.ASCII)
-_DSML_CHILD_NAMED_RE = re.compile(r'<parameter\s+name="([^"]*)"[^>]*>(.*?)</parameter>', re.DOTALL | re.IGNORECASE)
+_DSML_OPEN_RE = re.compile(rf"<{_FW}DSML{_FW}:(\w+)([^>]{{0,1000}})>", re.IGNORECASE | re.ASCII)
+_DSML_TAG_OPEN_RE = re.compile(r"<(\w+)>", re.ASCII)
+_DSML_PARAM_OPEN_RE = re.compile(r'<parameter\s+name="([^"]*)"[^>]*>', re.IGNORECASE)
+_DSML_PARAM_CLOSE_RE = re.compile(r"</parameter>", re.IGNORECASE)
 _DSML_STRAY_CLOSE_RE = re.compile(
     rf"</{_FW}DSML{_FW}(?:tool_calls|invoke|parameter)\s*>\n*|</(?:parameter|invoke)>\n*", re.IGNORECASE
 )
@@ -740,48 +773,49 @@ def _parse_dsml_args(inner: str) -> JsonRecord:
     """Named ``<parameter name="x">`` children win; bare ``<tag>value</tag>`` children use the tag name."""
     args: JsonRecord = {}
     consumed: list[str] = []
-    for m in _DSML_CHILD_NAMED_RE.finditer(inner):
-        args[m.group(1)] = m.group(2).strip()
-        consumed.append(m.group(0))
-    for m in _DSML_CHILD_NAME_ONLY_RE.finditer(inner):
-        whole = m.group(0)
-        if whole in consumed:
+    for name, value, whole in _closed_blocks(inner, _DSML_PARAM_OPEN_RE, lambda _m: _DSML_PARAM_CLOSE_RE):
+        args[name] = value.strip()
+        consumed.append(whole)
+    for name, value, whole in _closed_blocks(inner, _DSML_TAG_OPEN_RE, lambda m: re.compile(f"</{m.group(1)}>")):
+        if any(whole in c for c in consumed):
             continue
-        if any(whole in c and c != whole for c in consumed):
-            continue
-        args[m.group(1)] = m.group(2).strip()
+        args[name] = value.strip()
         consumed.append(whole)
     return args
 
 
-def parse_dsml_tool_calls(text: str) -> JsonRecord:
+def parse_dsml_tool_calls(text: str, accept: Optional[AcceptCall] = None) -> JsonRecord:
     """Complete DSML blocks -> OpenAI tool calls; stray closers removed; a partial
     opener at the tail is returned as ``holdback``. Returns ``{content, tool_calls, holdback}``.
     """
     if not text or not isinstance(text, str):
         return {"content": text or "", "tool_calls": [], "holdback": ""}
-    remaining = text
     tool_calls: list[JsonRecord] = []
-    cleaned = ""
-    while remaining:
-        open_match = _DSML_OPEN_RE.search(remaining)
+    cleaned: list[str] = []
+    pos = 0
+    while pos < len(text):
+        open_match = _DSML_OPEN_RE.search(text, pos)
         if open_match is None:
-            tail = _DSML_STRAY_CLOSE_RE.sub("", remaining)
+            tail = _DSML_STRAY_CLOSE_RE.sub("", text[pos:])
             holdback = ""
             partial = _DSML_PARTIAL_OPEN_RE.search(tail)
             if partial:
                 holdback = partial.group(1)
                 tail = tail[: partial.start()]
-            cleaned += tail
-            return {"content": cleaned, "tool_calls": tool_calls, "holdback": holdback}
-        cleaned += _DSML_STRAY_CLOSE_RE.sub("", remaining[: open_match.start()])
+            cleaned.append(tail)
+            return {"content": "".join(cleaned), "tool_calls": tool_calls, "holdback": holdback}
+        cleaned.append(_DSML_STRAY_CLOSE_RE.sub("", text[pos: open_match.start()]))
         tool_name = open_match.group(1)
-        after_open = remaining[open_match.end():]
-        close_match = _dsml_close_re(tool_name).search(after_open)
+        close_match = _dsml_close_re(tool_name).search(text, open_match.end())
         if close_match is None:
             # Opener without its closer: hold it back rather than leak the marker.
-            return {"content": cleaned, "tool_calls": tool_calls, "holdback": open_match.group(0) + after_open}
-        args = _parse_dsml_args(after_open[: close_match.start()])
+            return {"content": "".join(cleaned), "tool_calls": tool_calls, "holdback": text[open_match.start():]}
+        pos = close_match.end()
+        raw = text[open_match.start(): pos]
+        if accept is not None and not accept(tool_name, raw, cleaned):
+            cleaned.append(raw)
+            continue
+        args = _parse_dsml_args(text[open_match.end(): close_match.start()])
         tool_calls.append(
             {
                 "id": f"call_dsml_{uuid.uuid4().hex[:10]}",
@@ -789,8 +823,7 @@ def parse_dsml_tool_calls(text: str) -> JsonRecord:
                 "function": {"name": tool_name, "arguments": _json_dumps(args)},
             }
         )
-        remaining = after_open[close_match.end():]
-    return {"content": cleaned, "tool_calls": tool_calls, "holdback": ""}
+    return {"content": "".join(cleaned), "tool_calls": tool_calls, "holdback": ""}
 
 
 # ── utils/dotsToolCalls.ts ───────────────────────────────────────────────
@@ -802,8 +835,8 @@ _DOTS_OPEN_TAG = "<dots_function_call"
 _DOTS_UNCLOSED_OPEN_RE = re.compile(r"<dots_function_call(?:\s[^<>]*)?\Z", re.IGNORECASE)
 _DOTS_INVOKE_OPEN_RE = re.compile(r'<invoke\s+name="([^"]+)"[^>]*>', re.IGNORECASE)
 _DOTS_INVOKE_CLOSE_RE = re.compile(r"</invoke>", re.IGNORECASE)
-_DOTS_PARAMETER_RE = re.compile(r'<parameter\s+name="([^"]+)"[^>]*>(.*?)</parameter>', re.IGNORECASE | re.DOTALL)
-_DOTS_JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+_DOTS_PARAM_OPEN_RE = re.compile(r'<parameter\s+name="([^"]+)"[^>]*>', re.IGNORECASE)
+_DOTS_PARAM_CLOSE_RE = re.compile(r"</parameter>", re.IGNORECASE)
 
 
 def _try_parse_json(text: str, fallback: Any) -> Any:
@@ -943,7 +976,9 @@ def _schema_of_tool(tool: Any) -> Any:
     return _first(fn.get("parameters"), item.get("input_schema"), item.get("parameters"))
 
 
-def parse_dots_tool_calls(text: str, *, tools: Optional[list[Any]] = None, final: bool = False) -> JsonRecord:
+def parse_dots_tool_calls(
+    text: str, *, tools: Optional[list[Any]] = None, final: bool = False, accept: Optional[AcceptCall] = None
+) -> JsonRecord:
     """Complete dots blocks -> OpenAI tool calls (``{content, tool_calls, holdback}``).
 
     With ``tools`` declared, unknown tool names stay as content and parameters are typed
@@ -981,16 +1016,16 @@ def parse_dots_tool_calls(text: str, *, tools: Optional[list[Any]] = None, final
         invoke_end = _DOTS_INVOKE_CLOSE_RE.search(inner)
         invoke_inner = inner[invoke.end(): invoke_end.start()] if invoke_end else ""
         args = {
-            m.group(1): _coerce_dots_value(m.group(2), _get_parameter_schema(schemas.get(tool_name), m.group(1), defs))
-            for m in _DOTS_PARAMETER_RE.finditer(invoke_inner)
+            param: _coerce_dots_value(value, _get_parameter_schema(schemas.get(tool_name), param, defs))
+            for param, value, _ in _closed_blocks(invoke_inner, _DOTS_PARAM_OPEN_RE, lambda _m: _DOTS_PARAM_CLOSE_RE)
         }
         return make_call(tool_name, _json_dumps(args))
 
     def parse_json_body(inner: str) -> Optional[JsonRecord]:
-        json_match = _DOTS_JSON_RE.search(inner)
-        if json_match is None:
+        start, end = inner.find("{"), inner.rfind("}")
+        if start == -1 or end < start:
             return None
-        parsed = _try_parse_json(json_match.group(0), None)
+        parsed = _try_parse_json(inner[start: end + 1], None)
         if not isinstance(parsed, dict):
             return None
         raw_name = parsed.get("name") if _truthy(parsed.get("name")) else _record(parsed.get("function")).get("name")
@@ -1006,33 +1041,34 @@ def parse_dots_tool_calls(text: str, *, tools: Optional[list[Any]] = None, final
         return make_call(tool_name, _json_dumps(args))
 
     tool_calls: list[JsonRecord] = []
-    remaining = text
-    cleaned = ""
-    while remaining:
-        open_match = _DOTS_OPEN_RE.search(remaining)
+    cleaned: list[str] = []
+    pos = 0
+    while pos < len(text):
+        open_match = _DOTS_OPEN_RE.search(text, pos)
         if open_match is None:
-            start = -1 if final else _dots_partial_opener_start(remaining)
+            tail = text[pos:]
+            start = -1 if final else _dots_partial_opener_start(tail)
             if start == -1:
-                return {"content": cleaned + remaining, "tool_calls": tool_calls, "holdback": ""}
-            return {"content": cleaned + remaining[:start], "tool_calls": tool_calls, "holdback": remaining[start:]}
-        cleaned += remaining[: open_match.start()]
-        after_open = remaining[open_match.end():]
-        close_match = _DOTS_CLOSE_RE.search(after_open)
+                return {"content": "".join(cleaned) + tail, "tool_calls": tool_calls, "holdback": ""}
+            return {"content": "".join(cleaned) + tail[:start], "tool_calls": tool_calls, "holdback": tail[start:]}
+        cleaned.append(text[pos: open_match.start()])
+        close_match = _DOTS_CLOSE_RE.search(text, open_match.end())
         if close_match is None:
-            block = open_match.group(0) + after_open
+            block = text[open_match.start():]
             if final:
-                return {"content": cleaned + block, "tool_calls": tool_calls, "holdback": ""}
-            return {"content": cleaned, "tool_calls": tool_calls, "holdback": block}
-        inner = after_open[: close_match.start()]
-        remaining = after_open[close_match.end():]
+                return {"content": "".join(cleaned) + block, "tool_calls": tool_calls, "holdback": ""}
+            return {"content": "".join(cleaned), "tool_calls": tool_calls, "holdback": block}
+        inner = text[open_match.end(): close_match.start()]
+        pos = close_match.end()
         call = parse_invoke_body(inner)
         if call is None:
             call = parse_json_body(inner)
-        if isinstance(call, dict):
+        raw = open_match.group(0) + inner + close_match.group(0)
+        if isinstance(call, dict) and (accept is None or accept(call["function"]["name"], raw, cleaned)):
             tool_calls.append(call)
-        else:  # unparseable or undeclared: keep as content
-            cleaned += open_match.group(0) + inner + close_match.group(0)
-    return {"content": cleaned, "tool_calls": tool_calls, "holdback": ""}
+        else:  # unparseable, undeclared or refused: keep as content
+            cleaned.append(raw)
+    return {"content": "".join(cleaned), "tool_calls": tool_calls, "holdback": ""}
 
 
 # ── helpers/markdownBoundary.ts ──────────────────────────────────────────
@@ -1505,6 +1541,92 @@ def _tool_schema_map(tools: Any) -> Optional[dict[str, JsonRecord]]:
     return out or None
 
 
+# ── OmniLLm: which tool calls written as text are really calls (not in OmniRoute) ─────────────
+# Per answer, tool calls looked at (taken or not) and characters read for it, since each look reads the answer so far:
+# the rest stay as text.
+MAX_TEXT_TOOL_CALLS = 32
+MAX_TEXT_LOOKED_AT = 2_000_000
+#: What Claude Code's Read (``12→``) and ``grep -n`` (``file:12:``, ``file-12-`` around a match) put before each line.
+_LINE_NUMBER_RE = re.compile(r"^(?: *\d+[\t→:-]|[^\n:]+:\d+:|[^\n:]+?-\d+-)", re.MULTILINE)
+MAX_QUOTE_STEPS = 200_000  # comparisons per answer; past them the text is taken as a quotation
+MAX_QUOTE_GAP = 4  # lines in a row that add nothing to a quotation: blank ones, with only their tool's prefix
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_TILDE_FENCE_RE = re.compile(r"^ {0,3}~~~", re.MULTILINE)
+
+
+def _unescape(text: str) -> str:
+    """``text`` without entities, JSON escapes (some APIs write ``<`` as ``\\u003c``) or terminal colours."""
+    # `(?<!\\)`: a run of backslashes is tried once, not from each of them (quadratic).
+    text = re.sub(r"(?<!\\)\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = _ANSI_RE.sub("", text)
+    return re.sub(r"(?<!\\)\\+t", "\t", re.sub(r"(?<!\\)\\+[nr]", "\n", html.unescape(text)))
+
+
+def _squash(text: str) -> str:
+    """Only the letters and digits: neither blanks nor the marks of a diff (``+``) or a quotation (``> ``) count."""
+    return "".join(re.findall(r"[^\W_]+", text))
+
+
+class _Quotable:
+    """What the client sent, to tell whether a tool call the model wrote only quotes it."""
+
+    def __init__(self, sent: str) -> None:
+        sent = _unescape(sent)
+        self._lines = "\n".join(filter(None, map(_squash, sent.split("\n")))) + "\n"
+        self._whole = (self._lines.replace("\n", ""), _squash(_LINE_NUMBER_RE.sub("", sent)))
+        self._steps = 0
+
+    def has(self, raw: str) -> bool:
+        raw = _unescape(raw)
+        pieces = {_squash(raw), _squash(_LINE_NUMBER_RE.sub("", raw))}
+        return any(piece in whole for piece in pieces for whole in self._whole) or any(map(self._in_lines, pieces))
+
+    def _in_lines(self, piece: str) -> bool:
+        """Whether ``piece`` is the ends of lines sent one after another, each with whatever its tool put in front (git
+        blame, a log, ``grep -r``…). Each line takes all it can: the next one is content with less."""
+        first = ""  # a line that ends as ``piece`` begins (or has its first 46 characters): code full of `tool_call(` has none
+        for char in reversed(piece[6:46]):
+            first = f"(?:\\n|{char}{first})"
+        sent = self._lines
+        for begin in re.finditer(f"{piece[:6]}(?={first})", sent):
+            at = begin.start()
+            end = sent.find("\n", at, at + len(piece))
+            pos, blank = end - at, 0
+            self._steps += 1 + (pos if end != -1 else len(piece)) // 64
+            if self._steps > MAX_QUOTE_STEPS:
+                return True
+            if end == -1 or not piece.startswith(sent[at:end]):
+                continue
+            while blank <= MAX_QUOTE_GAP and end + 1 < len(sent):
+                if self._steps > MAX_QUOTE_STEPS:
+                    return True
+                start, end = end + 1, sent.find("\n", end + 1)
+                self._steps += 1 + (end - start) // 64
+                if len(piece) - pos <= end - start and sent.find(piece[pos:], start, end) != -1:
+                    return True
+                taken = self._taken(piece, pos, start, end)
+                pos, blank = pos + taken, 0 if taken else blank + 1
+        return False
+
+    def _taken(self, piece: str, pos: int, start: int, end: int) -> int:
+        """How much of ``piece`` from ``pos`` the line between ``start`` and ``end`` ends with."""
+        at = self._lines.find(piece[pos], max(start, end - len(piece) + pos), end)
+        while at != -1 and self._steps <= MAX_QUOTE_STEPS:
+            self._steps += 1 + (end - at) // 64
+            if piece.startswith(self._lines[at:end], pos):
+                return end - at
+            at = self._lines.find(piece[pos], at + 1, end)
+        return 0
+
+
+def _ends_inside_code(text: str) -> bool:
+    """Whether ``text`` ends inside a Markdown fence, or a code span (one never crosses a blank line)."""
+    if _scan_backtick_state(text, 0, False, 0, False, 0, 0)["fence_run"] or len(_TILDE_FENCE_RE.findall(text)) % 2:
+        return True
+    return bool(_scan_backtick_state(_BLANK_LINE_RE.split(text)[-1], 0, False, 0, False, 0, 0)["backtick_run"])
+
+
 class _Options:
     """The values OmniRoute reads from request state, provider registry or environment."""
 
@@ -1525,6 +1647,31 @@ class _Options:
         self.terminal_reasoning_recovery = opts.get("terminal_reasoning_recovery") is True
         self.error_on_truncated_stream = opts.get("error_on_truncated_stream") is True
         self.recover_text_tool_calls = opts.get("recover_text_tool_calls", True) is not False
+        self.client_messages: Any = opts.get("client_messages")
+        self._quotable: Optional[_Quotable] = None
+        self._text_calls = 0
+        self._looked_at = 0
+
+    def is_call(self, name: Any, raw: str, cleaned: list[str], before: str = "") -> bool:
+        """Whether a tool call written as text is the model's own: to a tool the client declared, outside code (the
+        answer so far is ``before`` and the pieces of ``cleaned``, joined only if it is needed) and not a copy of
+        what the client sent (a model quoting a README must not run what the README says)."""
+        if not isinstance(name, str) or self._text_calls >= MAX_TEXT_TOOL_CALLS:
+            return False
+        if isinstance(self.client_tools, list) and find_declared_tool_name(self.client_tools, name) is None:
+            return False
+        so_far = before + "".join(cleaned)
+        self._text_calls += 1
+        self._looked_at += len(so_far)
+        if self._looked_at > MAX_TEXT_LOOKED_AT or _ends_inside_code(so_far):
+            return False
+        if isinstance(self.client_messages, list):
+            if self._quotable is None:
+                sent = [m.get("content") for m in self.client_messages if isinstance(m, dict) and m.get("role") == "user"]
+                self._quotable = _Quotable(json.dumps(sent, ensure_ascii=False))
+            if self._quotable.has(raw):
+                return False
+        return True
 
     def think_enabled(self, model: Any) -> bool:
         if self.parse_think_tags is not None:
@@ -1541,6 +1688,8 @@ _OPTIONS_DOC = """
     * ``client_tools`` (None): the client request's ``tools`` list. Restores the declared
       spelling of tool names, scopes Dots tool calls, and gives the schemas for argument
       repair (JSON-in-a-string decoding, Claude Code ``Read`` clamping).
+    * ``recover_text_tool_calls`` (True): turn tool calls written as text into ``tool_use``. False: they stay as text.
+    * ``client_messages`` (None): the client request's ``messages``; a textual call already there is a quotation.
     * ``tool_schemas`` (None): ``{name: schema}``, overrides the ones from ``client_tools``.
     * ``tool_name_map`` (None): ``{sent_name: original_name}`` aliases.
     * ``parse_think_tags`` (None): split ``<think>…</think>`` in ``content`` into
@@ -1608,16 +1757,17 @@ def _recover_text_in_message(message: JsonRecord, opts: _Options, model: Any) ->
     calls: list[JsonRecord] = []
     text = content
     if has_dsml_tool_calls(text):
-        dsml = parse_dsml_tool_calls(text)
+        dsml = parse_dsml_tool_calls(text, opts.is_call)
         # An unclosed opener can no longer complete: it stays as text, as at stream end.
         text = dsml["content"] + dsml["holdback"]
         calls.extend(dsml["tool_calls"])
     if has_dots_tool_calls(text):
-        dots = parse_dots_tool_calls(text, tools=opts.client_tools if isinstance(opts.client_tools, list) else [], final=True)
+        dots = parse_dots_tool_calls(text, tools=opts.client_tools if isinstance(opts.client_tools, list) else [], final=True,
+                                     accept=opts.is_call)
         text = dots["content"]
         calls.extend(dots["tool_calls"])
     state: JsonRecord = {}
-    xml = extract_xml_invoke_blocks(text, state)
+    xml = extract_xml_invoke_blocks(text, state, opts.is_call)
     text = xml["cleaned"] + (state.get("_xml_invoke_buffer") or "")
     for tc in xml["tool_calls"]:
         calls.append({"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": _json_dumps(tc["args"])}})
@@ -1807,6 +1957,7 @@ class OpenAIToClaudeStream:
         self.reasoning_accum = ""
         self.pending_xml_tool_calls: list[JsonRecord] = []
         self.xml_state: JsonRecord = {"_xml_invoke_buffer": ""}
+        self.visible = ""  # the answer's text so far, to tell a call from one shown inside code
         self.dsml_holdback: Optional[str] = None
         self.dots_holdback: Optional[str] = None
         self.directive_stripper: Optional[DirectivePreambleStripper] = None
@@ -1889,6 +2040,7 @@ class OpenAIToClaudeStream:
             self._start_text_block(results)
         if not self.text_block_closed:
             self._text_delta(results, buffered)
+            self.visible += buffered
 
     def _stop_text_block(self, results: list[JsonRecord]) -> None:
         self._flush_markdown_buffer(results)
@@ -2030,14 +2182,14 @@ class OpenAIToClaudeStream:
             return None
         return {"content": next_content, "reasoning": reasoning}
 
-    def _extract_dots(self, text: str) -> tuple[str, list[JsonRecord]]:
+    def _extract_dots(self, text: str, before: str = "") -> tuple[str, list[JsonRecord]]:
         pending = self.dots_holdback
         self.dots_holdback = None
         text = pending + text if pending else text
         if not needs_dots_parsing(text):
             return text, []
         tools = self.opts.client_tools if isinstance(self.opts.client_tools, list) else []
-        result = parse_dots_tool_calls(text, tools=tools)
+        result = parse_dots_tool_calls(text, tools=tools, accept=lambda n, raw, t: self.opts.is_call(n, raw, t, before))
         if result["holdback"]:
             self.dots_holdback = result["holdback"]
         calls = [
@@ -2177,6 +2329,12 @@ class OpenAIToClaudeStream:
         # searching for XML tool calls.
         buffered_prefix = self.md_buffer
         self.md_buffer = ""
+        if not self.opts.recover_text_tool_calls:
+            self._emit_text(buffered_prefix + scrubbed, results)
+            return
+        # An unfinished call comes after that held text.
+        self.xml_state["_xml_invoke_buffer"] = buffered_prefix + (self.xml_state.get("_xml_invoke_buffer") or "")
+        before = self.visible + self.xml_state["_xml_invoke_buffer"]
 
         # DSML tool calls (DeepSeek-V4-Flash) first; a partial opener at the tail is held.
         dsml_content = scrubbed
@@ -2185,7 +2343,7 @@ class OpenAIToClaudeStream:
             self.dsml_holdback = None
         dsml_calls: list[JsonRecord] = []
         if has_dsml_tool_calls(dsml_content):
-            dsml = parse_dsml_tool_calls(dsml_content)
+            dsml = parse_dsml_tool_calls(dsml_content, lambda n, raw, t: self.opts.is_call(n, raw, t, before))
             dsml_content = dsml["content"]
             if dsml["holdback"]:
                 self.dsml_holdback = dsml["holdback"]
@@ -2195,17 +2353,21 @@ class OpenAIToClaudeStream:
             ]
 
         # Dots Studio <dots_function_call> markup.
-        dots_content, dots_calls = self._extract_dots(dsml_content)
+        dots_content, dots_calls = self._extract_dots(dsml_content, before)
 
         # XML <invoke> / <tool_call> / TOOL_CALL blocks some models emit as text.
-        xml = extract_xml_invoke_blocks(buffered_prefix + dots_content, self.xml_state)
+        xml = extract_xml_invoke_blocks(dots_content, self.xml_state, lambda n, raw, t: self.opts.is_call(n, raw, t, self.visible))
         xml_calls = xml["tool_calls"]
         if xml_calls or dsml_calls or dots_calls:
             self._stop_text_block(results)
             self.pending_xml_tool_calls.extend([*xml_calls, *dsml_calls, *dots_calls])
+        self._emit_text(xml["cleaned"], results)
 
+    def _emit_text(self, text: str, results: list[JsonRecord]) -> None:
+        if not text:
+            return  # nothing visible in this delta: the Markdown state stays as it was
         split = split_markdown_boundary(
-            xml["cleaned"],
+            text,
             self.md_code_span_run,
             self.md_trailing_backslash,
             self.md_fence_run,
@@ -2225,6 +2387,7 @@ class OpenAIToClaudeStream:
             if not self.text_block_started:
                 self._start_text_block(results)
             self._text_delta(results, split["emit"])
+            self.visible += split["emit"]
 
     def _process_tool_call_deltas(self, tool_calls: list[Any], results: list[JsonRecord]) -> None:
         for tc in tool_calls:

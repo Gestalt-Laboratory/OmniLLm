@@ -103,7 +103,7 @@ def resolve_served_model_id(api_url: str, fallback: str = "", api_key: str = "")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        r = httpx.get(f"{api_url.rstrip('/')}/v1/models", headers=headers, timeout=2.0)
+        r = httpx.get(f"{api_url.rstrip('/')}/v1/models", headers=headers, timeout=2.0, trust_env=False)
         if r.status_code == 200:
             data = r.json().get("data") or []
             if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("id"):

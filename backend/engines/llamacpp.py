@@ -28,7 +28,7 @@ from backend.engines.base import (
     split_extra_args,
 )
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
-from backend.services.engine_env import clean_engine_env
+from backend.services.engine_env import clean_engine_env, run_engine
 
 _LLAMA_LOG_PREFIX_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+[EIWD]\s+(?:[a-zA-Z_]+:\s*)?")
 _LLAMA_LOAD_FAIL_MARKERS = (
@@ -357,6 +357,7 @@ class LlamaCppAdapter(BaseEngineAdapter):
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
+            "env": clean_engine_env(os.environ),
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
@@ -460,12 +461,11 @@ class LlamaCppAdapter(BaseEngineAdapter):
                 [str(fit_bin), "-m", model.path, "-c", "512", "-ngl", "0"],
             ):
                 try:
-                    res = subprocess.run(
+                    res = run_engine(
                         cmd,
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         timeout=20,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except subprocess.TimeoutExpired:
                     return False, "Tiempo de espera agotado al verificar el modelo con llama-fit-params."

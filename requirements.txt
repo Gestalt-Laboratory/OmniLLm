@@ -1,12 +1,12 @@
 fastapi>=0.115.0
 uvicorn>=0.32.0
-websockets>=13.0
+websockets>=15.0
 psutil>=6.0.0
 httpx>=0.27.0
 huggingface_hub>=0.26.0
 hf-xet>=1.0.0
 pydantic>=2.9.0
-pyyaml>=6.0
+pyyaml>=6.0.5
 pywebview>=5.0
 keyring>=25.0.0
 pytest>=8.0.0

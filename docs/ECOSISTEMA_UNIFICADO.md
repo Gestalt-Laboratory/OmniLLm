@@ -56,7 +56,7 @@ flowchart TD
     Bridge -->|"Solo local + NDA"| CKNDA
 ```
 
-> **Frontera NDA:** cualquier proyecto marcado `confidential` o cliente `nda` solo puede enrutarse hacia backends `privado` y consultar el motor `CK_CONFIDENTIAL=1` con embeddings `hash` o `local`. Toda denegación con `[confidencial]` falla cerrado (`HTTP 403` en router; bloqueo de lecturas del turno en el harness).
+> **Frontera NDA:** cualquier proyecto marcado `confidential` o cliente `nda` solo puede enrutarse hacia backends `privado` y consultar el motor `CK_CONFIDENTIAL=1` con embeddings `hash`, `local` u `omnillm`. El texto de una petición confidencial tampoco va al motor normal: si el confidencial no puede atenderla, sigue sin contexto. Toda denegación con `[confidencial]` falla cerrado (`HTTP 403` en router; bloqueo de lecturas del turno en el harness).
 
 ---
 

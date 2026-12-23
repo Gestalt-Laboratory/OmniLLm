@@ -27,7 +27,12 @@ la respuesta y el streaming, herramientas incluidas. Los traductores están port
 cosas:
 
 - sanean los nombres e ids de herramientas que Anthropic rechaza;
-- recuperan las llamadas a herramientas que los modelos locales escriben como texto (XML, DSML…);
+- recuperan las llamadas a herramientas que los modelos locales escriben como texto (XML, DSML…), si el cliente
+  declaró esa herramienta y no van dentro de código ni son una cita de lo que él mismo mandó: un modelo que copia un
+  README no ejecuta lo que el README dice. En la cita sólo cuentan letras y cifras, y da igual lo que su herramienta
+  pusiera delante de cada línea (`git diff`, `grep -n`, `git blame`, `> `), los colores de la terminal o que el
+  modelo la junte en una. Se miran 32 por respuesta, y ninguna más
+  tras leer 2 millones de caracteres en ello; las demás se quedan como texto;
 - separan `<think>` en razonamiento;
 - conservan el *thinking* firmado de Claude entre turnos con herramientas.
 
@@ -131,6 +136,13 @@ los servidores locales habituales (Ollama, llama.cpp, LM Studio, vLLM). Al elegi
 
 La URL base se guarda **tal como la documenta el proveedor**, porque unos incluyen `/v1` y otros no.
 
+Un backend solo es privado si su dirección lo es (este equipo, una red privada o `OMNILLM_PRIVATE_HOSTS`) y si él mismo
+no reenvía a la nube: eso el router no puede verlo. A uno privado va siempre directamente, aunque el equipo tenga
+un proxy (`HTTP_PROXY`, el del sistema en Windows y macOS); a uno público, por el proxy si lo hay.
+
+La clave guardada solo se manda al servidor para el que se escribió: si cambias el host o el puerto de un backend o de
+un motor de contexto, hay que escribirla otra vez (salvo en este mismo equipo).
+
 Del catálogo quedan fuera, a propósito, los proveedores que solo se usan con el inicio de sesión de una cuenta de
 consumo o con cookies de una web (ChatGPT web, Copilot web…): usarlos desde un router de terceros incumple sus
 condiciones.
@@ -149,7 +161,10 @@ El script lee el registro como texto, sin ejecutarlo.
   la acepta como `Authorization: Bearer` o como `x-api-key`.
 - La clave de cada backend la pone el router: el cliente nunca la ve y su clave nunca llega al backend.
 - Un cliente marcado **NDA** solo llega a backends privados, pida lo que pida. Cualquier cliente puede marcar una
-  petición como confidencial con la cabecera `X-OmniLLm-Confidencial: 1`, que solo endurece, nunca relaja.
+  petición como confidencial con la cabecera `X-OmniLLm-Confidencial: 1`, que solo endurece, nunca relaja: vale por
+  «sí» cualquier valor que no sea vacío, `0`, `false`, `no` u `off`, y si llega repetida basta con que uno lo sea (dos
+  `X-OmniLLm-Project` distintas también la hacen confidencial). El router la añade a lo que manda a un backend
+  privado, por si es otro router.
 - Una petición confidencial hacia un backend público recibe un **403**: no hay alternativa automática hacia la nube.
 - En la Plataforma, las personas y los programas no tienen clave `omk_`: son cuentas de la Plataforma, con su clave
   `plk_…`, y llegan por la pasarela. Las `omk_` que quedan son las internas (`microharness`, `asesor`) y las antiguas,
@@ -216,7 +231,8 @@ gestión de OmniLLm (`OMNILLM_INTERNAL_TOKEN`), que nunca se manda a este puerto
 - Si todo vale, la petición es de un cliente que no se guarda: `GatewayClient(id=cuenta, name=cuenta, person=cuenta,
   nda=…, ck_projects=…)`. Nunca se mezcla con una clave `omk_` ni con un cliente guardado del mismo id.
 - Un proyecto pedido con `X-OmniLLm-Project` que la cuenta no tiene se trata como confidencial sin consultar al hub,
-  con la misma respuesta para cualquier nombre no permitido: así no se averigua qué proyectos existen.
+  con la misma respuesta para cualquier nombre no permitido: así no se averigua qué proyectos existen. También el que
+  el hub no conoce y el que no es un id: un error al escribirlo no deja pasar un proyecto NDA.
 - El registro de uso anota la cuenta como cliente y como persona.
 - Sin esas cabeceras, la clave `omk_` de siempre: el agente de la consola (`microharness`), el Asesor (`asesor`) y las
   claves antiguas de los programas de este equipo que llamen al router directamente.
@@ -232,6 +248,7 @@ gestión de OmniLLm (`OMNILLM_INTERNAL_TOKEN`), que nunca se manda a este puerto
 - Al arrancar OmniLLm, un motor que ya estaba en marcha y escucha fuera de loopback se para: «Se ha parado el motor
   anterior: escuchaba en la red. Vuelve a lanzarlo desde el Lanzador.» Uno en loopback sin clave interna se adopta,
   con el aviso «Relánzalo para que su clave sea interna».
+- Un motor lanzado que resulta escuchar en la red se para en cuanto contesta, escriba lo que escriba en su consola.
 - «Configurar OpenCode / DeepSeek Harness» → 409: «En la Plataforma conecta tus agentes con la clave de tu cuenta
   (Inicio → Conectar un agente)».
 - La interfaz oculta lo que abriría la red: la URL del motor y la pastilla «LAN» de la barra superior, los botones
@@ -249,7 +266,12 @@ gestión de OmniLLm (`OMNILLM_INTERNAL_TOKEN`), que nunca se manda a este puerto
   `ASESOR_*`, `PLATAFORMA_*`, `*_INTERNAL_TOKEN` ni claves de proveedores de la nube (se conservan `HF_TOKEN`,
   `HUGGING_FACE_HUB_TOKEN`, `OPENAI_BASE_URL` y `AZURE_OPENAI_ENDPOINT`). La clave del propio motor, `PATH`, CUDA y
   ROCm se conservan.
-- La telemetría manda la clave del motor solo a `/metrics`.
+- La telemetría manda la clave del motor solo a `/metrics`, y no hasta que el motor está en marcha (`running`).
+- Un motor no pasa a `running`, el estado en que se usa con su clave, hasta comprobar que quien contesta en su puerto
+  es él. Si ya no hay un proceso de OmniLLm que vigilar (Strata en segundo plano, un motor adoptado) se comprueba en
+  cada consulta de salud, cada 1,5 s; si lo hay, con la primera respuesta, tras cada consulta sin ella y cada 30 s. Si es
+  otro programa: «En el puerto del motor escucha otro programa: no se usa».
+  macOS no dice quién escucha: allí solo se nota si el proceso lanzado ha terminado.
 
 ## Contexto del proyecto (Context Kernel)
 
@@ -286,6 +308,11 @@ En la tarjeta «Contexto del proyecto» de la página Router:
 comprueba antes de consultar nada. Cualquier respuesta `[confidencial]` del motor es un rechazo, nunca «seguimos
 sin contexto».
 
+**Peticiones NDA sobre un proyecto normal:** su texto tampoco va al motor normal, que puede usar embeddings de la nube.
+Las atiende el confidencial si el proyecto usa embeddings `hash`, `local` u `omnillm`; si usa `auto` o un proveedor de
+la nube, siguen sin contexto y la respuesta lo dice en `X-OmniLLm-Contexto: sin-motor-local`. Para que lo tengan, cambia
+los embeddings del proyecto en Context Kernel → Ajustes.
+
 ## Consumo: tokens y coste por persona y proyecto
 
 Cada petición que atiende el router deja una fila en `gateway_usage.db` (SQLite, en la carpeta de datos de OmniLLm):
@@ -300,7 +327,9 @@ duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca e
   repositorio contiene su workspace), y solo a los routers de OmniLLm: una API externa nunca recibe el nombre.
 - **Tokens**: los que informa el backend, en su formato (OpenAI: `usage`, también en el último trozo de un stream con
   `stream_options.include_usage`; Anthropic: `message_start` y `message_delta`). Un stream sin uso cuenta sus trozos
-  como tokens de salida y estima la entrada (~4 caracteres por token); esas filas van marcadas `estimated`.
+  como tokens de salida y estima la entrada (~4 caracteres por token); esas filas van marcadas `estimated`. Una
+  respuesta que se corta a la mitad (el cliente cuelga o falla el backend) también se anota, con lo que llegó a salir y
+  `·cortada` en la columna API.
 - **Coste**: con la tarifa del backend en ese momento (`tariff`: por millón de tokens de entrada, de caché y de
   salida, y por hora de uso). Un backend externo lleva su precio de lista; el motor local, una tarifa interna
   (`PUT /api/gateway/usage/settings`: la hora de su GPU o un precio por token) para comparar su uso con el de pago.
@@ -310,6 +339,21 @@ duración, los tokens de entrada, de caché y de salida, y el **coste**. Nunca e
   `GET /api/gateway/usage.csv` exporta una fila por petición. Las dos viven en la API de gestión, que sólo atiende a
   este equipo. La página Router lo muestra en «Consumo».
 - Un fallo al escribir el registro nunca hace fallar la petición: queda en el log.
+
+### Límites por cuenta
+
+Para que un bucle o una clave robada no se queden con todo el router:
+
+- **Peticiones a la vez:** 16 por cuenta (64 las claves internas de la Plataforma, que usan todos los de la consola).
+  Las siguientes esperan su turno hasta 120 s; pasado ese tiempo, o con más de 4 en espera por hueco, reciben un 429
+  con `Retry-After`. Se cambian en `limits` con `PUT /api/gateway/config`: en `per_account` e `internal`, 0 = sin
+  límite; en `wait_s`, 0 = no esperar (429 en cuanto no hay hueco). Contar tokens
+  (`/v1/messages/count_tokens`) también ocupa un hueco.
+- **Gasto máximo al día:** por cuenta y de todo el router, en «Consumo» (`daily_cost_per_account` y
+  `daily_cost_total`). Sin límite hasta que se pone. Al llegar, 429 `cost_limit` hasta la medianoche. Cuenta las
+  peticiones que ya han acabado, así que puede pasarse por las que estén en marcha. Las claves internas solo cuentan
+  para el total.
+- **Tamaño:** 32 MB por petición y 512 caracteres para el nombre del modelo.
 
 ## Lo que guarda y lo que no
 

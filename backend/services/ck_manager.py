@@ -590,7 +590,7 @@ class ContextKernelManager:
 
     async def _default_probe(self, service_id: ServiceId, url: str, token: str) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(1.5), follow_redirects=False) as http:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(1.5), follow_redirects=False, trust_env=False) as http:
                 if service_id == "hub":
                     resp = await http.get(f"{url}/api")
                     return resp.status_code == 200

@@ -87,10 +87,11 @@ def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: i
 def wait_for_server(url: str, timeout: float = 20.0, auth_token: str = "") -> bool:
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # this very program: never through a proxy
     while time.monotonic() < deadline:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with direct.open(req, timeout=1.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -178,6 +179,14 @@ def resolve_window_icon() -> str | None:
 
 
 def main() -> None:
+    # The commands of the embedded agent are children of this process: they would read its tokens and keys from
+    # /proc/<pid>/environ.
+    try:
+        from micro_harness.command_env import hide_environ
+    except ImportError:  # an older MicroHarness runtime, without the function or the whole module
+        pass
+    else:
+        hide_environ()
     parser = argparse.ArgumentParser(description="OmniLLm Desktop Launcher")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)

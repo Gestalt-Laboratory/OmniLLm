@@ -21,6 +21,8 @@ import os
 from typing import Iterable, Optional
 from urllib.parse import urlsplit
 
+import httpx
+
 PRIVATE_HOSTS_ENV = "OMNILLM_PRIVATE_HOSTS"
 
 _PRIVATE_NETWORKS = tuple(
@@ -108,3 +110,11 @@ def is_cloud_model(model: str) -> bool:
     """Ollama's cloud models: the local server forwards them to ollama.com."""
     name = (model or "").strip().lower()
     return name.endswith("-cloud") or ":cloud" in name
+
+
+def direct_transport(url: str) -> Optional[httpx.AsyncHTTPTransport]:
+    """How to reach ``url``: directly when it is private, never through a proxy of the environment (HTTP_PROXY…) or
+    of the system (Windows, macOS), which httpx also uses for 127.0.0.1 and whose exceptions it reads only in part.
+    ``None`` for a public one: httpx's own choice, so a company proxy still works. An explicit transport keeps
+    ``SSL_CERT_FILE``; ``trust_env=False`` would drop the company's CA along with the proxies."""
+    return httpx.AsyncHTTPTransport() if is_private_url(url) else None

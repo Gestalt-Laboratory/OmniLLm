@@ -125,6 +125,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
             {gpu ? `${(gpu.vram_used_mib / 1024).toFixed(2)} GiB` : '0 GiB'}
           </div>
+          <div className="progress-track" style={{ height: 6 }}>
+            <div className="progress-fill" style={{ width: `${Math.min(100, vramPct)}%` }} />
+          </div>
           <div className="kpi-sub mono">
             {gpu
               ? `${vramPct.toFixed(1)}% de ${(gpu.vram_total_mib / 1024).toFixed(2)} GiB · ${gpu.name}`
@@ -336,38 +339,125 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         />
       </div>
 
-      {latest.gpus.length > 0 && (
-        <div className="card" style={{ padding: '14px 18px' }}>
-          <div className="card-header" style={{ marginBottom: 10 }}>
-            <h3 className="card-title">
-              <Activity size={16} color="var(--emerald)" />
-              Detalle de GPUs detectadas
-            </h3>
-            <span className="pill mono">KV cache usada: {latest.kv_used_pct.toFixed(1)}%</span>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {latest.gpus.map((g) => {
-              const pct = g.vram_total_mib > 0 ? (g.vram_used_mib / g.vram_total_mib) * 100 : 0
-              return (
-                <div key={g.index} style={{ display: 'grid', gridTemplateColumns: '230px 1fr 220px', gap: 14, alignItems: 'center' }}>
-                  <div>
-                    <div style={{ fontWeight: 600 }}>
-                      GPU {g.index}: {g.name}
+      {(latest.gpus.length > 0 || latest.cpu_per_core.length > 0 || latest.kv_used_pct > 0 || latest.active_slots > 0) && (
+        <div className="hw-grid">
+          <div className="card" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <h3 className="card-title">
+                <Activity size={16} color="var(--emerald)" />
+                GPUs y memoria KV
+              </h3>
+              <span className="pill mono">Slots activos: {latest.active_slots} · Peticiones: {latest.total_requests}</span>
+            </div>
+
+            <div className="kv-box">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+                <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>KV cache usada</span>
+                <span className="mono" style={{ color: latest.kv_used_pct > 85 ? 'var(--rose)' : 'var(--cyan)' }}>
+                  {latest.kv_used_pct.toFixed(1)}%
+                </span>
+              </div>
+              <div className="progress-track" style={{ height: 7 }}>
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, latest.kv_used_pct))}%`,
+                    background:
+                      latest.kv_used_pct > 85
+                        ? 'var(--rose)'
+                        : latest.kv_used_pct > 65
+                          ? 'var(--amber)'
+                          : 'linear-gradient(90deg, var(--cyan), var(--violet))',
+                  }}
+                />
+              </div>
+            </div>
+
+            {latest.gpus.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {latest.gpus.map((g) => {
+                  const pct = g.vram_total_mib > 0 ? (g.vram_used_mib / g.vram_total_mib) * 100 : 0
+                  return (
+                    <div key={g.index} className="gpu-item">
+                      <div className="gpu-item-head">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>
+                            GPU {g.index}: {g.name}
+                          </div>
+                          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            SM {g.sm_clock_mhz.toFixed(0)} MHz · Mem {g.mem_clock_mhz.toFixed(0)} MHz
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="pill warn mono" style={{ fontSize: 11.5 }}>
+                            {g.temp_c.toFixed(0)}°C
+                          </span>
+                          <span className="pill mono" style={{ fontSize: 11.5 }}>
+                            {g.power_w.toFixed(0)}/{g.power_limit_w.toFixed(0)} W
+                          </span>
+                        </div>
+                      </div>
+                      <div className="gpu-bars">
+                        <div className="gpu-bar-row">
+                          <span className="gpu-bar-label">VRAM</span>
+                          <div className="progress-track" style={{ height: 7 }}>
+                            <div className="progress-fill" style={{ width: `${Math.min(100, pct)}%` }} />
+                          </div>
+                          <span className="mono gpu-bar-val">
+                            {(g.vram_used_mib / 1024).toFixed(2)} / {(g.vram_total_mib / 1024).toFixed(2)} GiB ({pct.toFixed(0)}%)
+                          </span>
+                        </div>
+                        <div className="gpu-bar-row">
+                          <span className="gpu-bar-label">Compute</span>
+                          <div className="progress-track" style={{ height: 7 }}>
+                            <div
+                              className="progress-fill"
+                              style={{
+                                width: `${Math.min(100, Math.max(0, g.util_gpu))}%`,
+                                background: 'var(--amber)',
+                              }}
+                            />
+                          </div>
+                          <span className="mono gpu-bar-val">{g.util_gpu.toFixed(0)}%</span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      SM {g.sm_clock_mhz.toFixed(0)} MHz · Mem {g.mem_clock_mhz.toFixed(0)} MHz
-                    </div>
-                  </div>
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${Math.min(100, pct)}%` }} />
-                  </div>
-                  <div className="mono" style={{ textAlign: 'right', fontSize: 12.5 }}>
-                    {(g.vram_used_mib / 1024).toFixed(2)} / {(g.vram_total_mib / 1024).toFixed(2)} GiB ({pct.toFixed(1)}%)
-                  </div>
-                </div>
-              )
-            })}
+                  )
+                })}
+              </div>
+            ) : (
+              <div style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>Sin GPU NVIDIA detectada.</div>
+            )}
           </div>
+
+          {latest.cpu_per_core.length > 0 && (
+            <div className="card" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="card-header" style={{ marginBottom: 0 }}>
+                <h3 className="card-title">
+                  <Cpu size={16} color="#60a5fa" />
+                  CPU por hilo
+                </h3>
+                <span className="pill mono">{latest.cpu_per_core.length} hilos</span>
+              </div>
+              <div className="core-grid">
+                {latest.cpu_per_core.map((pct, i) => {
+                  const color = pct > 85 ? 'var(--rose)' : pct > 60 ? 'var(--amber)' : '#60a5fa'
+                  return (
+                    <div key={i} className="core-cell">
+                      <span className="mono core-idx">#{i}</span>
+                      <div className="core-bar-track">
+                        <div
+                          className="core-bar-fill"
+                          style={{ width: `${Math.min(100, Math.max(0, pct))}%`, background: color }}
+                        />
+                      </div>
+                      <span className="mono core-pct">{pct.toFixed(0)}%</span>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

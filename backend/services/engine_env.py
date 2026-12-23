@@ -11,7 +11,9 @@ Applied to the final environment of every engine (``ProcessManager.start_engine`
 """
 from __future__ import annotations
 
-from typing import Mapping
+import os
+import subprocess
+from typing import Any, Mapping, Sequence
 
 #: Variables of the Plataforma, its services and Context Kernel: internal tokens, hosts, projects, data folders.
 CLEAN_PREFIXES = ("OMNILLM_", "MICROHARNESS_", "CK_", "ASESOR_", "PLATAFORMA_")
@@ -20,7 +22,7 @@ CLEAN_SUFFIXES = ("_INTERNAL_TOKEN",)
 #: runs without the Plataforma too).
 PROVIDER_VARIABLES = (
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-    "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "CK_LLM_API_KEY", "CK_EMBEDDING_API_KEY",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DEEPSEEK_API_KEY", "CK_LLM_API_KEY", "CK_EMBEDDING_API_KEY",
     "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT", "AZURE_API_KEY", "MISTRAL_API_KEY", "GROQ_API_KEY",
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "XAI_API_KEY", "MOONSHOT_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY",
     "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "DASHSCOPE_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
@@ -49,3 +51,11 @@ def is_removed(name: str) -> bool:
 def clean_engine_env(env: Mapping[str, str]) -> dict[str, str]:
     """A copy of *env* without the Plataforma's internal variables and the cloud providers' keys."""
     return {k: v for k, v in env.items() if not is_removed(k)}
+
+
+def run_engine(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` for an engine's program or its installer: with the environment an engine may see, and no
+    console window on Windows. Everything that runs one goes through here (``tests/test_engine_env.py`` checks it)."""
+    return subprocess.run(
+        argv, env=clean_engine_env(os.environ), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs
+    )

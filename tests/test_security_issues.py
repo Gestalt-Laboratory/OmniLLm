@@ -781,29 +781,26 @@ def test_issue29_remote_client_allowlist_blocks_all_non_allowlisted_routes(
         base_url="http://192.168.1.50:7860",
         client=("192.168.1.99", 54321),
     ) as lan_client:
-        # Walk every registered HTTP route on the FastAPI app
-        checked_routes = 0
-        for route in app.routes:
-            if not isinstance(route, APIRoute):
+        # Every HTTP route of the app: `app.routes` alone leaves out those of its routers (FastAPI keeps them in a route
+        # of their own), and the schema leaves out the ones declared with `include_in_schema=False`.
+        routes = {(m, r.path) for r in app.routes if isinstance(r, APIRoute) for m in r.methods or ()}
+        routes |= {(m.upper(), path) for path, operations in app.openapi()["paths"].items() for m in operations}
+        assert {"/api/agent/config", "/api/gateway/config", "/api/ck/info"} <= {path for _m, path in routes}
+        for method, path in sorted(routes):
+            if method in ("HEAD", "OPTIONS"):
                 continue
-            concrete_path = _materialize_route_path(route.path)
-            for method in sorted(route.methods or ()):
-                if method in ("HEAD", "OPTIONS"):
-                    continue
-                checked_routes += 1
-                resp = lan_client.request(method, concrete_path, headers=auth_headers)
-                if (method, concrete_path) in REMOTE_ALLOWED_HTTP_ROUTES:
-                    assert resp.status_code != 403, f"Allowlisted route {(method, concrete_path)} unexpectedly blocked"
-                elif method == "GET" and concrete_path in ("/", "/favicon.ico"):
-                    assert resp.status_code != 403
-                elif concrete_path == "/index.html" and route.path == "/{full_path:path}":
-                    assert resp.status_code != 403
-                else:
-                    assert resp.status_code == 403, (
-                        f"Non-allowlisted route {(method, concrete_path)} returned {resp.status_code} instead of 403"
-                    )
-
-        assert checked_routes >= 40
+            concrete_path = _materialize_route_path(path)
+            resp = lan_client.request(method, concrete_path, headers=auth_headers)
+            if (method, concrete_path) in REMOTE_ALLOWED_HTTP_ROUTES:
+                assert resp.status_code != 403, f"Allowlisted route {(method, concrete_path)} unexpectedly blocked"
+            elif method == "GET" and concrete_path in ("/", "/favicon.ico"):
+                assert resp.status_code != 403
+            elif concrete_path == "/index.html" and path in ("/{full_path}", "/{full_path:path}"):
+                assert resp.status_code != 403
+            else:
+                assert resp.status_code == 403, (
+                    f"Non-allowlisted route {(method, concrete_path)} returned {resp.status_code} instead of 403"
+                )
 
         # Explicit checks for high-risk administrative/agent routes and path normalization tricks
         blocked_requests = [

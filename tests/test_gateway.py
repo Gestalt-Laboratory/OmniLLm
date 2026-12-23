@@ -410,3 +410,204 @@ def test_connectors_point_at_the_router_when_it_runs(tmp_path: Path, monkeypatch
         r = c.post("/api/clients/configure/deepseek-harness").json()
         assert r["via"] == "router" and "http://127.0.0.1:7870/v1" in dsh_path.read_text()
         app.state.gateway_server.listening = None
+
+
+# ── OpenAI Chat Completions compatibility healing ───────────────────────
+def _openai_compat_app(tmp_path: Path, handler) -> tuple[TestClient, str]:
+    s = _store(tmp_path)
+    s.upsert_backend(
+        GatewayBackend(
+            id="openai",
+            name="OpenAI",
+            base_url="https://api.openai.com/v1",
+            api_format="openai",
+            privacy="publico",
+            api_key="sk-test",
+            models=["gpt-5.4"],
+        )
+    )
+    _, key = s.create_client("dev")
+    app = create_gateway_app(s, lambda: None, transport=httpx.MockTransport(handler))
+    return TestClient(app, base_url="http://127.0.0.1:7870"), key
+
+
+def test_openai_tools_reasoning_effort_conflict_heals_and_caches(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if body.get("tools") and body.get("reasoning_effort") != "none":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            "On this model, function tools conflict with the requested 'reasoning_effort' "
+                            "in Chat Completions. To disable reasoning in Chat, set 'reasoning_effort' to 'none'. "
+                            "For reasoning across tool turns, check whether /v1/responses supports your model and settings."
+                        ),
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"id": "c1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    client, key = _openai_compat_app(tmp_path, handler)
+    payload = {
+        "model": "openai/gpt-5.4",
+        "messages": [{"role": "user", "content": "hola"}],
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+        "reasoning_effort": "medium",
+    }
+    r1 = client.post("/v1/chat/completions", json=payload, headers=_auth(key))
+    assert r1.status_code == 200
+    assert len(seen) == 2
+    assert seen[0]["reasoning_effort"] == "medium"
+    assert seen[1]["reasoning_effort"] == "none"
+
+    # Second call remembers the quirk and sends reasoning_effort="none" on the first attempt.
+    seen.clear()
+    r2 = client.post("/v1/chat/completions", json=payload, headers=_auth(key))
+    assert r2.status_code == 200
+    assert len(seen) == 1
+    assert seen[0]["reasoning_effort"] == "none"
+
+
+def test_openai_compat_chains_max_completion_tokens_and_temperature(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}},
+            )
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported."}},
+            )
+        return httpx.Response(200, json={"id": "c2", "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    client, key = _openai_compat_app(tmp_path, handler)
+    r = client.post(
+        "/v1/chat/completions",
+        json={"model": "openai/gpt-5.4", "messages": [{"role": "user", "content": "hola"}], "max_tokens": 500, "temperature": 0.2},
+        headers=_auth(key),
+    )
+    assert r.status_code == 200
+    assert len(seen) == 3
+    assert "max_tokens" not in seen[-1]
+    assert seen[-1]["max_completion_tokens"] == 500
+    assert "temperature" not in seen[-1]
+
+
+def test_openai_compat_normalizes_off_to_none_and_passes_unrelated_400(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        return httpx.Response(400, json={"error": {"message": "Invalid prompt format."}})
+
+    client, key = _openai_compat_app(tmp_path, handler)
+    r = client.post(
+        "/v1/chat/completions",
+        json={"model": "openai/gpt-5.4", "messages": [{"role": "user", "content": "hola"}], "reasoning_effort": "off"},
+        headers=_auth(key),
+    )
+    assert r.status_code == 400
+    assert len(seen) == 1
+    assert seen[0]["reasoning_effort"] == "none"
+    assert r.json()["error"]["message"] == "Invalid prompt format."
+
+
+def test_anthropic_adaptive_thinking_400_heals_and_caches(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if isinstance(body.get("thinking"), dict) and body["thinking"].get("type") == "enabled":
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            '"thinking.type.enabled" is not supported for this model. '
+                            'Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.'
+                        ),
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            },
+        )
+
+    s = _store(tmp_path)
+    s.upsert_backend(
+        GatewayBackend(
+            id="anthropic",
+            name="Anthropic",
+            base_url="https://api.anthropic.com",
+            api_format="anthropic",
+            privacy="publico",
+            api_key="sk-ant-test",
+            models=["claude-opus-4-6"],
+        )
+    )
+    _, key = s.create_client("dev")
+    app = create_gateway_app(s, lambda: None, transport=httpx.MockTransport(handler))
+    client = TestClient(app, base_url="http://127.0.0.1:7870")
+
+    payload = {
+        "model": "anthropic/claude-opus-4-6",
+        "messages": [{"role": "user", "content": "hola"}],
+        "reasoning_effort": "medium",
+        "temperature": 0.3,
+    }
+    r1 = client.post("/v1/chat/completions", json=payload, headers=_auth(key))
+    assert r1.status_code == 200
+    assert len(seen) == 2
+    assert seen[0]["thinking"]["type"] == "enabled"
+    assert seen[1]["thinking"] == {"type": "adaptive"}
+    assert seen[1]["output_config"]["effort"] == "medium"
+    assert "temperature" not in seen[1]
+
+    seen.clear()
+    r2 = client.post("/v1/chat/completions", json=payload, headers=_auth(key))
+    assert r2.status_code == 200
+    assert len(seen) == 1
+    assert seen[0]["thinking"] == {"type": "adaptive"}
+    assert seen[0]["output_config"]["effort"] == "medium"
+
+
+def test_upsert_backend_strips_api_key_whitespace(tmp_path: Path) -> None:
+    s = _store(tmp_path)
+    saved = s.upsert_backend(
+        GatewayBackend(
+            id="openrouter",
+            name="OpenRouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_format="openai",
+            privacy="publico",
+            api_key="  sk-or-v1-cleanme\n ",
+            models=["auto"],
+        )
+    )
+    assert saved.api_key == "sk-or-v1-cleanme"
+    assert s.get_backend("openrouter").api_key == "sk-or-v1-cleanme"

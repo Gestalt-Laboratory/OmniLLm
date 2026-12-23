@@ -15,6 +15,7 @@ import httpx
 import psutil
 
 from backend.models import AppSettings, EngineCapability, EngineStatus, LaunchConfig, LocalModel
+from backend.services.engine_env import run_engine
 
 
 @dataclass
@@ -284,11 +285,10 @@ def extra_args_listen_beyond(extra: str) -> bool:
 def run_version_probe(argv: list[str], timeout: float = 3.0) -> str:
     """Run a quick version probe returning the first meaningful line when exit code is 0."""
     try:
-        res = subprocess.run(
+        res = run_engine(
             argv,
             capture_output=True,
             timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if res.returncode != 0:
             return ""

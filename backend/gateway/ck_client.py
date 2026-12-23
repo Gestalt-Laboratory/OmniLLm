@@ -17,6 +17,8 @@ from typing import Any, Optional
 
 import httpx
 
+from backend.gateway.privacy import direct_transport
+
 CLIENT_NAME = "omnillm-router"
 PROTOCOL_VERSION = "2025-06-18"
 CONFIDENTIAL_MARK = "[confidencial]"
@@ -124,7 +126,7 @@ class ContextKernelClient:
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Call a tool and return its JSON result. Tool errors raise :class:`ContextEngineError`."""
         async with self._lock:
-            async with httpx.AsyncClient(timeout=TIMEOUT, transport=self._transport, follow_redirects=False) as http:
+            async with httpx.AsyncClient(timeout=TIMEOUT, transport=self._transport or direct_transport(self.url), follow_redirects=False) as http:
                 for attempt in range(2):
                     if self._session_id is None:
                         await self._initialize(http)

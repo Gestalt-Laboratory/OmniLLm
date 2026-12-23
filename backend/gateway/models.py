@@ -34,6 +34,9 @@ RouteKind = Literal["fusion", "fallback"]
 ROUTE_KINDS: tuple[str, ...] = ("fusion", "fallback")
 #: How a fusion works (``backend.gateway.fusion``): ``revision`` = solve → review → fix; ``sintesis`` = panel → synthesis.
 FusionMode = Literal["revision", "sintesis"]
+#: Longest model name a request may carry (a local engine may name its model by its path): it is kept in the usage
+#: ledger and in memory, and goes to the log.
+MAX_MODEL_CHARS = 512
 MIN_ROUTE_MODELS = 2
 MAX_ROUTE_MODELS = 8
 
@@ -155,6 +158,8 @@ class GatewayRoute(BaseModel):
             raise ValueError(f"Hacen falta entre {MIN_ROUTE_MODELS} y {MAX_ROUTE_MODELS} modelos.")
         if any(is_composite_name(m) for m in clean):
             raise ValueError("Un modelo de la ruta no puede ser otra ruta (fusion/… o fallback/…).")
+        if any(len(m) > MAX_MODEL_CHARS for m in clean):
+            raise ValueError(f"El nombre de un modelo no puede pasar de {MAX_MODEL_CHARS} caracteres.")
         return clean
 
     @field_validator("panel_max_tokens", mode="before")
@@ -170,6 +175,8 @@ class GatewayRoute(BaseModel):
         clean = (v or "").strip()
         if is_composite_name(clean):
             raise ValueError("El sintetizador no puede ser otra ruta.")
+        if len(clean) > MAX_MODEL_CHARS:
+            raise ValueError(f"El nombre de un modelo no puede pasar de {MAX_MODEL_CHARS} caracteres.")
         return clean
 
     @model_validator(mode="after")
@@ -242,6 +249,16 @@ class GatewayClient(BaseModel):
         return validate_id(v)
 
 
+class AccountLimits(BaseModel):
+    """Requests an account may have running at a time (0 = no limit); the rest wait up to ``wait_s`` for their turn
+    (0 = they don't wait: a 429 at once)."""
+
+    per_account: int = Field(default=16, ge=0, le=1000)
+    #: The Plataforma's own clients: one key for everyone who uses its console.
+    internal: int = Field(default=64, ge=0, le=1000)
+    wait_s: float = Field(default=120.0, ge=0, le=280)
+
+
 class GatewayConfig(BaseModel):
     """Listening settings of the gateway.
 
@@ -256,6 +273,7 @@ class GatewayConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=7870, ge=1, le=65535)
     allowed_hosts: list[str] = Field(default_factory=list)
+    limits: AccountLimits = Field(default_factory=AccountLimits)
 
     @field_validator("host")
     @classmethod
@@ -327,6 +345,21 @@ def same_engine_endpoint(a: str, b: str) -> bool:
     ka, kb = _endpoint_key(a), _endpoint_key(b)
     return ka is not None and ka == kb
 
+
+def may_keep_secret(old_url: str, new_url: str) -> bool:
+    """Whether a secret typed for ``old_url`` may go to ``new_url``: same scheme, host and port, or this machine."""
+    old, new = _endpoint_key(old_url), _endpoint_key(new_url)
+    return new is not None and (new[1] == "loopback" or (old is not None and old[:3] == new[:3]))
+
+
+SERVER_CHANGED_MESSAGE = (
+    "Has cambiado el servidor de «{what}»: escribe otra vez su clave. La guardada solo se manda al servidor para el "
+    "que se escribió."
+)
+PRIVATE_ENGINE_MESSAGE = (
+    "El motor confidencial recibe texto NDA: tiene que estar en este equipo, en una red privada o en un host incluido "
+    "en OMNILLM_PRIVATE_HOSTS. «{host}» no lo está."
+)
 
 SAME_ENGINE_MESSAGE = (
     "El motor normal y el confidencial no pueden ser el mismo: un proyecto NDA solo se sirve desde un motor "

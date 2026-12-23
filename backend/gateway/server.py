@@ -48,7 +48,7 @@ class GatewayServer:
         )
         server = _EmbeddedServer(uv_config)
         self._server = server
-        self._task = asyncio.create_task(server.serve())
+        self._task = asyncio.create_task(self._serve(server))
         # Wait until it listens or fails (port taken...), so callers get a real answer.
         for _ in range(100):
             if server.started or self._task.done():
@@ -61,6 +61,15 @@ class GatewayServer:
             return
         self.listening = config.model_copy()
         logger.info("gateway listening on http://%s:%d", config.host, config.port)
+
+    @staticmethod
+    async def _serve(server: _EmbeddedServer) -> None:
+        """uvicorn calls sys.exit() when it can't open the port: inside a task that ends the whole process, engines
+        included. Here it only ends the task; `start` turns it into `error`."""
+        try:
+            await server.serve()
+        except SystemExit:
+            pass
 
     async def stop(self) -> None:
         server, task = self._server, self._task

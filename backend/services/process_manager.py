@@ -37,6 +37,16 @@ STOPPED_NETWORK_ENGINE = "Se ha parado el motor anterior: escuchaba en la red. V
 RELAUNCH_FOR_INTERNAL_KEY = "Relánzalo para que su clave sea interna"
 #: Service mode: what a launch that would listen beyond this machine gets (never expected: ``local_only``).
 LOCAL_ONLY_REFUSAL = "En la Plataforma el motor solo escucha en este equipo; los demás entran por la pasarela."
+#: What an engine whose port is another program's gets.
+FOREIGN_LISTENER = "En el puerto del motor escucha otro programa: no se usa."
+#: `listening_pids`: a process of this user whose pid the system hides.
+HIDDEN_OWN_PID = -1
+#: A background server that stops answering is given up after these health checks in a row (one every 1.5 s): soon if
+#: it had answered, half an hour if it is still loading (a big model from a slow disk).
+MISSES_RUNNING, MISSES_LOADING = 3, 1200
+#: Seconds the check of whose the port is stands while the process launched runs: it may be a script that outlives its
+#: server. (Not on every answer: it goes through every process of the machine.)
+VETTED_FOR_S = 30.0
 
 
 def listen_addresses(port: int) -> Optional[set[str]]:
@@ -47,6 +57,35 @@ def listen_addresses(port: int) -> Optional[set[str]]:
     except Exception:  # noqa: BLE001 - psutil.AccessDenied: then only the saved state says where the engine listens
         return None
     return {c.laddr.ip for c in conns if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port}
+
+
+def listening_pids(port: int, host: str = "") -> Optional[set[Optional[int]]]:
+    """The processes listening at *port* (None in the set: another user's, which this one may not see;
+    ``HIDDEN_OWN_PID``: this user's, but not which), or None when the system does not tell (macOS asks for root).
+    With *host*, only those a connection to that address reaches: someone else may have the port on another one
+    (all of them when none is told apart, as with a machine's name)."""
+    try:
+        conns = psutil.net_connections(kind="tcp")
+    except Exception:  # noqa: BLE001 - as in `listen_addresses`
+        return None
+    conns = [c for c in conns if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port]
+    if host:
+        exact = [c for c in conns if c.laddr.ip.removeprefix("::ffff:") == host or host == "localhost" and is_loopback_host(c.laddr.ip)]
+        conns = exact or [c for c in conns if c.laddr.ip in ("0.0.0.0", "::")] or conns
+    return {c.pid or _hidden_own_pid(port) for c in conns}
+
+
+def _hidden_own_pid(port: int) -> Optional[int]:
+    """``HIDDEN_OWN_PID`` when every socket listening at *port* is this user's: Linux hides whose sockets are those of
+    a program with file capabilities (``setcap``), also from its owner. None when one is another user's."""
+    uids: set[int] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = [line.split() for line in Path(table).read_text(encoding="ascii").splitlines()[1:]]
+            uids |= {int(c[7]) for c in rows if c[3] == "0A" and int(c[1].rsplit(":", 1)[1], 16) == port}
+        except (OSError, ValueError, IndexError):
+            continue
+    return HIDDEN_OWN_PID if uids and uids == {os.getuid()} else None
 
 
 def _url_port(url: str) -> int:
@@ -91,6 +130,9 @@ class ProcessManager:
         # The launcher exited cleanly and left the server running in the background.
         self._detached = False
         self._detached_misses = 0
+        # The launch whose port was already found to be its own (`_health_poll_loop`).
+        self._vetted: Optional[ServerState] = None
+        self._vetted_at = 0.0
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -162,6 +204,13 @@ class ProcessManager:
         self.stop_engine(settings)
 
         adapter = get_adapter(config.engine)
+        for left in range(10, -1, -1):  # the engine just stopped may take a moment to let go of its port
+            taken = listening_pids(int(config.port))
+            if not taken or (adapter.detaches_server and None not in taken):  # `strata launch --restart` replaces its own
+                break
+            if not left:
+                raise ValueError(f"El puerto {config.port} ya lo usa otro programa de este equipo: elige otro o ciérralo.")
+            time.sleep(0.2)
         if self.service:
             config = self.local_only_config(config)
         else:
@@ -360,8 +409,12 @@ class ProcessManager:
         if not saved.health_url or not saved.engine or saved.status not in ("starting", "loading", "running"):
             self._forget()
             return False
+        if not self._still_there(saved):
+            self._forget()  # before asking its port anything: another program may have it now
+            self._emit_log("[omnillm] El motor de la última vez ya no está en marcha.")
+            return False
         try:
-            r = httpx.get(saved.health_url, timeout=timeout)
+            r = httpx.get(saved.health_url, timeout=timeout, trust_env=False)
             alive = r.status_code == 200
             data = r.json() if alive else {}
         except Exception:  # noqa: BLE001
@@ -391,7 +444,10 @@ class ProcessManager:
         pid = saved.pid if saved.pid and psutil.pid_exists(saved.pid) else None
         saved.status = "loading" if loading else "running"
         saved.error = ""
-        if service and saved.engine not in KEYLESS_ENGINES and not (saved.key_managed and key):
+        relaunch = service and saved.engine not in KEYLESS_ENGINES and not (saved.key_managed and key)
+        if self._foreign_listener(saved):  # its process is there, but who answered is not it
+            saved.status, saved.error = "error", FOREIGN_LISTENER
+        elif relaunch:
             saved.error = RELAUNCH_FOR_INTERNAL_KEY
         with self._lock:
             self._state = saved
@@ -402,12 +458,55 @@ class ProcessManager:
             self._current_settings = settings
             self._active_secrets = {s for s in ((saved.config.api_key if saved.config else ""), settings.hf_token) if s}
         self._emit_log(f"[omnillm] Motor en marcha adoptado tras el reinicio: {saved.model_name or saved.engine} ({saved.api_url}).")
-        if saved.error:
+        if saved.status == "error":
+            self._emit_log(f"[omnillm] AVISO: {saved.error}")
+        elif saved.error:
             self._emit_log(
                 "[omnillm] AVISO: este motor no se lanzó con una clave interna de OmniLLm. "
                 "Relánzalo desde el Lanzador para que su clave sea interna."
             )
         return True
+
+    @classmethod
+    def _still_there(cls, st: ServerState) -> bool:
+        """Whether the engine of a saved state can still be running. That something answers on its port says nothing:
+        after a crash or a reboot any program, another user's too, may have taken it."""
+        if st.started_at and st.started_at < psutil.boot_time() - 60.0:
+            return False  # the computer restarted since
+        if st.pid and not get_adapter(st.engine).detaches_server:
+            return cls._same_process(st.pid, st.started_at)
+        return not cls._foreign_listener(st)
+
+    @classmethod
+    def _foreign_listener(cls, st: ServerState) -> Optional[bool]:
+        """Someone else listens where *st*'s engine should (None when nobody does). If the system does not tell who
+        does, it is taken for the engine unless the process launched is gone."""
+        url = st.health_url if _url_port(st.health_url) else st.api_url
+        port = _url_port(url)
+        pids = listening_pids(port, urlparse(url).hostname or "") if port else None
+        if pids is None:
+            return bool(st.pid) and not get_adapter(st.engine).detaches_server and not cls._same_process(st.pid, st.started_at)
+        return any(pid is None or not cls._owns(pid, st) for pid in pids) if pids else None
+
+    @staticmethod
+    def _owns(pid: int, st: ServerState) -> bool:
+        """Whether process *pid* is the engine of *st*: the one launched, a child of it or, for a launcher that left
+        its server in the background, one in the engine's scope or of this user and started since the launch."""
+        if pid == HIDDEN_OWN_PID:  # this user's: the engine's while the process launched is still there
+            return ProcessManager._same_process(st.pid, st.started_at)
+        try:
+            ps = psutil.Process(pid)
+            if st.pid and (pid == st.pid or any(p.pid == st.pid for p in ps.parents())):
+                return True
+            if sys.platform == "win32" and st.engine == "vllm" and ps.name().lower() in ("wslrelay.exe", "wslhost.exe"):
+                return True  # vLLM runs inside WSL: this is Windows' end of its port
+            if not get_adapter(st.engine).detaches_server:
+                return False
+            if st.scope_unit:
+                return st.scope_unit in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+            return ps.username() == psutil.Process().username() and ps.create_time() >= (st.started_at or 0) - 5.0
+        except Exception:  # noqa: BLE001 - gone, or another user's
+            return False
 
     @staticmethod
     def listens_beyond_loopback(st: ServerState) -> bool:
@@ -500,14 +599,12 @@ class ProcessManager:
                 if not first_line and line.strip():
                     first_line = line.strip()
                 low = line.lower()
-                if "loading" in low or "planning weight" in low or "placed" in low:
+                # Never "running" from here: that is for the health loop, once it knows whose the port is.
+                if any(s in low for s in ("loading", "planning weight", "placed", "weights  loaded",
+                                          "server is listening", "application startup complete")):
                     with self._lock:
                         if self._proc is proc and self._state.status == "starting":
                             self._state.status = "loading"
-                elif "weights  loaded" in low or "server is listening" in low or "application startup complete" in low:
-                    with self._lock:
-                        if self._proc is proc and self._state.status in ("starting", "loading"):
-                            self._state.status = "running"
 
         rc = proc.wait()
         self._emit_log(f"[omnillm] Proceso finalizado con código {rc}")
@@ -654,21 +751,66 @@ class ProcessManager:
         return self.get_state()
 
     def _detached_health_missed(self) -> None:
-        """A background server that answered before and stops answering has gone away."""
+        """A background server that answered before and stops answering has gone away; one still loading that never
+        answers, too, but it is given much longer."""
         with self._lock:
-            if not self._detached or self._state.status != "running":
+            if not self._detached or self._state.status not in ("loading", "running"):
                 return
+            loading = self._state.status == "loading"
             self._detached_misses += 1
-            if self._detached_misses < 3:
+            if self._detached_misses < (MISSES_LOADING if loading else MISSES_RUNNING):
                 return
             self._detached = False
             self._adopted_pid = None
-            self._state.status = "stopped"
+            self._state.status = "error" if loading else "stopped"
+            if loading:
+                self._state.error = "El servidor en segundo plano no ha llegado a responder. Revisa la consola."
         self._forget()
-        self._emit_log("[omnillm] El servidor en segundo plano dejó de responder.")
+        self._emit_log("[omnillm] El servidor en segundo plano no responde.")
+
+    async def _check_answer(self, st: ServerState, proc: Optional[subprocess.Popen[str]], r: httpx.Response) -> None:
+        """Something answered on the health URL of *st*'s engine: see that it is the engine, and update its status."""
+        # Whose the port is: when it first answers, whatever its log said before, now and then after that
+        # (`VETTED_FOR_S`), and every time once there is no process of ours to tell that the engine died.
+        ours_runs = proc is not None and proc.poll() is None
+        check = self._vetted is not st or time.monotonic() - self._vetted_at > VETTED_FOR_S
+        foreign = (check or not ours_runs) and await asyncio.to_thread(self._foreign_listener, st)
+        if foreign and ours_runs and st.status != "running" and get_adapter(st.engine).detaches_server:
+            return  # `strata launch --restart` has not replaced the previous server yet: ask again later
+        if foreign is None and sys.platform.startswith("linux"):
+            return  # who answered no longer listens, so it cannot be told who it was (Windows may not show WSL's)
+        on_network = check and self.service and not foreign and await asyncio.to_thread(self._listening_on_network, st)
+        with self._lock:
+            if self._state is not st or self._proc is not proc or not (proc is not None or self._detached):
+                return  # stopped, or another launch, meanwhile
+            self._detached_misses = 0
+            if foreign:
+                st.status, st.error = "error", FOREIGN_LISTENER
+            elif not on_network:
+                if check:
+                    self._vetted, self._vetted_at = st, time.monotonic()
+                if r.status_code == 200:
+                    st.status = self._status_from_health(r)
+        if foreign:
+            self._emit_log(f"[omnillm] AVISO: {FOREIGN_LISTENER}")
+        elif on_network:
+            self.stop_engine(self._current_settings)
+            with self._lock:
+                self._state.status, self._state.error = "error", LOCAL_ONLY_REFUSAL
+            self._emit_log("[omnillm] AVISO: el motor escuchaba en la red; se ha parado.")
+
+    @staticmethod
+    def _status_from_health(r: httpx.Response) -> str:
+        try:
+            data = r.json()
+            if (data.get("loading") is True and data.get("loaded") is False) or data.get("status") == "loading model":
+                return "loading"
+        except Exception:  # noqa: BLE001 - not every engine answers JSON
+            pass
+        return "running"
 
     async def _health_poll_loop(self) -> None:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             while True:
                 try:
                     with self._lock:
@@ -678,23 +820,12 @@ class ProcessManager:
                     if (proc is not None or detached) and st.health_url and st.status in ("starting", "loading", "running"):
                         try:
                             r = await client.get(st.health_url, timeout=1.5)
-                            if r.status_code == 200:
-                                new_status = "running"
-                                try:
-                                    data = r.json()
-                                    if data.get("loading") is True and data.get("loaded") is False:
-                                        new_status = "loading"
-                                    elif data.get("status") == "loading model":
-                                        new_status = "loading"
-                                except Exception:
-                                    pass
-                                with self._lock:
-                                    if self._proc is proc and (proc is not None or self._detached):
-                                        self._state.status = new_status
-                                        self._detached_misses = 0
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - nobody answers
+                            self._vetted = None  # whoever answers next may be another program
                             if detached:
                                 self._detached_health_missed()
+                        else:
+                            await self._check_answer(st, proc, r)
                 except asyncio.CancelledError:
                     raise
                 except Exception:

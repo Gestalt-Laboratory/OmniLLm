@@ -16,6 +16,7 @@ from typing import Optional
 
 from backend.gateway.ck_env import ContextManagedExternally, ExternalContext, load_external_context
 from backend.gateway.models import (
+    may_keep_secret,
     LOCAL_BACKEND_ID,
     CkEngine,
     ContextSettings,
@@ -165,7 +166,11 @@ class GatewayStore:
             existing = self.get_backend(backend.id)
             incoming = backend.model_copy(deep=True)
             if is_masked_or_empty(incoming.api_key):
-                incoming.api_key = existing.api_key if existing else ""
+                # The stored key belongs to the server it was typed for.
+                keep = existing is not None and may_keep_secret(existing.base_url, incoming.base_url)
+                incoming.api_key = existing.api_key if keep else ""
+            else:
+                incoming.api_key = incoming.api_key.strip()
             if existing and "tariff" not in backend.model_fields_set:
                 incoming.tariff = existing.tariff.model_copy()  # an older UI that doesn't send it keeps the price
             if incoming.api_key:

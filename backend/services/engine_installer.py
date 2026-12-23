@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from backend.config_store import ConfigStore, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines.vllm import windows_to_wsl_path
 from backend.models import EngineId
+from backend.services.engine_env import clean_engine_env
 
 # Pinned release tags and verified SHA-256 checksums (never `latest` or `| sh`)
 PINNED_STRATA_VERSION = "v0.2.30"
@@ -349,6 +350,7 @@ class EngineInstallerService:
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
+            "env": clean_engine_env(os.environ),
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",

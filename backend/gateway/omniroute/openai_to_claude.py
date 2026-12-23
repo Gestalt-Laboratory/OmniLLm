@@ -32,7 +32,8 @@ import json
 import math
 import re
 import uuid
-from typing import Any, Optional
+from collections import Counter, deque
+from typing import Any, Iterable, Optional
 
 from .claude_thinking_store import ClaudeThinkingStore, default_store
 
@@ -426,14 +427,39 @@ def sanitize_tool_result_id(raw_id: Any) -> Optional[str]:
     return sanitize_tool_id(raw_id if isinstance(raw_id, str) else str(raw_id))
 
 
-def resolve_tool_result_id(raw_id: Any, pending_tool_use_ids: list[str]) -> Optional[str]:
+class PendingToolIds:
+    """The latest assistant turn's tool_use ids still without a result, oldest first. Constant time per result
+    (a list cost n² for n parallel calls)."""
+
+    def __init__(self, ids: Iterable[str] = ()) -> None:
+        self._queue = deque(ids)
+        self._left = Counter(self._queue)
+        self._answered: Counter[str] = Counter()
+
+    def answer(self, tool_use_id: str) -> None:
+        """Drop the oldest pending occurrence of this id, if any."""
+        if self._left[tool_use_id] > 0:
+            self._left[tool_use_id] -= 1
+            self._answered[tool_use_id] += 1
+
+    def pop_oldest(self) -> Optional[str]:
+        while self._queue:
+            oldest = self._queue.popleft()
+            if self._answered[oldest] > 0:
+                self._answered[oldest] -= 1
+                continue
+            self._left[oldest] -= 1
+            return oldest
+        return None
+
+
+def resolve_tool_result_id(raw_id: Any, pending_tool_use_ids: PendingToolIds) -> Optional[str]:
     """Resolve against the previous assistant turn's unanswered ids (mutated in place, FIFO)."""
     sanitized = sanitize_tool_result_id(raw_id)
     if sanitized:
-        if sanitized in pending_tool_use_ids:
-            pending_tool_use_ids.remove(sanitized)
+        pending_tool_use_ids.answer(sanitized)
         return sanitized
-    return pending_tool_use_ids.pop(0) if pending_tool_use_ids else None
+    return pending_tool_use_ids.pop_oldest()
 
 
 def unpaired_claude_tool_result_text(tool_use_id: str, content: Any) -> dict[str, str]:
@@ -456,16 +482,16 @@ def enforce_tool_result_adjacency(messages: list[dict[str, Any]]) -> list[dict[s
     each result consumes the oldest assistant still lacking it. Unmatched results
     become ``[Unpaired tool result <id>]`` text.
     """
-    assistants_by_id: dict[str, list[dict[str, Any]]] = {}
+    assistants_by_id: dict[str, deque[dict[str, Any]]] = {}
     for msg in messages:
         if msg.get("role") != "assistant" or not isinstance(msg.get("content"), list):
             continue
         for block in msg["content"]:
             if block.get("type") != "tool_use" or not _truthy(block.get("id")):
                 continue
-            assistants_by_id.setdefault(str(block["id"]), []).append(msg)
+            assistants_by_id.setdefault(str(block["id"]), deque()).append(msg)
 
-    results_by_assistant: dict[int, list[dict[str, Any]]] = {}
+    results_by_assistant: dict[int, dict[str, dict[str, Any]]] = {}  # assistant turn → tool_use id → its result
     stripped: list[dict[str, Any]] = []
     for msg in messages:
         if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
@@ -478,12 +504,12 @@ def enforce_tool_result_adjacency(messages: list[dict[str, Any]]) -> list[dict[s
                 continue
             tool_use_id = block.get("tool_use_id") if isinstance(block.get("tool_use_id"), str) else ""
             queue = assistants_by_id.get(tool_use_id) if tool_use_id else None
-            assistant = queue.pop(0) if queue else None
+            assistant = queue.popleft() if queue else None
             matched = False
             if assistant is not None:
-                grouped = results_by_assistant.setdefault(id(assistant), [])
-                if not any(r.get("tool_use_id") == tool_use_id for r in grouped):
-                    grouped.append(block)
+                grouped = results_by_assistant.setdefault(id(assistant), {})
+                if tool_use_id not in grouped:
+                    grouped[tool_use_id] = block
                     matched = True
             if not matched:
                 remaining.append(unpaired_claude_tool_result_text(tool_use_id, block.get("content")))
@@ -495,13 +521,11 @@ def enforce_tool_result_adjacency(messages: list[dict[str, Any]]) -> list[dict[s
         reordered.append(msg)
         if msg.get("role") != "assistant" or not isinstance(msg.get("content"), list):
             continue
-        grouped = results_by_assistant.get(id(msg), [])
+        grouped = results_by_assistant.get(id(msg), {})
         adjacent = [
-            r
+            grouped[str(block["id"])]
             for block in msg["content"]
-            if block.get("type") == "tool_use" and _truthy(block.get("id"))
-            for r in grouped
-            if r.get("tool_use_id") == str(block["id"])
+            if block.get("type") == "tool_use" and _truthy(block.get("id")) and str(block["id"]) in grouped
         ]
         if adjacent:
             reordered.append({"role": "user", "content": adjacent})
@@ -650,15 +674,15 @@ def _extract_allowed_tools(choice: Any) -> Optional[dict[str, Any]]:
     if not isinstance(choice, dict) or choice.get("type") != "allowed_tools":
         return None
     spec = choice["allowed_tools"] if isinstance(choice.get("allowed_tools"), dict) else choice
-    names: list[str] = []
+    names: set[str] = set()
     for entry in spec.get("tools") if isinstance(spec.get("tools"), list) else []:
         if not isinstance(entry, dict):
             continue
         fn = entry.get("function")
         name = fn.get("name") if isinstance(fn, dict) and fn.get("name") is not None else entry.get("name")
-        if isinstance(name, str) and name.strip() and name.strip() not in names:
-            names.append(name.strip())
-    return {"required": spec.get("mode") == "required", "names": set(names), "kept": []}
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+    return {"required": spec.get("mode") == "required", "names": names, "kept": []}
 
 
 def _convert_allowed_tools_choice(allowed: dict[str, Any]) -> dict[str, Any]:
@@ -738,7 +762,7 @@ def _file_part_blocks(part: dict[str, Any]) -> list[dict[str, Any]]:
 def _content_blocks_from_message(
     msg: dict[str, Any],
     *,
-    pending_tool_use_ids: list[str],
+    pending_tool_use_ids: PendingToolIds,
     thinking_type: Optional[str],
     restore: Optional[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -1008,14 +1032,14 @@ def openai_to_claude_request(
                 current_parts = []
 
         # tool_use ids of the latest assistant turn still waiting for a result.
-        pending: list[str] = []
+        pending = PendingToolIds()
         for msg in non_system:
             new_role = "user" if msg.get("role") in ("user", "tool") else "assistant"
             blocks = _content_blocks_from_message(
                 msg, pending_tool_use_ids=pending, thinking_type=thinking_type, restore=restore
             )
             if new_role == "assistant":
-                pending = [str(b["id"]) for b in blocks if b.get("type") == "tool_use"]
+                pending = PendingToolIds(str(b["id"]) for b in blocks if b.get("type") == "tool_use")
             has_tool_use = any(b.get("type") == "tool_use" for b in blocks)
             tool_results = [b for b in blocks if b.get("type") == "tool_result"]
 
@@ -1121,12 +1145,12 @@ def openai_to_claude_request(
     # History tool_use blocks without declared tools are a 400 ("must define tools"):
     # declare each one as a stub and forbid calling it.
     if not result.get("tools"):
-        stub_names: list[str] = []
+        stub_names: dict[str, None] = {}  # in order, once each
         for message in result["messages"]:
             for block in message["content"] if isinstance(message.get("content"), list) else []:
                 name = str(block.get("name"))
-                if block.get("type") == "tool_use" and _STUB_TOOL_NAME.match(name) and name not in stub_names:
-                    stub_names.append(name)
+                if block.get("type") == "tool_use" and _STUB_TOOL_NAME.match(name):
+                    stub_names[name] = None
         if stub_names:
             result["tools"] = [
                 {
